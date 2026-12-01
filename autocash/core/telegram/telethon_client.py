@@ -87,6 +87,16 @@ def media_info(msg: Any) -> tuple[str | None, str | None]:
     return kind, ref
 
 
+def file_name(msg: Any) -> str | None:
+    """The file name of an attached document (photos have none)."""
+    document = getattr(getattr(msg, "media", None), "document", None)
+    for a in getattr(document, "attributes", None) or []:
+        name = getattr(a, "file_name", None)
+        if name:
+            return str(name)
+    return None
+
+
 def message_text(msg: Any) -> str:
     """Text with Telegram markdown where Telethon can render it, the plain text otherwise."""
     try:
@@ -94,6 +104,50 @@ def message_text(msg: Any) -> str:
     except Exception:
         text = None
     return str(text if text is not None else (getattr(msg, "message", None) or ""))
+
+
+def entities_of(msg: Any) -> tuple[dict[str, Any], ...] | None:
+    """The formatting of a message as plain dicts (D-CBC-3): custom emoji, links, bold... exactly as sent."""
+    found = getattr(msg, "entities", None)
+    if not found:
+        return None
+    return tuple({k: v for k, v in e.to_dict().items() if v is not None} for e in found)
+
+
+def entity_from_dict(data: dict[str, Any]) -> Any:
+    """A Telethon entity back from `entities_of`; an unknown kind raises TelegramError."""
+    cls = getattr(types, str(data.get("_", "")), None)
+    if cls is None or not str(data["_"]).startswith("MessageEntity"):
+        raise TelegramError("ENTITY_UNKNOWN", f"unknown message entity {data.get('_')!r}")
+    return cls(**{k: v for k, v in data.items() if k != "_"})
+
+
+def reaction_count(reactions: Any) -> int | None:
+    """How many reactions a MessageReactions holds; None: the message carries no reactions at all."""
+    if reactions is None:
+        return None
+    return sum(int(getattr(r, "count", 0) or 0) for r in (getattr(reactions, "results", None) or []))
+
+
+def reaction_event(account_id: int, update: Any) -> RawEvent | None:
+    """UpdateMessageReactions -> RawEvent "reaction" with the number of reactions now (D-FC-2); groups only."""
+    peer = getattr(update, "peer", None)
+    if peer is None or isinstance(peer, types.PeerUser):
+        return None
+    count = reaction_count(getattr(update, "reactions", None)) or 0
+    kind: ChatKind = "supergroup" if isinstance(peer, types.PeerChannel) else "group"
+    return RawEvent(kind="reaction", account_id=account_id, msg_id=int(update.msg_id),
+                    chat_id=int(utils.get_peer_id(peer)), chat_kind=kind, reactions=count)
+
+
+def forward_origin(msg: Any) -> tuple[int | None, int | None]:
+    """A forwarded channel post: (marked channel id, post number); (None, None) otherwise or when hidden."""
+    fwd = getattr(msg, "fwd_from", None)
+    peer = getattr(fwd, "from_id", None)
+    if isinstance(peer, types.PeerChannel):
+        post = getattr(fwd, "channel_post", None)
+        return int(utils.get_peer_id(peer)), int(post) if post else None
+    return None, None
 
 
 def message_event(kind: EventKind, account_id: int, msg: Any, chat_title: str | None = None,
@@ -114,12 +168,15 @@ def message_event(kind: EventKind, account_id: int, msg: Any, chat_title: str | 
         sender_id = None
     reply = getattr(msg, "reply_to", None)
     media_type, media_ref = media_info(msg)
+    fwd_chat_id, fwd_msg_id = forward_origin(msg)
     return RawEvent(
         kind=kind, account_id=account_id, msg_id=msg.id, chat_id=chat_id, chat_kind=ckind, sender_id=sender_id,
         date=msg.date, edit_date=getattr(msg, "edit_date", None), text=message_text(msg),
         reply_to=getattr(reply, "reply_to_msg_id", None), media_type=media_type, media_ref=media_ref,
         forwarded=getattr(msg, "fwd_from", None) is not None, anonymous=anonymous, chat_title=chat_title,
         pts=pts if ckind in ("supergroup", "channel") else None,
+        plain=getattr(msg, "message", None), file_name=file_name(msg), entities=entities_of(msg),
+        fwd_chat_id=fwd_chat_id, fwd_msg_id=fwd_msg_id,
     )
 
 
@@ -200,6 +257,7 @@ class TelethonClient:
         # Set by the pool (D-OBX-7): a Telegram call the adapter makes by itself waits for the read budget.
         self.extra_call: Callable[[str], Awaitable[None]] | None = None
         self.kind = "bot" if bot_token else "user"
+        self.username: str | None = None  # known after start()
 
     @classmethod
     def from_string(cls, session: str, api_id: int, api_hash: str, bot_token: str = "") -> TelethonClient:
@@ -223,6 +281,7 @@ class TelethonClient:
             await client.disconnect()
             raise TelegramError("AUTH_KEY_UNREGISTERED", "Telegram did not return the account of this session")
         self.account_id = int(me.id)
+        self.username = getattr(me, "username", None)  # its tags are found by it (D-FC-1)
         self.kind = "bot" if getattr(me, "bot", False) else "user"
         if not client.list_event_handlers():
             client.add_event_handler(self._on_new, events.NewMessage())
@@ -230,6 +289,7 @@ class TelethonClient:
             client.add_event_handler(self._on_delete, events.MessageDeleted())
             client.add_event_handler(self._on_action, events.ChatAction())
             client.add_event_handler(self._on_draft, events.Raw(types.UpdateDraftMessage))
+            client.add_event_handler(self._on_reactions, events.Raw(types.UpdateMessageReactions))
 
     async def stop(self) -> None:
         await self._client.disconnect()
@@ -264,6 +324,12 @@ class TelethonClient:
 
     async def _on_edit(self, event: Any) -> None:
         await self._emit(message_event("edit", self.account_id, event.message, self._title(event), self._pts(event)))
+        # In supergroups Telegram often tells about new reactions by an "edit" carrying them (D-FC-2).
+        count = reaction_count(getattr(event.message, "reactions", None))
+        if count is not None and event.chat_id is not None and event.chat_id < 0:
+            await self._emit(RawEvent(kind="reaction", account_id=self.account_id, msg_id=int(event.message.id),
+                                      chat_id=int(event.chat_id), chat_kind=chat_kind(event.message),
+                                      reactions=count))
 
     async def _on_delete(self, event: Any) -> None:
         # Telegram reports the chat only for channels and supergroups.
@@ -291,6 +357,12 @@ class TelethonClient:
     async def _on_draft(self, update: Any) -> None:
         """The cloud draft of a private dialog changed (QuickCast2, D-QK2-1); other peers are skipped."""
         event = draft_event(self.account_id, update)
+        if event is not None:
+            await self._emit(event)
+
+    async def _on_reactions(self, update: Any) -> None:
+        """The reactions of a message changed (FC, D-FC-2): a group message gets a "reaction" event."""
+        event = reaction_event(self.account_id, update)
         if event is not None:
             await self._emit(event)
 
@@ -326,19 +398,75 @@ class TelethonClient:
         return await client.get_input_entity(chat_id)
 
     async def send_message(self, chat_id: int, text: str, *, random_id: int, reply_to: int | None = None,
-                           clear_draft: bool = False) -> int:
-        result = await self._call("messages.sendMessage", self._send(chat_id, text, random_id, reply_to, clear_draft))
+                           clear_draft: bool = False, entities: list[dict[str, Any]] | None = None,
+                           media_from: tuple[int, int] | None = None) -> int:
+        method = "messages.sendMedia" if media_from else "messages.sendMessage"
+        result = await self._call(method, self._send(chat_id, text, random_id, reply_to, clear_draft, entities,
+                                                     media_from))
         return sent_message_id(result, random_id)
 
-    async def _send(self, chat_id: int, text: str, random_id: int, reply_to: int | None, clear_draft: bool) -> Any:
+    async def _send(self, chat_id: int, text: str, random_id: int, reply_to: int | None, clear_draft: bool,
+                    raw: list[dict[str, Any]] | None = None, media_from: tuple[int, int] | None = None) -> Any:
         client = self._client
         peer = await self._peer(chat_id)
-        plain, entities = markdown.parse(text)
+        if raw is not None:
+            plain, entities = text, [entity_from_dict(e) for e in raw]  # as is: custom emoji survive (D-CBC-3)
+        else:
+            plain, entities = markdown.parse(text)
+        reply = types.InputReplyToMessage(reply_to_msg_id=reply_to) if reply_to else None
+        if media_from is not None:
+            # The media of a message the account sees, sent again by its file reference: a fresh read gives a
+            # valid reference, nothing is downloaded and uploaded (D-CBC-5).
+            source = await client.get_messages(await self._peer(media_from[0]), ids=media_from[1])
+            if source is None or getattr(source, "media", None) is None:
+                raise TelegramError("MEDIA_EMPTY", f"message {media_from} has no media")
+            return await client(functions.messages.SendMediaRequest(
+                peer=peer, media=utils.get_input_media(source.media), message=plain, entities=entities or None,
+                random_id=random_id, reply_to=reply, clear_draft=clear_draft or None))
         return await client(functions.messages.SendMessageRequest(
             peer=peer, message=plain, entities=entities or None, random_id=random_id, no_webpage=True,
-            reply_to=types.InputReplyToMessage(reply_to_msg_id=reply_to) if reply_to else None,
-            clear_draft=clear_draft or None,
+            reply_to=reply, clear_draft=clear_draft or None,
         ))
+
+    async def forward_message(self, chat_id: int, from_chat_id: int, msg_id: int, *, random_id: int,
+                              reply_to: int | None = None) -> int:
+        result = await self._call("messages.forwardMessages",
+                                  self._forward(chat_id, from_chat_id, msg_id, random_id, reply_to))
+        return sent_message_id(result, random_id)
+
+    async def _forward(self, chat_id: int, from_chat_id: int, msg_id: int, random_id: int,
+                       reply_to: int | None) -> Any:
+        return await self._client(functions.messages.ForwardMessagesRequest(
+            from_peer=await self._peer(from_chat_id), id=[msg_id], random_id=[random_id],
+            to_peer=await self._peer(chat_id),
+            reply_to=types.InputReplyToMessage(reply_to_msg_id=reply_to) if reply_to else None))
+
+    async def send_reaction(self, chat_id: int, msg_id: int, emoji: str) -> None:
+        await self._call("messages.sendReaction", self._react(chat_id, msg_id, emoji))
+
+    async def _react(self, chat_id: int, msg_id: int, emoji: str) -> Any:
+        return await self._client(functions.messages.SendReactionRequest(
+            peer=await self._peer(chat_id), msg_id=msg_id, reaction=[types.ReactionEmoji(emoticon=emoji)]))
+
+    async def edit_message(self, chat_id: int, msg_id: int, text: str, *,
+                           entities: list[dict[str, Any]] | None = None) -> None:
+        await self._call("messages.editMessage", self._edit(chat_id, msg_id, text, entities))
+
+    async def _edit(self, chat_id: int, msg_id: int, text: str, raw: list[dict[str, Any]] | None = None) -> Any:
+        if raw is not None:
+            plain, entities = text, [entity_from_dict(e) for e in raw]  # as is (D-FC-4)
+        else:
+            plain, entities = markdown.parse(text)
+        return await self._client(functions.messages.EditMessageRequest(
+            peer=await self._peer(chat_id), id=msg_id, message=plain, entities=entities or None, no_webpage=True))
+
+    async def resolve_username(self, username: str) -> int:
+        return await self._call("contacts.resolveUsername", self._resolve(username))
+
+    async def _resolve(self, username: str) -> int:
+        # Telethon stores the users and chats of the answer in its cache: the access hash is known afterwards.
+        result = await self._client(functions.contacts.ResolveUsernameRequest(username=username.lstrip("@")))
+        return int(utils.get_peer_id(result.peer))
 
     async def pin_message(self, chat_id: int, msg_id: int) -> None:
         await self._call("messages.updatePinnedMessage", self._pin(chat_id, msg_id))

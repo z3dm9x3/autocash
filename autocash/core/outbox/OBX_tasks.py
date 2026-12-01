@@ -8,9 +8,11 @@ work) through `Services.outbox`, with a dedup key of its own.
 
 from __future__ import annotations
 
+import json
 import secrets
 import uuid
 from dataclasses import dataclass, field
+from typing import Any
 
 import asyncpg
 
@@ -19,16 +21,19 @@ import asyncpg
 KINDS = ("command_reply", "client_reply", "notify", "bulk")
 DEFAULT_PRIORITY = 5
 KIND_PRIORITY = dict.fromkeys(KINDS, DEFAULT_PRIORITY)
-ACTIONS = ("send", "pin", "delete")
+ACTIONS = ("send", "pin", "delete", "forward", "edit", "react")
+# Actions that may carry a chain (D-CB-2): they leave a message whose id the next step may answer.
+CHAIN_ACTIONS = ("send", "forward")
 
 _INSERT = """
 INSERT INTO outbound_tasks (trace_id, parent_trace_id, dedup_key, module, rule, rule_version, kind, priority,
     chat_id, reply_to, text, random_id, queued_at, expires_at, config_version, dialog_account_id,
     action, pin_msg_id, pin_after_send, target_type, binding, target_msg_id, not_before, delete_after_s,
-    prefer_account_id)
+    prefer_account_id, fwd_chat_id, fwd_msg_id, chain, entities, media_chat_id, media_msg_id, may_resend)
 VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now(),
         now() + make_interval(secs => $13::float8), $14, $15, $16, $17, $18, $19, $20, $21,
-        CASE WHEN $22::float8 IS NULL THEN NULL ELSE now() + make_interval(secs => $22::float8) END, $23, $24)
+        CASE WHEN $22::float8 IS NULL THEN NULL ELSE now() + make_interval(secs => $22::float8) END, $23, $24,
+        $25, $26, $27::jsonb, $28::jsonb, $29, $30, $31)
 ON CONFLICT (dedup_key) DO NOTHING
 RETURNING id
 """
@@ -46,7 +51,7 @@ class OutboundDraft:
     # The account that must send the task. In a private dialog: the account of that dialog
     # (only it may answer there, FT-9.4). Elsewhere: an account the module names explicitly.
     via_account: int | None = None
-    action: str = "send"  # send / pin / delete
+    action: str = "send"  # one of ACTIONS
     pin_msg_id: int | None = None  # action pin: the message to pin
     pin_after_send: bool = False  # send, then pin the sent message (a follow-up pin task)
     target_msg_id: int | None = None  # action delete: the message to delete (D-OBX-8)
@@ -54,6 +59,28 @@ class OutboundDraft:
     delete_after_s: float | None = None  # send: delete the sent message this long after delivery
     # Unbound task: the account tried first (delete: the account that sent the message); others may follow.
     prefer_account: int | None = None
+    # action forward (D-CB-2): the message `fwd_msg_id` of the chat `fwd_chat_id` is forwarded to `chat_id`.
+    # Edit (D-CB-2): `target_msg_id` gets `text`; only the account that sent the message may edit it.
+    # A forward with `reply_to` answers that message of `chat_id` (D-AS-9).
+    # React (D-OBX-9): the reaction `text` (one emoji) on the message `target_msg_id` of `chat_id`.
+    fwd_chat_id: int | None = None
+    fwd_msg_id: int | None = None
+    # The next steps (D-CB-2): after delivery the first one becomes a task of the SAME account in the SAME chat,
+    # carrying the rest; a step with `reply_prev` answers the message this task left. A failed step ends the
+    # chain: the later steps are never made. Build the items with `chain_step`.
+    chain: list[dict[str, Any]] | None = None
+    # send (D-CBC-3): `text` is plain and goes with this formatting as is (custom emoji survive), not markdown.
+    # Telethon entity dicts, see autocash.core.telegram.api.RawEvent.entities.
+    entities: list[dict[str, Any]] | None = None
+    # send (D-CBC-5): the picture / file of the message `media_msg_id` of `media_chat_id` goes with `text` as its
+    # caption. Only an account that sees that message can send it: bind the task (via_account).
+    media_chat_id: int | None = None
+    media_msg_id: int | None = None
+    # edit (D-FC-3): when the sender can not edit for long (`outbox.edit_resend_after_s`) or the message is gone,
+    # the Outbox sends `text` as a new message from another account and deletes the old message. The task then
+    # ends with the new message and its account: read them from outbound_tasks (delivered_msg_id, account_id).
+    # `pin_after_send` on such an edit (D-FC-6): the message sent anew is pinned, as the old one was.
+    may_resend: bool = False
     priority: int = DEFAULT_PRIORITY
     # Generated before sending and stored with the task (invariant 3).
     random_id: int = field(default_factory=lambda: secrets.randbits(63) or 1)
@@ -64,6 +91,27 @@ class OutboundDraft:
         if self.via_account is None:
             return "none"
         return "dialog" if self.chat_id > 0 else "explicit"
+
+
+# The fields of a draft a chain step keeps; chat and account come from the task before it (D-CB-2).
+_STEP_FIELDS = ("text", "rule", "kind", "action", "fwd_chat_id", "fwd_msg_id", "dedup_key", "delete_after_s",
+                "priority", "entities", "media_chat_id", "media_msg_id")
+
+
+def chain_step(draft: OutboundDraft, *, reply_prev: bool) -> dict[str, Any]:
+    """One item of `OutboundDraft.chain`: the draft without chat and account, and whether it answers the
+    message of the step before it."""
+    if draft.action not in CHAIN_ACTIONS:
+        raise ValueError(f"a chain step can not be {draft.action!r}")
+    return {**{name: getattr(draft, name) for name in _STEP_FIELDS}, "reply_prev": reply_prev}
+
+
+def next_step(chain: list[dict[str, Any]], chat_id: int, account_id: int, prev_msg_id: int) -> OutboundDraft:
+    """The task of the first step of a chain, after the step before it left `prev_msg_id` (D-CB-2)."""
+    head, rest = dict(chain[0]), chain[1:]
+    reply_prev = bool(head.pop("reply_prev", False))
+    return OutboundDraft(chat_id=chat_id, via_account=account_id, reply_to=prev_msg_id if reply_prev else None,
+                         chain=rest or None, **{k: v for k, v in head.items() if k in _STEP_FIELDS})
 
 
 async def insert_outbound(
@@ -84,6 +132,23 @@ async def insert_outbound(
         raise ValueError("an outbound pin needs pin_msg_id")
     if draft.action == "delete" and draft.target_msg_id is None:
         raise ValueError("an outbound delete needs target_msg_id")
+    if draft.action == "forward" and (draft.fwd_chat_id is None or draft.fwd_msg_id is None):
+        raise ValueError("an outbound forward needs fwd_chat_id and fwd_msg_id")
+    if draft.action == "edit" and (draft.target_msg_id is None or not draft.text or draft.via_account is None):
+        raise ValueError("an outbound edit needs target_msg_id, text and via_account (the sender)")
+    if draft.action == "react" and (draft.target_msg_id is None or not draft.text):
+        raise ValueError("an outbound react needs target_msg_id and text (the emoji)")
+    if draft.entities is not None and draft.action not in ("send", "edit"):
+        raise ValueError("entities go with a send or an edit only")
+    if draft.media_chat_id is not None and draft.action != "send":
+        raise ValueError("media goes with a send only")
+    if draft.may_resend and draft.action != "edit":
+        raise ValueError("only an edit may be resent")
+    if (draft.media_chat_id is None) != (draft.media_msg_id is None) or (
+            draft.media_chat_id is not None and draft.via_account is None):
+        raise ValueError("a send with media needs media_chat_id, media_msg_id and via_account")
+    if draft.chain and (draft.action not in CHAIN_ACTIONS or draft.via_account is None):
+        raise ValueError("a chain needs a send or a forward bound to an account")
     dedup = draft.dedup_key or f"{parent_trace_id}:{module}:{draft.rule}"
     # A task that waits for its time lives that much longer (its TTL counts from not_before).
     ttl_s += draft.not_before_s or 0.0
@@ -92,6 +157,9 @@ async def insert_outbound(
         draft.priority, draft.chat_id, draft.reply_to, draft.text, draft.random_id, ttl_s,
         config_version, draft.via_account, draft.action, draft.pin_msg_id, draft.pin_after_send,
         "user" if draft.chat_id > 0 else "group", draft.binding, draft.target_msg_id, draft.not_before_s,
-        draft.delete_after_s, draft.prefer_account,
+        draft.delete_after_s, draft.prefer_account, draft.fwd_chat_id, draft.fwd_msg_id,
+        json.dumps(draft.chain, ensure_ascii=False) if draft.chain else None,
+        json.dumps(draft.entities, ensure_ascii=False) if draft.entities is not None else None,
+        draft.media_chat_id, draft.media_msg_id, draft.may_resend,
     )
     return task_id

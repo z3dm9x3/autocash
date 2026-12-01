@@ -53,8 +53,9 @@ def logs(fake: FakeTelegram) -> list[str]:
 async def test_tables_roles_and_the_seed(app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any]) -> None:
     app = await rm_app(app_factory, fake, cfg)
     roles = {(r["code"], r["scope"]) for r in await app.db.pool.fetch("SELECT code, scope FROM rm_roles")}
-    assert {c for c, s in roles if s == "user"} == {"guest", "player", "casher", "support", "manager", "admin", "dev"}
-    assert {c for c, s in roles if s == "group"} == {"other", "tech", "dop", "ww"}
+    # A player is no role: it is the PlayerID of the module players (D-RM-18).
+    assert {c for c, s in roles if s == "user"} == {"user", "casher", "support", "manager", "admin", "dev"}
+    assert {c for c, s in roles if s == "group"} == {"other", "tech", "dop", "ww", "cbc", "cbcdb", "focus"}
     users = {r["tg_id"]: r["role"] for r in await app.db.pool.fetch("SELECT tg_id, role FROM rm_users")}
     assert users == {ADMIN: "admin", DEV: "dev", MANAGER: "manager"}
     rights = await app.db.pool.fetch("SELECT role, command FROM rm_permissions")
@@ -62,7 +63,7 @@ async def test_tables_roles_and_the_seed(app_factory: AppFactory, fake: FakeTele
     directory = app.store.directory
     assert directory.allowed(DEV) == {"*"} and directory.allowed(ADMIN) == {"*"}
     assert directory.allowed(MANAGER) == set() and directory.allowed(PLAYER) == set()
-    assert directory.user_role(PLAYER) == "guest"  # not in the table: a guest
+    assert directory.user_role(PLAYER) == "user"  # not in the table: a user
 
 
 async def test_group_without_role_is_other_and_not_read(app_factory: AppFactory, fake: FakeTelegram,
@@ -123,14 +124,14 @@ async def test_without_rights_nothing_in_the_chat_a_notice_in_logs(
         app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any]) -> None:
     app = await rm_app(app_factory, fake, cfg)
     fake.post(KASSA, MANAGER, f"/grole {BARE} tech")  # a manager has no commands for now
-    fake.post(GROUP, PLAYER, "/rm ?")  # a guest, in a group that is not read
+    fake.post(GROUP, PLAYER, "/rm ?")  # a user without rights, in a group that is not read
     fake.post(GROUP, PLAYER, "/rm ?")
     fake.post(KASSA, PLAYER, "/start")  # not our command: no reaction at all
     await app.idle()
     await wait_for(lambda: len([t for t in logs(fake) if t.startswith("Отказ в правах")]) == 2, what="notices")
     notices = [t for t in logs(fake) if t.startswith("Отказ в правах")]
     assert any(f"пользователь {MANAGER} (роль manager), команда /grole" in t for t in notices)
-    assert any(f"пользователь {PLAYER} (роль guest), команда /rm" in t for t in notices)  # once: 1 per 10 min
+    assert any(f"пользователь {PLAYER} (роль user), команда /rm" in t for t in notices)  # once: 1 per 10 min
     assert sent_by(fake, KASSA) == [] and sent_by(fake, GROUP) == []
     assert app.store.directory.groups == {}
     denied = await app.db.pool.fetchval("SELECT count(*) FROM trace_module WHERE reason_code = 'ACCESS_DENIED'")
@@ -153,6 +154,18 @@ async def test_rm_question_in_a_group_that_is_not_read(app_factory: AppFactory, 
     # Only the command is stored, the rest of the group is still not read.
     texts = [r["text"] for r in await app.db.pool.fetch("SELECT text FROM messages WHERE chat_id = $1", GROUP)]
     assert texts == ["/rm ?"]
+
+
+async def test_rm_id_shows_the_tgid_of_the_chat(app_factory: AppFactory, fake: FakeTelegram,
+                                                cfg: dict[str, Any]) -> None:
+    await rm_app(app_factory, fake, cfg)
+    assert await ask(fake, GROUP, "/rm id") == f"Группа: TGID {GROUP}\nДля /grole: {BARE}"
+    assert await ask(fake, BASIC, "/rm ID") == f"Группа: TGID {BASIC}\nДля /grole: 4456727448"
+    fake.add_chat(ADMIN, "private", members=(ACCOUNT,))
+    assert await ask(fake, ADMIN, "/rm id") == f"Личный диалог: TGID {ADMIN}"
+    fake.post(GROUP, PLAYER, "/rm id")  # no rights: nothing in the chat
+    await wait_for(lambda: any("команда /rm" in t for t in logs(fake)), what="the refusal in logs")
+    assert sum("TGID" in t for _, t in sent_by(fake, GROUP)) == 1
 
 
 async def test_roles_survive_a_restart_without_postgres(app_factory: AppFactory, fake: FakeTelegram,

@@ -1,8 +1,18 @@
 # Autocash
 
-Мониторинг Telegram-чатов касс: приём → SQLite-буфер → PostgreSQL → сортировка → модули → отправка через очередь исходящих.
-ТЗ — [`docs/TZ.md`](docs/TZ.md), правила работы — [`AGENTS.md`](AGENTS.md), решения — [`docs/decisions.md`](docs/decisions.md),
-эксплуатация на сервере — [`docs/ops.md`](docs/ops.md), приёмка этапов — [`docs/acceptance/`](docs/acceptance).
+Обработчик сообщений Telegram для платёжных касс. Пул аккаунтов читает группы касс (DOP — депозиты, WW — выводы) и личные диалоги игроков: заявки на депозит и вывод, выданные реквизиты, кассиры, игроки (связи TGID—MelID), тикеты обращений. Ответы и действия в Telegram — только через очередь исходящих (Outbox) с антифлудом.
+
+Конвейер: приём → SQLite-буфер → PostgreSQL → сортировка → модули → Outbox.
+
+| Документ | Что |
+|---|---|
+| [`knowledge/CONTEXT.md`](knowledge/CONTEXT.md) | **карта разработки**: машина, эксплуатация, ядро, модули, таблицы, процессы, состояние, открытые задачи |
+| [`AGENTS.md`](AGENTS.md) | правила работы, принципы, глоссарий (`CLAUDE.md` подключает его и CONTEXT) |
+| [`knowledge/decisions.md`](knowledge/decisions.md) | решения с номерами D-… |
+| [`knowledge/`](knowledge) | форматы сообщений касс: депозиты, выводы, кассиры, тикеты |
+| [`knowledge/ops.md`](knowledge/ops.md) | эксплуатация (сервер и Windows-машина) |
+| [`knowledge/TZ.md`](knowledge/TZ.md), [`knowledge/acceptance/`](knowledge/acceptance) | ТЗ и приёмка этапов |
+| [`CHANGELOG.md`](CHANGELOG.md) | изменения |
 
 ## Что НЕ лежит в git
 
@@ -26,12 +36,12 @@ python -m venv .venv
 ```
 
 1. Скопируйте `session.key` и каталог `sessions/` из «AutoCash Secrets» в каталог вне репозитория
-   (на сервере — `/etc/autocash/session.key` с правами `600` и `/var/lib/autocash/sessions`, см. `docs/ops.md`).
+   (на сервере — `/etc/autocash/session.key` с правами `600` и `/var/lib/autocash/sessions`, см. `knowledge/ops.md`).
 2. Конфигурация: `cp -r config.example config` и поправьте `config/autocash.yaml`:
    `pool.sessions_dir` — путь к каталогу сессий, при необходимости `web.enabled: true`.
    Пользователи, группы и роли — в PostgreSQL (модуль RM): первого Dev занесите `python -m autocash.modules.role_manager.RM_cli user <TGID> dev`, дальше — `/urole`.
 3. База — отдельная, не общая с другими проектами: `createdb autocash` (схема создаётся миграциями при старте).
-   На Windows-машине разработки — свой сервер на порту 5434: `deploy/windows/autocash-pg.ps1 start` (docs/ops.md).
+   На Windows-машине разработки — свой сервер на порту 5434: `deploy/windows/autocash-pg.ps1 start` (knowledge/ops.md).
 4. Переменные окружения (не в git):
    ```bash
    export AUTOCASH_PG_DSN='postgresql://<user>:<password>@127.0.0.1:5432/autocash'
@@ -49,11 +59,20 @@ python -m venv .venv
 
 | Модуль | Префикс | Что делает |
 |---|---|---|
-| `role_manager` | `RM` | пользователи, группы, роли и права в PostgreSQL: `/urole`, `/grole`, `/rm set`, `/rm ?` |
-| `autosup` | `AS` | ID игрока в личных сообщениях: просьба, распознавание, игрок, закрепление |
-| `deposits`, `players` | — | черновики по предположениям о формате касс, выключены |
+| `role_manager` | `RM` | пользователи, группы, роли и права: `/urole`, `/grole`, `/rm set|?|id`; протоколы первого и второго контакта |
+| `players` | `players` | PlayerID — один человек за многими TGID и MelID: связи, склейка, `/player`, `/unlink`, `/relink` |
+| `orders` | `orders` | депозиты, выводы, выданные реквизиты, кассы и кассиры; живой приём карточек групп dop/ww; `/dev` |
+| `silent_seeker` | `SS` | тихий скан истории групп DOP/WW в orders: `/ss scan [full]`, `/ss stop`; память скана переживает перезапуск |
+| `ticket_system` | `TS` | тикеты игроков: тип D/WW/Q (C-ticket), этапы кейса, поиск вывода по коду |
+| `autosup` | `AS` | общение с игроком: ID, часы работы, ответ в нерабочее время, флоу WW-тикета; `/as on|off|?` |
+| `quickkast` | `QK` | триггер оператора в личке → шаблон за < 0,5 с |
+| `quickcast2` | `QK2` | шаблон по облачному черновику `ТРИГГЕР\` |
+| `combinator` | `CB` | `/cb` — цепочка действий из аргументов |
+| `combinator/CBC` | `CBC` | CB Content: пост канала в шаблоне текста → боту по расписанию с командой рассылки |
+| `focus` | `FC` | теги аккаунтов пула → уведомление и табло обращений в группе focus, время реакции |
+| `deposits`, `demo` | — | черновики ранних этапов, не используются |
 
-Отправку в Telegram делает только Outbox ядра (`autocash/core/outbox/`, префикс `OBX`).
+Отправку в Telegram делает только Outbox ядра (`autocash/core/outbox/`, префикс `OBX`). Связи между модулями, таблицы и протоколы — `knowledge/CONTEXT.md`.
 
 ## Проверка
 
@@ -66,8 +85,9 @@ ruff check autocash tests && mypy autocash
 (p95 задержки, `/status` во время backfill, изоляция медленного модуля) на перегруженной машине не проходят —
 проверять на целевом сервере.
 
-## Состояние (2026-11-17)
+## Состояние (2026-11-27)
 
-Этапы 1a–5 написаны и закоммичены. Отложено: бизнес-логика на реальных сообщениях касс,
-импорт сырых сообщений из Cash Monitor Dev (только чтение, в Autocash как `source=backfill`),
-проверка на живом Telegram и админки в браузере.
+Работает на живом Telegram с 2026-11-18 (один аккаунт пула). Включены RM, players, Autosup (с 2026-11-27 снова), orders (живой приём), SS (скан истории идёт), TS, QK, CB, CBC. Подробно и открытые задачи — `knowledge/CONTEXT.md`, §7.
+
+Autocash независим от Cash Monitor Dev — это старая модель (AGENTS.md, D-INDEP-1). Единственный источник
+данных — Telegram; историю групп касс в заявки заносит Silent Seeker (`/ss scan`).

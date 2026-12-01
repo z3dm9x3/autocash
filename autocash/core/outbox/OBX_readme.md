@@ -1,7 +1,7 @@
 # OBX — Outbox
 
 Единственный компонент, который пишет в Telegram. Модули создают задачи (`OBX_tasks.py`), Outbox их отправляет по своим правилам.
-Решения: `docs/decisions.md`, D-OBX-1…D-OBX-8. Outbox — часть ядра (`autocash/core/outbox/`): от него зависят аварийный канал и гарантии после сбоев.
+Решения: `knowledge/decisions.md`, D-OBX-1…D-OBX-8. Outbox — часть ядра (`autocash/core/outbox/`): от него зависят аварийный канал и гарантии после сбоев.
 
 ## Как модуль отправляет
 
@@ -10,7 +10,7 @@
 | при обработке события | `ctx.send(...)` / `ctx.reply(...)` — задача пишется в той же транзакции, что и отметка обработки |
 | из протокола или фона | `services.outbox(OutboundDraft(...), "<модуль>")` — с `dedup_key`, повтор не создаёт вторую задачу |
 
-`OutboundDraft`: получатель, текст, правило, вид, приоритет (сейчас у всех 5), `via_account` (привязка к аккаунту), действие (`send` / `pin` / `delete`), `pin_msg_id`, `pin_after_send`, `target_msg_id` (что удалить), `not_before_s` (не раньше чем через столько секунд), `delete_after_s` (удалить отправленное через столько секунд), `prefer_account` (у непривязанной задачи — какой аккаунт пробовать первым).
+`OutboundDraft`: получатель, текст, правило, вид, приоритет (сейчас у всех 5), `via_account` (привязка к аккаунту), действие (`send` / `pin` / `delete` / `forward` / `edit` / `react`), `fwd_chat_id` / `fwd_msg_id` (что переслать), `chain` (следующие шаги), `pin_msg_id`, `pin_after_send`, `target_msg_id` (что удалить), `not_before_s` (не раньше чем через столько секунд), `delete_after_s` (удалить отправленное через столько секунд), `prefer_account` (у непривязанной задачи — какой аккаунт пробовать первым).
 
 ## Лимиты аккаунта (D-OBX-7)
 
@@ -68,6 +68,13 @@
 | `send` + `pin_after_send` | после отправки создаётся задача `pin` на отправленное сообщение, привязанная к тому же аккаунту |
 | `delete` | удалить `target_msg_id` у всех (D-OBX-8) |
 | `send` + `delete_after_s` | после отправки создаётся задача `delete` отправленного сообщения: не раньше чем через `delete_after_s`, первым пробует отправивший аккаунт |
+| `forward` | переслать `fwd_msg_id` из `fwd_chat_id` в `chat_id`; доставка и подтверждение как у `send` (D-CB-2). С `reply_to` копия — ответ на это сообщение `chat_id` (D-OBX-9) |
+| `react` | реакция `text` (одно эмодзи) на сообщение `target_msg_id` в `chat_id`; это запись, идёт в лимит записей аккаунта, как `pin` (D-OBX-9) |
+| `edit` | заменить текст своего сообщения `target_msg_id`; только привязанный аккаунт-отправитель; `MESSAGE_NOT_MODIFIED` — успех; с `delete_after_s` — затем удаление (D-CB-2). С `entities` — форматирование как есть, как у `send` (D-FC-4) |
+| `edit` + `may_resend` | перевыпуск (D-FC-3): если отправитель не может править дольше `outbox.edit_resend_after_s` (120 с; пауза FloodWait, аккаунт потерян или ограничен) или сообщения больше нет, текст уходит **новым сообщением** с другого аккаунта чата, старое удаляется (сначала отправителем). Задача завершается с новым сообщением: `delivered_msg_id` и `account_id`. С `pin_after_send` новое сообщение закрепляется (D-FC-6). Решает Outbox, модуль только читает результат |
+| `send` + `entities` | текст `text` уходит с этим форматированием как есть (entities Telegram), без markdown: кастомные эмодзи и ссылки сохраняются (D-CBC-3) |
+| `send` + `media_chat_id` / `media_msg_id` | картинка или файл сообщения `media_msg_id` чата `media_chat_id` уходит с `text` подписью; аккаунт перечитывает это сообщение и отправляет медиа по свежему file reference, задача привязана к аккаунту, который его видит (D-CBC-5) |
+| `send` / `forward` + `chain` | цепочка: после доставки следующий шаг становится задачей того же аккаунта в тот же чат, `reply_prev` — ответом на доставленное; неудача шага обрывает цепочку (D-CB-2, `chain_step` / `next_step`) |
 
 **Удаление (D-OBX-8).**
 - Сначала пробует `prefer_account` (обычно аккаунт, который отправил или принял сообщение), затем каждый другой аккаунт пула в этом чате, наименее загруженный первым.
@@ -96,7 +103,7 @@
 | `id`, `trace_id`, `parent_trace_id` | номер, трасса, трасса события-причины |
 | `module`, `rule`, `kind`, `priority` | отправитель-модуль, правило, вид, приоритет |
 | `chat_id`, `target_type`, `reply_to` | получатель (user / group) |
-| `action`, `text`, `pin_msg_id`, `pin_after_send`, `target_msg_id`, `delete_after_s` | действие |
+| `action`, `text`, `pin_msg_id`, `pin_after_send`, `target_msg_id`, `delete_after_s`, `fwd_chat_id`, `fwd_msg_id`, `chain`, `entities`, `media_chat_id`, `media_msg_id`, `may_resend` | действие |
 | `not_before`, `prefer_account_id` | не раньше; кого пробовать первым (удаление) |
 | `binding`, `dialog_account_id` | привязка к аккаунту (none / dialog / explicit) |
 | `account_id`, `router_used`, `router_load` | кто отправил, работал ли роутер, нагрузка кандидатов |
@@ -105,7 +112,7 @@
 | `random_id`, `delivered_msg_id` | защита от дублей, номер в Telegram |
 
 Журналы:
-- `outbound_attempts` — каждая попытка: аккаунт, результат (`delivered`, `duplicate`, `pinned`, `deleted`, `not_deleted`, `error`, `flood_wait`), код ошибки;
+- `outbound_attempts` — каждая попытка: аккаунт, результат (`delivered`, `duplicate`, `pinned`, `deleted`, `edited`, `resent`, `not_deleted`, `error`, `flood_wait`), код ошибки;
 - `outbound_tasks` — журнал отправленных сообщений;
 - трасса задачи — `/trace`.
 
@@ -120,4 +127,4 @@
 | `OBX_router.py` | OBX_Router (записи и чтения) |
 | `OBX_fuse.py` | предохранитель: FloodWait — лимиты вдвое до ручного сброса |
 
-Миграции: `autocash/core/storage/migrations/003_tasks.sql`, `011_outbox.sql`, `013_outbox_delete.sql`. Тесты: `tests/unit/test_outbox_rules.py`, `tests/acceptance/test_hard_reset.py`, `test_pool_failures.py` и другие.
+Миграции: `autocash/core/storage/migrations/003_tasks.sql`, `011_outbox.sql`, `013_outbox_delete.sql`, `015_outbox_chain.sql`, `016_outbox_react.sql`, `017_outbox_media.sql`. Тесты: `tests/unit/test_outbox_rules.py`, `tests/acceptance/test_hard_reset.py`, `test_pool_failures.py` и другие.

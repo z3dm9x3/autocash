@@ -14,7 +14,7 @@ from tests.conftest import ACCOUNT, BOT, CASHER, DEPOSIT_TEXT, KASSA, KASSA2, PL
 from tests.fake_telegram.server import FakeTelegram
 
 # The stage prompt does not name a rate for criterion 1. 50 msg/s is ~40 times the load of NFT-4
-# after tenfold growth (100k messages a day ~ 1.2 msg/s); see docs/decisions.md, D-1a-5.
+# after tenfold growth (100k messages a day ~ 1.2 msg/s); see knowledge/decisions.md, D-1a-5.
 LIVE_RATE_PER_S = 50
 
 

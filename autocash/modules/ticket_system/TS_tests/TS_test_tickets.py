@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -43,7 +44,7 @@ async def ts_app(app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any
     for user in (P1, P2, P3, P4, P5, CASHER):
         if user not in fake.chats:
             fake.add_chat(user, "private", f"user {user}", members=(ACCOUNT,))
-    rm = RoleManagerModule({ADMIN: "admin", CASHER: "casher", P5: "player"})
+    rm = RoleManagerModule({ADMIN: "admin", CASHER: "casher", P5: "user"})
     return await started(app_factory(cfg=cfg, modules=[rm, PlayersModule(), AutosupModule(), TicketSystemModule()]))
 
 
@@ -126,7 +127,7 @@ async def test_a_pdf_is_a_deposit_and_the_player_is_shown_with_nick_and_melid(
     await players_store.add_link(app.db.pool, P5, "1234567890", source="test")
     fake.post(P5, P5, "", media_type="pdf")
     await wait_for(lambda: logs(fake), what="the record in logs")
-    assert f"— D · игрок {P5} (@nick5, MelID 1234567890) · аккаунт " in logs(fake)[0]
+    assert f"— D · игрок {P5} (@nick5, MelID 1234567890, PlayerID #" in logs(fake)[0]
     assert logs(fake)[0].endswith("· триггер: «PDF»")
 
 
@@ -162,11 +163,11 @@ async def test_messages_written_before_ts_started_make_no_tickets(app_factory: A
     assert len(logs(fake)) == 1 and f"игрок {P2}" in logs(fake)[0]
 
 
-async def test_a_code_from_the_base_of_codes_makes_ww(app_factory: AppFactory, fake: FakeTelegram,
-                                                     cfg: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
-    """D-TS-5: a code the base knows types the ticket WW at once, even without a withdrawal word."""
-    async def known(conn: Any, codes: Any) -> str | None:
-        return "tfVQ" if "tfVQ" in codes else None
+async def test_a_code_of_a_withdrawal_of_the_player_makes_ww(
+        app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    """D-TS-5: a code of a withdrawal of this player types the ticket WW at once, even without a withdrawal word."""
+    async def known(db: Any, tg_id: int, codes: Any) -> Any:
+        return SimpleNamespace(code="tfVQ") if tg_id == P1 and "tfVQ" in codes else None
 
     monkeypatch.setattr(TS_codes, "find", known)
     app = await ts_app(app_factory, fake, cfg)
@@ -174,12 +175,12 @@ async def test_a_code_from_the_base_of_codes_makes_ww(app_factory: AppFactory, f
     await wait_for(lambda: typed(app, P1), timeout=10, what="C-ticket by the code")
     assert [(r["ticket"], r["reason"], r["trigger_text"]) for r in await tickets(app, P1)] == [("WW", "code", "tfVQ")]
     await wait_for(lambda: logs(fake), what="the record in logs")
-    assert logs(fake)[0].endswith("· триггер: код вывода «tfVQ» найден в базе кодов")
+    assert logs(fake)[0].endswith("· триггер: код вывода «tfVQ» найден в выводах игрока")
 
 
-async def test_a_code_the_base_does_not_know_leaves_it_to_the_triggers(app_factory: AppFactory, fake: FakeTelegram,
-                                                                      cfg: dict[str, Any]) -> None:
-    """The base is a stub now: a code is never found, the triggers decide; no trigger in the minute -> Q."""
+async def test_a_code_without_a_withdrawal_of_the_player_leaves_it_to_the_triggers(
+        app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any]) -> None:
+    """No withdrawal of the player has the code (here: no orders at all): the triggers decide; none -> Q."""
     cfg["modules"]["ticket_system"]["config"]["burst_s"] = 3.0
     app = await ts_app(app_factory, fake, cfg)
     fake.post(P1, P1, "1 758 918 313 / rywT")  # a code alone: not found, no trigger
@@ -204,8 +205,9 @@ async def test_a_typed_ticket_is_not_searched_any_more(app_factory: AppFactory, 
     await wait_for(lambda: _messages(app, P1, 2), what="the second message in the ticket")
     rows = await app.db.pool.fetch("SELECT d_rules, w_rules, codes FROM ts_ticket_messages m JOIN ts_tickets t "
                                    "ON t.id = m.ticket_id WHERE t.tg_id = $1 ORDER BY m.msg_id", P1)
+    # After D no trigger is looked for; code candidates are kept for every message (the WW flow, D-AS-9).
     assert [(list(r["d_rules"]), list(r["w_rules"]), list(r["codes"])) for r in rows] == [
-        (["d.deposit"], [], []), ([], [], [])]  # after D nothing is looked for
+        (["d.deposit"], [], []), ([], [], ["tfVQ"])]
     assert [r["ticket"] for r in await tickets(app, P1)] == ["D"]
 
 

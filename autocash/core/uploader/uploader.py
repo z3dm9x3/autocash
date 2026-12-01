@@ -28,15 +28,16 @@ _INSERT_MESSAGES = """
 INSERT INTO messages (
     scope_id, chat_id, msg_id, version, msg_date, trace_id, account_id, event, source, policy, origin,
     sender_id, sender_role, can_command, source_roles, src_priority, edit_date, received_at, reply_to,
-    media_type, media_ref, text, text_hash, features, is_command, manifest_version, config_version,
-    dedup_key, dedup_exact, sorted_at)
+    media_type, media_ref, file_name, forwarded, text, text_hash, features, is_command, manifest_version,
+    config_version, dedup_key, dedup_exact, sorted_at)
 SELECT (e->>'scope_id')::bigint, (e->>'chat_id')::bigint, (e->>'msg_id')::bigint, (e->>'version')::bigint,
        to_timestamp((e->>'msg_date')::float8), (e->>'trace_id')::uuid, (e->>'account_id')::bigint,
        e->>'event', e->>'source', e->>'policy', e->>'origin', (e->>'sender_id')::bigint, e->>'sender_role',
        (e->>'can_command')::boolean,
        ARRAY(SELECT jsonb_array_elements_text(e->'source_roles')), (e->>'src_priority')::int,
        to_timestamp((e->>'edit_date')::float8), to_timestamp((e->>'received_at')::float8),
-       (e->>'reply_to')::bigint, e->>'media_type', e->>'media_ref', e->>'text', e->>'text_hash',
+       (e->>'reply_to')::bigint, e->>'media_type', e->>'media_ref', e->>'file_name', (e->>'forwarded')::boolean,
+       e->>'text', e->>'text_hash',
        NULLIF(e->'features', 'null'::jsonb), (e->>'is_command')::boolean, e->>'manifest_version',
        e->>'config_version', e->>'dedup_key', (e->>'dedup_exact')::boolean,
        CASE WHEN e->>'policy' = 'full' THEN NULL ELSE now() END

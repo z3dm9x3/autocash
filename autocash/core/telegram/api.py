@@ -5,13 +5,15 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal, Protocol, TypeVar
+from typing import Any, Literal, Protocol, TypeVar
 
 ChatKind = Literal["supergroup", "channel", "group", "private", "unknown"]
 # "joined" / "left": the account itself entered or left the chat (left also covers a deleted chat).
 # "draft": the cloud draft of a private dialog of the account changed (text: the draft, msg_id 0); only
 # the draft hooks of the Gateway see it, it is never stored (D-QK2-1).
-EventKind = Literal["new", "edit", "delete", "joined", "left", "draft"]
+# "reaction": the reactions of a message changed (msg_id, `reactions` - how many there are now); only the
+# reaction hooks of the Gateway see it, it is never stored (D-FC-2).
+EventKind = Literal["new", "edit", "delete", "joined", "left", "draft", "reaction"]
 T = TypeVar("T")
 
 
@@ -34,6 +36,19 @@ class RawEvent:
     chat_title: str | None = None
     source: str = "live"
     pts: int | None = None  # channel/supergroup update counter, when the update carries it
+    # The text exactly as Telegram has it, without markdown (None: the same as `text`). Modules that parse
+    # fixed text formats need it: a bold header comes as `**[HEADER]**` in `text` (D-SS-3).
+    plain: str | None = None
+    file_name: str | None = None  # the name of an attached document, as the sender's client gave it
+    # The formatting of `plain` exactly as Telegram has it (custom emoji, links, ...): Telethon entities as
+    # dicts, `{"_": "MessageEntityBold", "offset": 0, "length": 4}`, offsets in UTF-16 units. None: no
+    # formatting or not given. Only modules that must resend a text unchanged need it (D-CBC-3).
+    entities: tuple[dict[str, Any], ...] | None = None
+    # A forward of a channel post: the marked id of the channel and the number of the post (D-CBC-4).
+    fwd_chat_id: int | None = None
+    fwd_msg_id: int | None = None
+    # kind "reaction" (D-FC-2): the number of reactions the message has now (0: all were taken back).
+    reactions: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,8 +105,11 @@ class TelegramClient(Protocol):
         ...
 
     async def send_message(self, chat_id: int, text: str, *, random_id: int, reply_to: int | None = None,
-                           clear_draft: bool = False) -> int:
-        """`clear_draft`: Telegram also empties the cloud draft of the chat (QuickCast2, D-QK2-2)."""
+                           clear_draft: bool = False, entities: list[dict[str, Any]] | None = None,
+                           media_from: tuple[int, int] | None = None) -> int:
+        """`clear_draft`: Telegram also empties the cloud draft of the chat (QuickCast2, D-QK2-2).
+        `entities` (D-CBC-3): `text` is plain and goes with this formatting as is (no markdown).
+        `media_from` (chat, message): the picture / file of that message goes with `text` as its caption."""
         ...
 
     async def pin_message(self, chat_id: int, msg_id: int) -> None:
@@ -101,6 +119,28 @@ class TelegramClient(Protocol):
     async def delete_messages(self, chat_id: int, msg_ids: list[int]) -> int:
         """Delete for everyone (Outbox action "delete", D-OBX-8); returns how many were deleted (0: none,
         e.g. not ours and no admin right, or already gone). A refusal of Telegram raises TelegramError."""
+        ...
+
+    async def forward_message(self, chat_id: int, from_chat_id: int, msg_id: int, *, random_id: int,
+                              reply_to: int | None = None) -> int:
+        """Forward one message of `from_chat_id` to `chat_id` (Outbox action "forward", D-CB-2); returns the
+        id of the copy in `chat_id`. `reply_to`: the copy answers that message of `chat_id` (D-AS-9)."""
+        ...
+
+    async def send_reaction(self, chat_id: int, msg_id: int, emoji: str) -> None:
+        """Put the reaction `emoji` on a message (Outbox action "react", D-OBX-9)."""
+        ...
+
+    async def edit_message(self, chat_id: int, msg_id: int, text: str, *,
+                           entities: list[dict[str, Any]] | None = None) -> None:
+        """Replace the text of an own message (Outbox action "edit", D-CB-2). The same text: Telegram
+        answers MESSAGE_NOT_MODIFIED (TelegramError). `entities` (D-FC-4): `text` is plain and goes with this
+        formatting as is, as in send_message."""
+        ...
+
+    async def resolve_username(self, username: str) -> int:
+        """The marked id of a public @username (user, bot, group or channel); a read, one request (D-CB-3).
+        The access hash stays in the cache of this account, so it can write there afterwards."""
         ...
 
     async def get_dialogs(self) -> list[DialogInfo]: ...

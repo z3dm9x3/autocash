@@ -48,6 +48,46 @@ class Schedule:
                 return end
         return datetime.combine(local.date() - timedelta(days=7), time(0), MSK)
 
+    def _windows(self, at: datetime, days: int = 15) -> list[tuple[datetime, datetime]]:
+        """The working periods from the day of `at` on (Moscow days), as aware datetimes."""
+        local = at.astimezone(MSK)
+        out = []
+        for ahead in range(days):
+            day = local.date() + timedelta(days=ahead)
+            if day.weekday() not in self.days:
+                continue
+            start = datetime.combine(day, self.start, MSK)
+            end = (datetime.combine(day + timedelta(days=1), time(0), MSK) if self.end == time.max
+                   else datetime.combine(day, self.end, MSK))
+            out.append((start, end))
+        return out
+
+    def next_open(self, at: datetime) -> datetime | None:
+        """`at` itself in working hours, else the start of the next working period (None: no working days)."""
+        for start, end in self._windows(at):
+            if end > at:
+                return max(start, at)
+        return None
+
+    def add_open(self, at: datetime, seconds: float) -> datetime | None:
+        """The moment when `seconds` of working time have passed since `at`; non-working time is not
+        counted (D-AS-9). None: no working days."""
+        left = timedelta(seconds=seconds)
+        cursor = at
+        while True:
+            windows = self._windows(cursor)
+            if not windows:
+                return None
+            for start, end in windows:
+                if end <= cursor:
+                    continue
+                begin = max(start, cursor)
+                if end - begin >= left:
+                    return begin + left
+                left -= end - begin
+                cursor = end
+            cursor = max(cursor, windows[-1][1])
+
     def describe(self) -> str:
         days = sorted(self.days)
         if days == list(range(7)):

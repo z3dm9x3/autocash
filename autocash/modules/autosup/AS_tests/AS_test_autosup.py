@@ -111,16 +111,20 @@ async def test_an_id_with_spaces_is_written_back_normalized_and_that_message_pin
         ("autosup", "pin", "dialog", ACCOUNT, True)]
 
 
-async def test_second_contact_takes_the_id_from_the_history(app_factory: AppFactory, fake: FakeTelegram,
-                                                            cfg: dict[str, Any]) -> None:
-    old_id = old_message(fake, OLD, "мой айди 1987654321")
+async def test_the_first_contact_is_only_for_a_person_without_a_player_id(
+        app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any]) -> None:
+    """D-AS-10: a person new to the system who already has a PlayerID (a pair from the cards) is not asked by the
+    first contact; the history of an old dialog is not searched any more."""
+    old_message(fake, OLD, "мой айди 1987654321")
     app = await as_app(app_factory, fake, cfg)
+    await players_store.add_link(app.db.pool, NEW, "5550001", source="test")
+    fake.post(NEW, NEW, "Здравствуйте")
     fake.post(OLD, OLD, "снова пишу")
-    await wait_for(lambda: fake.pins, what="the pin")
-    assert fake.pins == [(ACCOUNT, OLD, old_id)] and sent_to(fake, OLD) == []  # no request: the ID is known
-    assert (await player_of(app, OLD))[1] == ["1987654321"]
-    row = await app.db.pool.fetchrow("SELECT contact, found_in FROM as_dialogs WHERE tg_id = $1", OLD)
-    assert dict(row) == {"contact": "second", "found_in": "history"}
+    await wait_for(lambda: sent_to(fake, OLD) == [ASK], what="the request of the ID (old dialog, no PlayerID)")
+    await asyncio.sleep(1.5)
+    await app.idle()
+    assert sent_to(fake, NEW) == [] and fake.pins == []  # a PlayerID: no request; no ID taken from the history
+    assert await app.db.pool.fetchval("SELECT count(*) FROM as_dialogs WHERE tg_id = $1", NEW) == 0
 
 
 async def test_second_contact_without_an_id_asks_as_the_first_but_stays_second(
@@ -143,7 +147,7 @@ async def test_switched_off_autosup_sends_nothing(app_factory: AppFactory, fake:
     await wait_for(lambda: _done(app), what="the protocol run")
     assert sent_to(fake, NEW) == [] and fake.pins == []
     assert await app.db.pool.fetchval("SELECT done_modules FROM protocol_runs") == []
-    assert await app.db.pool.fetchval("SELECT role FROM rm_users WHERE tg_id = $1", NEW) == "guest"
+    assert await app.db.pool.fetchval("SELECT role FROM rm_users WHERE tg_id = $1", NEW) == "user"
 
 
 async def _done(app: App) -> bool:

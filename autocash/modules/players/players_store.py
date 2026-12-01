@@ -156,6 +156,20 @@ async def set_state(pool: asyncpg.Pool, tg_id: int, mel_id: str, state: str, *, 
         return "done"
 
 
+async def staff_links(pool: asyncpg.Pool, tg_ids: list[int], *, author: str) -> int:
+    """Active links of these TGIDs (users who are staff now) become staff links; each player is recomputed.
+    Returns how many links changed (normally none: one indexed read)."""
+    if not tg_ids:
+        return 0
+    rows = await pool.fetch(
+        "SELECT tg_id, mel_id FROM players_links WHERE state = 'active' AND tg_id = ANY($1::bigint[])", tg_ids)
+    n = 0
+    for r in rows:
+        if await set_state(pool, int(r["tg_id"]), str(r["mel_id"]), "staff", author=author) == "done":
+            n += 1
+    return n
+
+
 async def _recompute(conn: asyncpg.Connection, player_id: int, link_id: int, author: str | None) -> None:
     """Rebuild a player from its active links: parts that lost their connection become new players."""
     nodes = await conn.fetch("SELECT kind, value FROM players_nodes WHERE player_id = $1", player_id)

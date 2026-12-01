@@ -56,6 +56,7 @@ class Runtime:
     sources: dict[int, SourceRuntime]
     unknown_policy: Policy
     private_rules: list[CompiledRule] = field(default_factory=list)
+    role_rules: dict[str, list[CompiledRule]] = field(default_factory=dict)  # defaults.template_by_role
     # Users, groups, roles and rights (D-RM-7): shared by every Runtime of one ConfigStore.
     directory: Directory = field(default_factory=Directory)
     _groups: dict[int, SourceRuntime] = field(default_factory=dict)
@@ -92,10 +93,11 @@ class Runtime:
             if role is None:
                 return src
             # The role given by Role Manager wins over the roles written in `sources`.
-            return SourceRuntime(src.cfg, directory.policy(role), frozenset({role}), src.rules)
+            return SourceRuntime(src.cfg, directory.policy(role), frozenset({role}),
+                                 src.rules + self.role_rules.get(role, []))
         if role is not None:
             return SourceRuntime(SourceCfg(chat_id=chat_id, roles=[role]), directory.policy(role),
-                                 frozenset({role}), [])
+                                 frozenset({role}), self.role_rules.get(role, []))
         # A group without a role: "other" - known to exist, not read (D-RM-2).
         return SourceRuntime(SourceCfg(chat_id=chat_id), directory.policy(OTHER), frozenset({OTHER}),
                              [], known=False)
@@ -103,7 +105,7 @@ class Runtime:
     def sender_role(self, src: SourceRuntime, sender_id: int | None, anonymous: bool) -> str:
         if anonymous or sender_id is None:
             return "chat"
-        role = src.cfg.senders.get(sender_id)
+        role = src.cfg.senders.get(sender_id) or self.config.defaults.senders.get(sender_id)
         if role:
             return role
         role = self.directory.users.get(sender_id)
@@ -145,6 +147,8 @@ def build_runtime(raw: dict[str, Any]) -> Runtime:
         for src in cfg.sources:
             sources[src.chat_id] = SourceRuntime(src, _policy(cfg, src), frozenset(src.roles), _rules(cfg, src))
         private_rules = _rules(cfg, SourceCfg(chat_id=1, template=cfg.defaults.private_template))
+        role_rules = {role: _rules(cfg, SourceCfg(chat_id=1, template=name))
+                      for role, name in cfg.defaults.template_by_role.items()}
         # Reaction rules are checked before they apply: conditions, templates, actions (FT-13.2).
         from autocash.core.reactions.engine import RuleConfigError, validate_rule
 
@@ -157,7 +161,7 @@ def build_runtime(raw: dict[str, Any]) -> Runtime:
         raise ConfigError(str(exc)) from exc
     canonical = json.dumps(cfg.model_dump(mode="json"), sort_keys=True, ensure_ascii=False)
     version = hashlib.sha256(canonical.encode()).hexdigest()[:12]
-    return Runtime(version, cfg, manifest, sources, cfg.defaults.unknown_chat_policy, private_rules)
+    return Runtime(version, cfg, manifest, sources, cfg.defaults.unknown_chat_policy, private_rules, role_rules)
 
 
 def _policy(cfg: Config, src: SourceCfg) -> Policy:

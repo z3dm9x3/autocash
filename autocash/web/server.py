@@ -1,4 +1,4 @@
-"""The web admin (stage 5, FT-13.5; docs/decisions.md D-5-1..D-5-6).
+"""The web admin (stage 5, FT-13.5; knowledge/decisions.md D-5-1..D-5-6).
 
 A small aiohttp server inside the Autocash process: it reads PostgreSQL through the reports
 pool (statement timeout, NFT-15), shows the same texts as the commands /status, /trace,

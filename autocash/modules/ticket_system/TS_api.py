@@ -2,7 +2,7 @@
 
 TS writes nothing to Telegram. A module that talks to players (Autosup) passes each private message of a
 player here with `receive`. While the ticket has no type (the first `burst_s` from its first message),
-C-ticket checks every message: a withdrawal code found in the base of codes -> WW; else the triggers
+C-ticket checks every message: a code of a withdrawal of this player (TS_codes) -> WW; else the triggers
 (D only -> D, WW only -> WW, both -> Q); nothing in the whole minute -> Q (TS_module, in the background).
 Once typed, nothing is searched any more. The type is written with the protocol ticket.d | ticket.ww |
 ticket.q in the same transaction; those protocols are how TS hands its results to the other modules.
@@ -104,7 +104,8 @@ async def receive(pool: asyncpg.Pool, runtime: Any, msg: PlayerMessage) -> bool:
         ticket_id = int(ticket["id"])
         # C-ticket looks only while the type is open: a typed ticket (D, WW or Q) is not searched any more.
         searching = ticket["ticket"] is None and msg.msg_date <= ticket["decide_by"]
-        codes = code_candidates(msg.text, cfg.code_exclusions) if searching else []
+        # Code candidates are kept for every message: the flow of a WW ticket waits for the code (D-AS-9).
+        codes = code_candidates(msg.text, cfg.code_exclusions)
         found = hits(msg.text, msg.media_type, rules(cfg)) if searching else []
         added = await conn.fetchval(
             "INSERT INTO ts_ticket_messages (account_id, msg_id, ticket_id, msg_date, media_type, d_rules, w_rules, "
@@ -117,10 +118,10 @@ async def receive(pool: asyncpg.Pool, runtime: Any, msg: PlayerMessage) -> bool:
                            "updated_at = now() WHERE id = $1", ticket_id, msg.msg_date)
         if not searching:
             return False
-        # 1. A code the player sent: a known withdrawal code -> WW at once (D-TS-5).
-        known = await TS_codes.find(conn, codes) if codes else None
+        # 1. A code the player sent: a withdrawal of this player with it -> WW at once (D-TS-5).
+        known = await TS_codes.find(conn, msg.tg_id, codes) if codes else None
         if known is not None:
-            return await set_ticket(conn, ticket_id, WW, "code", [Hit("w.code", WW, known)], msg.msg_id)
+            return await set_ticket(conn, ticket_id, WW, "code", [Hit("w.code", WW, known.code)], msg.msg_id)
         # 2. The triggers: D only -> D, WW only -> WW, both -> Q; nothing -> wait (Q when the minute ends).
         decided = decide(found)
         if decided is None:
@@ -141,3 +142,110 @@ async def set_ticket(conn: asyncpg.Connection, ticket_id: int, ticket: str, reas
         "ticket_id": ticket_id, "tg_id": int(row["tg_id"]), "account_id": int(row["account_id"]),
         "ticket": ticket, "reason": reason, "rules": sorted({h.rule for h in found}), "trigger": fragments,
         "msg_id": msg_id})
+
+
+# ---- the case of a ticket: the stage of its flow (D-TS-6) -------------------------------------------------
+# A typed ticket goes through the flow of its type: <type>1..<type>9 are the stages (WW1, WW2, D1 ...),
+# <type-letter>Q-<what> a request to the player that waits for his answer (WQ-id, WQ-code), <letter>E-<what>
+# an error (WE-permission, WE-timeout). C and Q tickets have no stages. The module that talks to the player
+# (Autosup) drives the flow and writes the case here; every change is journaled (ts_case_journal).
+CASE_STAGES = {
+    # The opening of a ticket (D-TS-7, AS_open): what is asked before the flow of the type begins.
+    "CQ-type": "спросили, вывод или депозит",
+    "Q-id": "ни ID, ни признака за первую минуту",
+    "DQ-id": "ждём ID игрока (депозит)",
+    "D1": "ID получен; флоу депозита — позже",
+    "DE-timeout": "игрок не ответил за отведённое время",
+    "WQ-id": "ждём ID игрока",
+    "WQ-code": "ждём код вывода",
+    "WW1": "код получен, ищем вывод",
+    "WW2": "заявка переслана игроку",
+    "WE-permission": "заявка найдена, у аккаунта нет доступа к группе",
+    "WE-timeout": "игрок не ответил за отведённое время",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class OpenTicket:
+    id: int
+    tg_id: int
+    account_id: int
+    ticket: str | None
+    case_state: str | None
+    case_asked_at: datetime | None
+    case_deadline: datetime | None
+
+
+_OPEN = ("SELECT id, tg_id, account_id, ticket, case_state, case_asked_at, case_deadline FROM ts_tickets "
+         "WHERE {where}")
+
+
+def _open(row: Any) -> OpenTicket | None:
+    return None if row is None else OpenTicket(
+        id=int(row["id"]), tg_id=int(row["tg_id"]), account_id=int(row["account_id"]), ticket=row["ticket"],
+        case_state=row["case_state"], case_asked_at=row["case_asked_at"], case_deadline=row["case_deadline"])
+
+
+async def open_ticket(db: Any, tg_id: int) -> OpenTicket | None:
+    """The open ticket of a player, or None."""
+    return _open(await db.fetchrow(_OPEN.format(where="tg_id = $1 AND state = 'open'"), tg_id))
+
+
+async def ticket(db: Any, ticket_id: int) -> OpenTicket | None:
+    return _open(await db.fetchrow(_OPEN.format(where="id = $1"), ticket_id))
+
+
+async def set_case(db: Any, ticket_id: int, state: str, *, expect: tuple[str | None, ...],
+                   deadline: datetime | None = None, asked: bool = False, code: str | None = None,
+                   msg_id: int | None = None, order: tuple[int, int] | None = None, note: str | None = None) -> bool:
+    """Move the case of a ticket to `state` if it is now one of `expect` (None: no case yet).
+
+    Returns False when the case moved meanwhile (another task took it): the caller does nothing then.
+    `deadline`: the wait of a request ends then (NULL for the other stages); `asked`: the request was queued now.
+    """
+    if state not in CASE_STAGES:
+        raise ValueError(f"unknown case stage {state!r}")
+    states = [s for s in expect if s is not None]
+    row = await db.fetchrow(
+        "WITH upd AS (UPDATE ts_tickets SET case_state = $2, case_at = now(), case_deadline = $4, "
+        "case_asked_at = CASE WHEN $5 THEN now() ELSE case_asked_at END, "
+        "case_code = coalesce($6, case_code), case_msg_id = coalesce($7, case_msg_id), "
+        "case_order_chat = coalesce($8, case_order_chat), case_order_msg = coalesce($9, case_order_msg), "
+        "updated_at = now() WHERE id = $1 AND (case_state = ANY($3::text[]) OR ($10 AND case_state IS NULL)) "
+        "RETURNING id) "
+        "INSERT INTO ts_case_journal (ticket_id, state, code, msg_id, note) SELECT id, $2, $6, $7, $11 FROM upd "
+        "RETURNING ticket_id",
+        ticket_id, state, states, deadline, asked, code, msg_id, order[0] if order else None,
+        order[1] if order else None, None in expect, note)
+    if row is not None:
+        log.info("TS: ticket %s -> %s%s", ticket_id, state, f" ({note})" if note else "")
+    return row is not None
+
+
+async def prolong(db: Any, ticket_id: int, until: datetime) -> bool:
+    """A ticket without a type looks for the triggers until `until` (the player was asked "вывод или депозит?",
+    D-TS-7); no type by then -> Q, as at the end of the first minute. False: the ticket is typed already."""
+    row = await db.fetchval("UPDATE ts_tickets SET decide_by = greatest(decide_by, $2), updated_at = now() "
+                            "WHERE id = $1 AND ticket IS NULL RETURNING id", ticket_id, until)
+    return row is not None
+
+
+async def first_msg(db: Any, ticket_id: int) -> tuple[int, datetime] | None:
+    """(the first message, its date) of a ticket."""
+    row = await db.fetchrow("SELECT first_msg_id, opened_at FROM ts_tickets WHERE id = $1", ticket_id)
+    return None if row is None else (int(row["first_msg_id"]), row["opened_at"])
+
+
+async def mark_asked(db: Any, ticket_id: int, deadline: datetime | None) -> None:
+    """The request of the current stage was queued now (a request held back earlier, e.g. while the ID
+    protocol was in its grace)."""
+    await db.execute("UPDATE ts_tickets SET case_asked_at = now(), case_deadline = $2, updated_at = now() "
+                     "WHERE id = $1", ticket_id, deadline)
+
+
+async def code_messages(db: Any, ticket_id: int, only_msg: int | None = None) -> list[tuple[int, list[str]]]:
+    """Messages of the ticket with code candidates (all, or the one `only_msg`), newest first: (msg_id, codes)."""
+    rows = await db.fetch(
+        "SELECT msg_id, codes FROM ts_ticket_messages WHERE ticket_id = $1 AND codes <> '{}' "
+        "AND ($2::bigint IS NULL OR msg_id = $2) ORDER BY msg_date DESC, msg_id DESC", ticket_id, only_msg)
+    return [(int(r["msg_id"]), list(r["codes"])) for r in rows]

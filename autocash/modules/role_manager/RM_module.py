@@ -17,7 +17,7 @@ from typing import ClassVar
 
 from autocash.core.commands.rights import can_run, deny
 from autocash.core.config.loader import Runtime
-from autocash.core.directory import GUEST
+from autocash.core.directory import USER
 from autocash.core.record import MessageRecord
 from autocash.core.trace.codes import Reason, Status
 from autocash.modules.api import Context, Event, Module, Services
@@ -32,7 +32,15 @@ USAGE = ("Использование:\n"
          "/grole <ID группы> <роль> — роль группы; /grole <ID группы> — показать\n"
          "/urole <TGID> <роль> — роль пользователя; /urole <TGID> — показать\n"
          "/rm set <ID> <роль> — то же: по роли понятно, группа это или пользователь\n"
-         "/rm ? — в группе: роль этой группы")
+         "/rm ? — в группе: роль этой группы\n"
+         "/rm id — TGID этого чата: группы или личного диалога")
+
+
+def chat_id_text(chat_id: int) -> str:
+    """/rm id: the TGID of the chat the command was written in (D-RM-19)."""
+    if chat_id > 0:
+        return f"Личный диалог: TGID {chat_id}"
+    return f"Группа: TGID {chat_id}\nДля /grole: {bare(chat_id)}"
 
 
 class RoleManagerModule(Module):
@@ -95,6 +103,8 @@ class RoleManagerModule(Module):
         ctx.reply(text, rule=f"command.{name}", kind="command_reply")
 
     async def _rm(self, args: list[str], chat_id: int, author: int) -> str:
+        if [a.lower() for a in args] == ["id"]:
+            return chat_id_text(chat_id)
         if args == ["?"]:
             if chat_id > 0:
                 return "/rm ? работает в группе: показывает роль этой группы."
@@ -126,7 +136,7 @@ class RoleManagerModule(Module):
         data = {"account_id": rec.account_id, "chat_id": rec.chat_id, "msg_id": rec.msg_id, "trace_id": rec.trace_id}
         added = await store.add_contact(self.svc.db.pool, tg_id, protocol, data)
         if added:
-            self.rt().directory.set_user(tg_id, GUEST)
+            self.rt().directory.set_user(tg_id, USER)
             self.svc.wake_protocols()
             log.info("RM: new user %s (%s via account %s)", tg_id, protocol, rec.account_id)
         else:

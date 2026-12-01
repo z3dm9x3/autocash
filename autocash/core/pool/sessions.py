@@ -6,7 +6,7 @@ the API credentials of the account, encrypted with a key that never lies next to
 account to the pool, a file vanishing removes it - no restart, no code change.
 
 Format: b"ACS1" | nonce (16) | AES-256-CTR ciphertext | HMAC-SHA256 tag (32), encrypt-then-MAC
-with two keys derived from the master key (docs/decisions.md, D-1b-1).
+with two keys derived from the master key (knowledge/decisions.md, D-1b-1).
 """
 
 from __future__ import annotations

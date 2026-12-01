@@ -1,7 +1,7 @@
 -- Messages, partitioned by month of the message date (FT-5.1, FT-5.4).
 -- scope_id = 0 for supergroups/channels (message ids are shared by all accounts),
 -- scope_id = account id for private chats and basic groups (ids are per account).
--- version = 0 for a new message, unix time of edit_date for an edit (see docs/decisions.md).
+-- version = 0 for a new message, unix time of edit_date for an edit (see knowledge/decisions.md).
 CREATE SEQUENCE messages_ingest_seq;
 
 CREATE TABLE messages (

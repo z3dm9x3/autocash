@@ -17,6 +17,15 @@ Modules create tasks (OBX_tasks); the Outbox sends them by its rules:
     account is left the task ends not_delivered DELETE_FAILED, reported to the monitor log and to logs.
   * not_before: a task is not routed before its time (SCHEDULED); a send with delete_after_s makes a
     delete task of the sent message after delivery.
+  * forward / edit and chains (D-CB-2): a forward is delivered like a send (its copy has a number); an edit
+    changes an own message (MESSAGE_NOT_MODIFIED counts as done). A send or forward with a chain makes, after
+    delivery, the task of the next step: the same account, the same chat, an answer to the delivered message
+    when the step asks for it. A step that finally failed ends the chain.
+  * an edit that may be resent (D-FC-3): its sender can not edit for `edit_resend_after_s` (paused, restricted,
+    lost) or the message is gone - the text goes as a new message from another account of the chat, the old one
+    is deleted; the task ends with the new message and its account.
+  * a send may carry its formatting as is (`entities`, D-CBC-3) and the media of another message the account
+    sees (`media_chat_id` / `media_msg_id`, D-CBC-5): one limiter call, which reads that message and sends.
 Each account sends its tasks one by one, different accounts send in parallel (FT-9.2).
 """
 
@@ -41,7 +50,7 @@ from autocash.core.outbox.OBX_antiflood import Antiflood
 from autocash.core.outbox.OBX_express import Express
 from autocash.core.outbox.OBX_fuse import Fuse
 from autocash.core.outbox.OBX_router import Decision, choose, choose_reader
-from autocash.core.outbox.OBX_tasks import OutboundDraft, insert_outbound
+from autocash.core.outbox.OBX_tasks import OutboundDraft, insert_outbound, next_step
 from autocash.core.pool.limiter import CLIENT_REPLY, COMMAND_REPLY, NOTIFY
 from autocash.core.pool.pool import Account, AccountPool
 from autocash.core.pool.scheduler import SEND, Scheduler
@@ -54,7 +63,7 @@ from autocash.core.trace.codes import Reason, Status
 log = logging.getLogger(__name__)
 
 # Methods that write to Telegram: paced by the Outbox queue; every other method is a read (D-OBX-7).
-WRITE_METHODS = frozenset({"send", "pin", "delete"})
+WRITE_METHODS = frozenset({"send", "pin", "delete", "forward", "edit", "react"})
 
 # Task kind -> API budget class of the pool limiter (FT-10.2).
 _BUDGET = {"command_reply": COMMAND_REPLY, "client_reply": CLIENT_REPLY}
@@ -62,7 +71,7 @@ _BUDGET = {"command_reply": COMMAND_REPLY, "client_reply": CLIENT_REPLY}
 _LOAD = """
 SELECT id, priority, chat_id, dialog_account_id, stage, account_id, finished_at, kind, action, binding,
        extract(epoch FROM expires_at)::float8 AS expires, extract(epoch FROM not_before)::float8 AS not_before,
-       prefer_account_id, target_msg_id
+       prefer_account_id, target_msg_id, may_resend, extract(epoch FROM queued_at)::float8 AS queued
 FROM outbound_tasks WHERE id = $1
 """
 _ASSIGN = """
@@ -87,6 +96,17 @@ UPDATE outbound_tasks SET status = 'waiting', reason_code = $2, last_wait_reason
        wait_until = CASE WHEN $3::float8 IS NULL THEN expires_at ELSE to_timestamp($3::float8) END
 WHERE id = $1 AND finished_at IS NULL
 """
+# An edit of a message that is gone: an edit that may be resent goes as a new message (D-FC-3).
+_EDIT_GONE = frozenset({"MESSAGE_ID_INVALID", "MESSAGE_AUTHOR_REQUIRED", "MESSAGE_EDIT_TIME_EXPIRED"})
+
+
+def _entities(raw: Any) -> list[dict[str, Any]] | None:
+    if raw is None:
+        return None
+    value: list[dict[str, Any]] = json.loads(raw) if isinstance(raw, str) else raw
+    return value
+
+
 _ATTEMPT = "INSERT INTO outbound_attempts (task_id, account_id, result, error_code) VALUES ($1, $2, $3, $4)"
 
 
@@ -112,6 +132,10 @@ class _Task:
     prefer: int | None = None  # unbound task: the account tried first
     target: int | None = None  # action delete: the message
     tried: set[int] = field(default_factory=set)  # action delete: accounts that could not delete it
+    may_resend: bool = False  # action edit (D-FC-3): may go as a new message from another account
+    queued: float | None = None  # when the task was made (epoch)
+    resend: bool = False  # the edit goes as a new message (D-FC-3)
+    gone: bool = False  # the message of the edit is gone: nothing to delete after a resend
 
 
 class Outbox:
@@ -238,7 +262,8 @@ class Outbox:
         recent = await self._db.pool.fetch(
             "SELECT a.account_id, t.chat_id, extract(epoch FROM now() - a.at)::float8 AS age FROM outbound_attempts a "
             "JOIN outbound_tasks t ON t.id = a.task_id WHERE a.at > now() - interval '60 seconds' "
-            "AND a.result IN ('delivered', 'duplicate', 'pinned', 'deleted') AND a.account_id IS NOT NULL "
+            "AND a.result IN ('delivered', 'duplicate', 'pinned', 'deleted', 'edited', 'resent') "
+            "AND a.account_id IS NOT NULL "
             "ORDER BY a.at")
         now = time.monotonic()
         for rec in recent:
@@ -339,7 +364,8 @@ class Outbox:
                 return
             task = _Task(row["id"], row["priority"], row["chat_id"], row["dialog_account_id"], row["expires"],
                          row["kind"], row["action"], row["binding"] != "none", not_before=row["not_before"],
-                         prefer=row["prefer_account_id"], target=row["target_msg_id"])
+                         prefer=row["prefer_account_id"], target=row["target_msg_id"],
+                         may_resend=bool(row["may_resend"]), queued=row["queued"])
             if task.action == "delete":
                 # Accounts that already failed to delete the message are not tried again (also after a restart).
                 task.tried = {int(r["account_id"]) for r in await self._db.pool.fetch(
@@ -349,6 +375,8 @@ class Outbox:
                 # The process died during a send: only the same account can repeat it with the same
                 # random_id and learn that the message was already delivered (FT-9.3).
                 task.pinned = row["account_id"]
+                if task.may_resend and task.pinned is not None and task.pinned != task.dialog_account_id:
+                    task.resend = True  # it died resending: the same account repeats the send (D-FC-3)
             self._tasks[task_id] = task
         if task.sending:
             return
@@ -400,7 +428,8 @@ class Outbox:
             return False
         if task.action == "delete":
             return account_id in self._delete_left(task)
-        if task.bound and task.dialog_account_id is not None and account_id != task.dialog_account_id:
+        if (task.bound and task.dialog_account_id is not None and account_id != task.dialog_account_id
+                and not task.resend):
             return False
         return task.chat_id > 0 or task.pinned == account_id or account_id in self._senders(task.chat_id)
 
@@ -426,6 +455,8 @@ class Outbox:
             found = choose(left, self.antiflood, lambda a: self._queues[a].qsize() if a in self._queues else 0,
                            self._scheduler.account_for(SEND, task.chat_id))
             return (found, None, None) if found is not None else (None, Reason.NO_ACCOUNT_IN_CHAT, None)
+        if task.may_resend and task.pinned is None and task.chat_id < 0:
+            return self._choose_edit(task)
         if task.pinned is not None:
             fixed: int | None = task.pinned
         elif task.chat_id > 0:
@@ -451,6 +482,27 @@ class Outbox:
         if decision is None:
             return None, Reason.NO_ACCOUNT_IN_CHAT, None
         return decision, None, None
+
+    def _choose_edit(self, task: _Task) -> tuple[Decision | None, Reason | None, float | None]:
+        """An edit that may be resent (D-FC-3): its sender while it can; past `edit_resend_after_s` without it (or
+        when its pause ends later than that, or the message is gone) another account of the chat sends it anew."""
+        pool, sender = self._pool, task.dialog_account_id
+        senders = self._senders(task.chat_id)
+        if not task.resend and sender is not None and sender in senders:
+            return Decision(sender, False), None, None
+        now = time.time()
+        deadline = (task.queued or now) + self._store.current.config.outbox.edit_resend_after_s
+        state = pool.state(sender) if sender is not None else AccountState.LOST
+        acc = pool.accounts.get(sender) if sender is not None else None
+        until = acc.limiter.paused_until() if acc is not None and state is AccountState.PAUSED else None
+        if not task.resend and now < deadline and (until is None or until < deadline):
+            reason = WAIT_REASON.get(state, Reason.NO_ACCOUNT_IN_CHAT)
+            return None, reason, min(until or deadline, deadline)
+        task.resend = True
+        found = choose([a for a in senders if a != sender] or senders, self.antiflood,
+                       lambda a: self._queues[a].qsize() if a in self._queues else 0,
+                       self._scheduler.account_for(SEND, task.chat_id))
+        return (found, None, None) if found is not None else (None, Reason.NO_ACCOUNT_IN_CHAT, None)
 
     async def _park(self, task: _Task, reason: str, until: float | None, retry: bool = False) -> None:
         task.account = None
@@ -541,7 +593,8 @@ class Outbox:
                                       "FROM outbound_tasks WHERE id = $1", task.id)
             ids = []
             for draft in follow:
-                draft.dedup_key = f"{row['dedup_key']}:{draft.action}"
+                # A chain step brings its own key (D-CB-2); a pin / a delete of the sent message is keyed by it.
+                draft.dedup_key = draft.dedup_key or f"{row['dedup_key']}:{draft.action}"
                 left = max(float(row["left_s"] or 0), 3600.0 if draft.action == "delete" else 60.0)
                 new_id = await insert_outbound(conn, draft, parent_trace_id=str(row["trace_id"]),
                                                module=row["module"], ttl_s=left,
@@ -581,7 +634,8 @@ class Outbox:
         cfg = self._store.current.config.outbox
         row = await self._db.pool.fetchrow(
             "SELECT text, random_id, reply_to, finished_at, pin_msg_id, pin_after_send, target_msg_id, "
-            "delete_after_s, (expires_at IS NOT NULL AND expires_at < now()) AS expired FROM outbound_tasks "
+            "delete_after_s, fwd_chat_id, fwd_msg_id, chain, entities, media_chat_id, media_msg_id, "
+            "(expires_at IS NOT NULL AND expires_at < now()) AS expired FROM outbound_tasks "
             "WHERE id = $1", task.id,
         )
         if row is None or row["finished_at"] is not None:
@@ -600,17 +654,41 @@ class Outbox:
         if task.action == "pin":
             await self._pin(acc, task, int(row["pin_msg_id"]), attempts, cfg)
             return
+        if task.action == "react":
+            await self._pin(acc, task, int(row["target_msg_id"]), attempts, cfg, emoji=row["text"])
+            return
         if task.action == "delete":
             await self._delete(acc, task, int(row["target_msg_id"]), attempts, cfg)
             return
-        self._own.register(chat_id, row["text"])
+        if task.action == "edit" and task.resend:
+            await self._resend(acc, task, row, attempts, cfg)
+            return
+        if task.action == "edit":
+            await self._edit(acc, task, row, attempts, cfg)
+            return
+        if task.action == "forward":
+            method = "forward"
+
+            def call() -> Any:
+                return client.forward_message(chat_id, int(row["fwd_chat_id"]), int(row["fwd_msg_id"]),
+                                              random_id=row["random_id"], reply_to=row["reply_to"])
+        else:
+            method = "send"
+            self._own.register(chat_id, row["text"])
+            extra: dict[str, Any] = {}
+            if row["entities"] is not None:  # the formatting as is (D-CBC-3)
+                raw = row["entities"]
+                extra["entities"] = json.loads(raw) if isinstance(raw, str) else raw
+            if row["media_chat_id"] is not None:  # the media of another message (D-CBC-5)
+                extra["media_from"] = (int(row["media_chat_id"]), int(row["media_msg_id"]))
+
+            def call() -> Any:
+                return client.send_message(chat_id, row["text"], random_id=row["random_id"], reply_to=row["reply_to"],
+                                           **extra)
         try:
             # OBX_Finalized: the message number must come back within confirm_timeout_s.
             msg_id: int | None = await acc.limiter.call(
-                _BUDGET.get(task.kind, NOTIFY), "send",
-                lambda: asyncio.wait_for(client.send_message(chat_id, row["text"], random_id=row["random_id"],
-                                                             reply_to=row["reply_to"]), cfg.confirm_timeout_s),
-            )
+                _BUDGET.get(task.kind, NOTIFY), method, lambda: asyncio.wait_for(call(), cfg.confirm_timeout_s))
             result = "delivered"
         except RandomIdDuplicate:
             msg_id, result = None, "duplicate"  # delivered by a previous attempt
@@ -641,16 +719,119 @@ class Outbox:
             follow.append(OutboundDraft(chat_id=chat_id, text="", rule="delete", kind=task.kind, action="delete",
                                         target_msg_id=msg_id, not_before_s=float(row["delete_after_s"]),
                                         prefer_account=account))
+        follow += self._chain_next(task, row["chain"], account, msg_id)
         await self._finish(task, "delivered", Status.DELIVERED, None, msg_id,
                            attempt=(task.id, account, result, None), follow=follow)
         self.delivered += 1
 
-    async def _pin(self, acc: Account, task: _Task, msg_id: int, attempts: int, cfg: Any) -> None:
-        """Action "pin": silently, for both sides of a private dialog (D-OBX-5)."""
+    @staticmethod
+    def _chain_next(task: _Task, chain: Any, account: int, msg_id: int | None) -> list[OutboundDraft]:
+        """The next step of a chain (D-CB-2), bound to the account that delivered this one."""
+        steps = json.loads(chain) if isinstance(chain, str) else chain
+        if not steps:
+            return []
+        if msg_id is None:
+            # Delivered by an earlier attempt (RANDOM_ID_DUPLICATE): the number is unknown, an answer to it
+            # can not be made; the chain ends here, its owner sees the next step never came.
+            log.warning("outbox: task %s delivered without a message number, its chain of %s step(s) ends",
+                        task.id, len(steps))
+            return []
+        return [next_step(steps, task.chat_id, account, msg_id)]
+
+    async def _edit(self, acc: Account, task: _Task, row: Any, attempts: int, cfg: Any) -> None:
+        """Action "edit" (D-CB-2): a new text of an own message. MESSAGE_NOT_MODIFIED: the text is already there."""
         account, client, chat_id = acc.account_id, acc.client, task.chat_id
+        msg_id, text = int(row["target_msg_id"]), row["text"]
+        entities = _entities(row["entities"])
+        self._own.register(chat_id, text)
         try:
-            await acc.limiter.call(_BUDGET.get(task.kind, NOTIFY), "pin", lambda: asyncio.wait_for(
-                client.pin_message(chat_id, msg_id), cfg.confirm_timeout_s))
+            await acc.limiter.call(_BUDGET.get(task.kind, NOTIFY), "edit", lambda: asyncio.wait_for(
+                client.edit_message(chat_id, msg_id, text, entities=entities), cfg.confirm_timeout_s))
+        except FloodWait as exc:
+            await self._write(_ATTEMPT, task.id, account, "flood_wait", exc.args[0])
+            self._release(task)
+            return
+        except TelegramError as exc:
+            if task.may_resend and exc.code in _EDIT_GONE:
+                # The message is gone (deleted, not ours any more): its text goes as a new message (D-FC-3).
+                await self._write(_ATTEMPT, task.id, account, "error", exc.code)
+                task.resend, task.gone = True, True
+                self._release(task)
+                return
+            if exc.code != "MESSAGE_NOT_MODIFIED":
+                await self._on_error(acc, task, exc.code, attempts, cfg.max_attempts, cfg.retry_base_s)
+                return
+        except (OSError, TimeoutError) as exc:
+            await self._retry(task, account, f"NETWORK:{type(exc).__name__}", attempts, cfg.max_attempts,
+                              cfg.retry_base_s)
+            return
+        self._paced(acc, task)
+        follow = []
+        if row["delete_after_s"] is not None:
+            follow.append(OutboundDraft(chat_id=chat_id, text="", rule="delete", kind=task.kind, action="delete",
+                                        target_msg_id=msg_id, not_before_s=float(row["delete_after_s"]),
+                                        prefer_account=account))
+        await self._finish(task, "delivered", Status.DELIVERED, None, msg_id,
+                           attempt=(task.id, account, "edited", None), follow=follow)
+        self.delivered += 1
+
+    async def _resend(self, acc: Account, task: _Task, row: Any, attempts: int, cfg: Any) -> None:
+        """An edit resent (D-FC-3): the text as a new message of this account, then the old message is deleted
+        (its sender first). The task ends with the new message number and this account."""
+        account, client, chat_id = acc.account_id, acc.client, task.chat_id
+        text, entities = row["text"], _entities(row["entities"])
+        self._own.register(chat_id, text)
+        try:
+            msg_id: int | None = await acc.limiter.call(
+                _BUDGET.get(task.kind, NOTIFY), "send", lambda: asyncio.wait_for(client.send_message(
+                    chat_id, text, random_id=row["random_id"], entities=entities), cfg.confirm_timeout_s))
+            result = "resent"
+        except RandomIdDuplicate:
+            msg_id, result = None, "duplicate"
+        except FloodWait as exc:
+            await self._write(_ATTEMPT, task.id, account, "flood_wait", exc.args[0])
+            task.pinned = None
+            self._release(task)
+            return
+        except TelegramError as exc:
+            await self._on_error(acc, task, exc.code, attempts, cfg.max_attempts, cfg.retry_base_s)
+            return
+        except (OSError, TimeoutError) as exc:
+            task.pinned = account  # the outcome is unknown: only this account may repeat the send
+            await self._retry(task, account, f"NETWORK:{type(exc).__name__}", attempts, cfg.max_attempts,
+                              cfg.retry_base_s)
+            return
+        self._paced(acc, task)
+        if msg_id is not None:
+            self._own.delivered(chat_id, msg_id)
+        log.info("outbox: edit %s of message %s in %s resent by account %s as %s", task.id, row["target_msg_id"],
+                 chat_id, account, msg_id)
+        follow = []
+        if row["pin_after_send"] and msg_id is not None:  # the old message was pinned: so is the new one (D-FC-6)
+            follow.append(OutboundDraft(chat_id=chat_id, text="", rule="pin", kind=task.kind, via_account=account,
+                                        action="pin", pin_msg_id=msg_id))
+        if not task.gone and row["target_msg_id"] is not None:
+            follow.append(OutboundDraft(chat_id=chat_id, text="", rule="delete", kind=task.kind, action="delete",
+                                        target_msg_id=int(row["target_msg_id"]),
+                                        prefer_account=task.dialog_account_id))
+        await self._finish(task, "delivered", Status.DELIVERED, None, msg_id,
+                           attempt=(task.id, account, result, None), follow=follow)
+        self.delivered += 1
+
+    async def _pin(self, acc: Account, task: _Task, msg_id: int, attempts: int, cfg: Any,
+                   emoji: str | None = None) -> None:
+        """Action "pin": silently, for both sides of a private dialog (D-OBX-5).
+        With `emoji` - action "react" (D-OBX-9): the reaction on the message; done the same way."""
+        account, client, chat_id = acc.account_id, acc.client, task.chat_id
+        method = "react" if emoji else "pin"
+
+        def call() -> Any:
+            if emoji:
+                return client.send_reaction(chat_id, msg_id, emoji)
+            return client.pin_message(chat_id, msg_id)
+        try:
+            await acc.limiter.call(_BUDGET.get(task.kind, NOTIFY), method, lambda: asyncio.wait_for(
+                call(), cfg.confirm_timeout_s))
         except FloodWait as exc:
             await self._write(_ATTEMPT, task.id, account, "flood_wait", exc.args[0])
             self._release(task)
@@ -664,7 +845,7 @@ class Outbox:
             return
         self._paced(acc, task)
         await self._finish(task, "delivered", Status.DELIVERED, None, msg_id,
-                           attempt=(task.id, account, "pinned", None))
+                           attempt=(task.id, account, "reacted" if emoji else "pinned", None))
         self.delivered += 1
 
     async def _delete(self, acc: Account, task: _Task, msg_id: int, attempts: int, cfg: Any) -> None:

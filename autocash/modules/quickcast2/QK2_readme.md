@@ -1,7 +1,7 @@
 # QK2 — QuickCast2
 
 Оператор набирает в поле ввода личного диалога аккаунта пула `ТРИГГЕР\` и **не отправляет**. QuickCast2 отправляет шаблон, и поле ввода очищается: триггер никуда не уходит, удалять нечего.
-Решения: `docs/decisions.md`, D-QK2-1…D-QK2-4. Шаблоны — общий каталог QuickKast (`autocash/modules/quickkast`, `QK_readme.md`).
+Решения: `knowledge/decisions.md`, D-QK2-1…D-QK2-4. Шаблоны — общий каталог QuickKast (`autocash/modules/quickkast`, `QK_readme.md`).
 
 ## Как это работает (D-QK2-1, D-QK2-2)
 

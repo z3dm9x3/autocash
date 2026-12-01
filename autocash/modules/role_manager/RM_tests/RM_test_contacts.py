@@ -52,7 +52,7 @@ async def contact_app(app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str
     fake._acct_seq[ACCOUNT] += 1
     fake.chats[OLD].messages.append(FakeMessage(OLD, OLD, "давнее сообщение", datetime(2025, 1, 1, tzinfo=UTC),
                                                 {ACCOUNT: fake._acct_seq[ACCOUNT]}))
-    rm = RoleManagerModule({ADMIN: "admin", KNOWN: "player"})
+    rm = RoleManagerModule({ADMIN: "admin", KNOWN: "user"})
     return await started(app_factory(cfg=cfg, modules=[rm, recorder]))
 
 
@@ -72,12 +72,12 @@ async def test_first_contact_once_and_rm_first(app_factory: AppFactory, fake: Fa
     fake.post(NEW, NEW, "ещё вопрос")
     await app.idle()
     await app.protocols.run_pending()
-    assert recorder.calls == [("contact.first", NEW, "guest")]  # RM wrote the user before the others acted
+    assert recorder.calls == [("contact.first", NEW, "user")]  # RM wrote the user before the others acted
     assert await runs(app) == [("contact.first", NEW, "done")]
     row = await app.db.pool.fetchrow("SELECT role, source, had_dm, contact_protocol FROM rm_users WHERE tg_id = $1",
                                      NEW)
-    assert dict(row) == {"role": "guest", "source": "dm", "had_dm": True, "contact_protocol": "first"}
-    assert app.store.directory.user_role(NEW) == "guest"
+    assert dict(row) == {"role": "user", "source": "dm", "had_dm": True, "contact_protocol": "first"}
+    assert app.store.directory.user_role(NEW) == "user"
     assert [t for _, chat, t, _ in fake.sent if chat == NEW] == []  # nothing is said to the user
 
 
@@ -88,7 +88,7 @@ async def test_second_contact_for_a_user_with_history(app_factory: AppFactory, f
     fake.post(OLD, OLD, "снова пишу")
     await app.idle()
     await wait_for(lambda: recorder.calls, what="the protocol")
-    assert recorder.calls == [("contact.second", OLD, "guest")]
+    assert recorder.calls == [("contact.second", OLD, "user")]
     assert await app.db.pool.fetchval("SELECT contact_protocol FROM rm_users WHERE tg_id = $1", OLD) == "second"
 
 
@@ -103,5 +103,5 @@ async def test_a_known_user_gets_no_protocol(app_factory: AppFactory, fake: Fake
     await app.idle()
     await app.protocols.run_pending()
     assert recorder.calls == [] and await runs(app) == []
-    assert app.store.directory.user_role(KNOWN) == "player"
-    assert app.store.directory.user_role(NEW) == "guest"
+    assert app.store.directory.user_role(KNOWN) == "user"
+    assert app.store.directory.user_role(NEW) == "user"

@@ -38,7 +38,7 @@ class Reason(StrEnum):
     MODULE_TIMEOUT = "MODULE_TIMEOUT"
     UNKNOWN_TYPE = "UNKNOWN_TYPE"
     ACCESS_DENIED = "ACCESS_DENIED"  # amendment to the TZ, see AGENTS.md
-    CANCELLED_BY_USER = "CANCELLED_BY_USER"  # /cancel (stage 1c, docs/decisions.md D-1c-4)
+    CANCELLED_BY_USER = "CANCELLED_BY_USER"  # /cancel (stage 1c, knowledge/decisions.md D-1c-4)
     SCHEDULED = "SCHEDULED"  # an outbound task waits for its not_before (D-OBX-8)
     DELETE_FAILED = "DELETE_FAILED"  # no account of the pool could delete the message (D-OBX-8)
 

@@ -42,6 +42,17 @@
 
 Карточка — набор строк `Ключ: значение` после заголовка.
 
+> **Смена формата идентификаторов, 2026-11-26 (с 09:00 UTC).** Раньше в карточке `ID` был TGID, а MelID — в строке `Номер счёта`. Теперь **`TG` — TGID, `ID` — MelID**:
+>
+> | | до 2026-11-26 | с 2026-11-26 |
+> |---|---|---|
+> | TGID (Треугольник, `[ДЕПОЗИТ]`, `[ВЫВОД]`) | `Пользователь: <имя> ID: <TGID>` | `Пользователь: <имя> TG: <TGID>` |
+> | TGID (Полигон) | строка `ID: <TGID>` | строка `TG: <TGID>` |
+> | MelID | строка `Номер счёта: <MelID>` | строка `ID: <MelID>` |
+> | ответ бота о реквизите | «…отправлены пользователю ID <TGID>» | «…отправлены пользователю TG <TGID>» |
+>
+> Новая карточка узнаётся по метке `TG:`; у нового игрока без игрового счёта строки `ID:` нет. В истории остаются карточки старого вида: разбор (`orders_parse`) понимает оба, а строки `ID: <TGID>` старого Полигона без `TG:` остаются TGID. Ниже, где не сказано иное, описан старый вид: читайте «`ID`» как «`TG`» и «`Номер счёта`» как «`ID`» для карточек с 2026-11-26.
+
 | Строка | Поле Autocash | Формат и замечания |
 |---|---|---|
 | `Deposit ID: 1477606` | `deposit_id` | Целое, сквозное по всем кассам. Ключ заявки. |
@@ -666,69 +677,11 @@ Deposit ID: <Deposit ID>
 
 ## 17. Источники данных по заявкам
 
-### 17.1 Монитор RUCASH — PostgreSQL :5433, БД `rucash`
+### 17.1 Cash Monitor Dev — старая модель (не источник данных)
 
-Отдельный проект `CASH MONITOR DEV` (`C:\Users\Den\Documents\ChatGPT\CASH MONITOR DEV`). Архив сырых сообщений DOP-групп — источник образцов и статистики для Autocash. Только чтение.
+Cash Monitor Dev (монитор RUCASH, его PostgreSQL :5433) — старая модель системы. Autocash от неё независим (AGENTS.md, D-INDEP-1): не читает её базу, не импортирует данные, не ссылается на её файлы. Образцы и статистика в этой базе знаний сняты из архива монитора до 2026-11-20 — это происхождение знаний о форматах, а не источник данных.
 
-Подключение: DSN — ключ `dsn` секции `[postgres]` в `settings.ini` монитора. Значение не печатать и не копировать; читать в скрипте:
-
-```python
-import configparser, psycopg
-cp = configparser.ConfigParser(interpolation=None)
-cp.read(r"C:\Users\Den\Documents\ChatGPT\CASH MONITOR DEV\settings.ini", encoding="utf-8-sig")
-conn = psycopg.connect(cp.get("postgres", "dsn"))
-conn.execute("SET client_encoding TO 'UTF8'")
-```
-Python и `psycopg` — из `.venv` монитора. На Windows без `client_encoding UTF8` кириллица в тексте запроса (`like '[ДЕПОЗИТ%'`) не совпадает с данными, и запрос молча возвращает 0 строк.
-
-Пересланные копии отсекать условием `raw_payload->>'fwd_from' is null`: ключ `fwd_from` есть в каждом `raw_payload` (у непересланных — JSON `null`), поэтому `->'fwd_from' is null` не находит ничего.
-
-#### Таблицы
-
-| Таблица | Что | Ключевые колонки |
-|---|---|---|
-| `chat_registry` | Чаты | `chat_id`, `title`, `telegram_account_id` |
-| `raw_messages` | Последняя версия каждого сообщения | `chat_id`, `telegram_message_id`, `sender_id`, `reply_to_message_id`, `message_date`, `edit_date`, `text`, `raw_payload` (Telethon `Message` в JSON) |
-| `seeker_source_versions` | Все версии сообщения (каждая правка) | `raw_message_id` → `raw_messages.id`, `snapshot_json` (TEXT с JSON: `has_buttons`, `edit_date`, `payload`) |
-
-Полезное в `raw_payload` / `snapshot_json.payload`:
-- `reply_to.reply_to_msg_id`, `reply_to.reply_to_top_id` — цепочка ответа;
-- `media._` (`MessageMediaDocument` / `MessageMediaPhoto` / `MessageMediaWebPage`), `media.document.mime_type`, `media.document.attributes[].file_name` — чек;
-- `reply_markup.rows[].buttons[].text` — кнопки;
-- `edit_hide` — служебная правка;
-- `from_id.user_id` — отправитель.
-
-#### Запросы
-
-Последние 200 сообщений группы:
-```sql
-SELECT r.telegram_message_id, r.sender_id, r.reply_to_message_id, r.message_date, r.edit_date, r.text
-FROM raw_messages r
-JOIN chat_registry c ON c.chat_id = r.chat_id AND c.telegram_account_id = r.telegram_account_id
-WHERE c.title = 'Blade Dop'
-ORDER BY r.telegram_message_id DESC
-LIMIT 200;
-```
-
-Все сообщения одной заявки в группе:
-```sql
-SELECT telegram_message_id, reply_to_message_id, sender_id, message_date, text
-FROM raw_messages
-WHERE chat_id = $1
-  AND (text LIKE '%Deposit ID: ' || $2 || '%' OR text LIKE '%#' || $2 || '%')
-ORDER BY telegram_message_id;
-```
-Дополнить ответами на найденные карточки (`reply_to_message_id IN (…)`) — так находятся ответ кассира и «Реквизиты успешно отправлены…».
-
-История правок карточки (кнопки, промежуточный текст):
-```sql
-SELECT v.snapshot_json
-FROM seeker_source_versions v
-JOIN raw_messages r ON r.id = v.raw_message_id
-WHERE r.chat_id = $1 AND r.telegram_message_id = $2;
-```
-
-Запросы по `text LIKE` по всем DOP-группам за недели идут минуты — ограничивать `chat_id` и `message_date`.
+История сообщений DOP- и WW-групп для Autocash читается из Telegram: модуль Silent Seeker (`/ss scan`, `SS_readme.md`).
 
 ### 17.2 Autocash — собственная PostgreSQL
 
@@ -736,10 +689,11 @@ WHERE r.chat_id = $1 AND r.telegram_message_id = $2;
 
 | Таблица | Что |
 |---|---|
-| `orders_deposits` | Депозит по `Deposit ID`, вычисленный из всех его карточек: TGID, MelID, тип пользователя, запрошенная сумма, сумма чека или зачисления, метод без лимитов, касса и история касс, статус (`open/receipt/success/rejected/cancelled`), инициатор и причина отмены, время создания, чека, финала |
+| `orders_deposits` | Депозит по `Deposit ID`, вычисленный из всех его карточек: TGID, MelID, запрошенная сумма, сумма чека или зачисления, метод без лимитов, касса и история касс, статус (`open/receipt/success/rejected/cancelled`), инициатор и причина отмены, время создания, чека, финала, файл чека; последний выданный реквизит (реквизит, банк, ФИО, кассир, бонус, итоговая сумма) и число выдач. «Тип пользователя» не хранится |
+| `orders_requisites` | Каждый выданный реквизит (§3.3, §13, §14): кассир, заявка, реквизит, банк, ФИО, бонус, итоговая сумма |
 | `orders_deposit_messages` | Каждая карточка: `request`, `receipt` (`[ДЕПОЗИТ]` и чек Полигона), `cancel` (отдельное «❌ Заявка #N отменена»), `accepted` (Top Pay «✅ Депозит принят») |
 | `orders_withdrawals` | Карточка `[ВЫВОД]` с итогом проверки кода |
-| `orders_history*` | Чтение архива монитора (§17.1) через dblink: докуда прочитано, группы касс, кто в них писал |
+| `orders_kassas`, `orders_kassa_senders` | Группы касс с карточками и кто в них писал (из Telegram, Silent Seeker); `orders_settle` — до какого изменения разнесены роли и пары |
 
 Разбор — SQL-функция `orders_parse(text, media)`. Голый `❌` в конце строки метода в карточке чека Полигона значит отказ (`Метод оплаты: Полигон Новый ⬡  444 - 444❌`).
 

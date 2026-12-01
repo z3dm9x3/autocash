@@ -23,9 +23,10 @@ from autocash.core.config.schema import Policy
 log = logging.getLogger(__name__)
 
 ANY = "*"
-GUEST = "guest"
+USER = "user"  # every person the system sees, until a staff role is given (D-RM-18); a player is no role
 DEV = "dev"  # may run every command, always: a rule of the code, not a row of a table
 OTHER = "other"
+STAFF = frozenset({"casher", "support", "manager", "admin", "dev"})  # roles of the personnel
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,8 +38,7 @@ class RoleDef:
 
 
 BUILTIN_ROLES: tuple[RoleDef, ...] = (
-    RoleDef("guest", "user", "Guest"),
-    RoleDef("player", "user", "Player"),
+    RoleDef("user", "user", "User"),
     RoleDef("casher", "user", "Casher"),
     RoleDef("support", "user", "Support"),
     RoleDef("manager", "user", "Manager"),
@@ -48,6 +48,11 @@ BUILTIN_ROLES: tuple[RoleDef, ...] = (
     RoleDef("tech", "group", "Tech", "full"),
     RoleDef("dop", "group", "Dop", "full"),
     RoleDef("ww", "group", "WW", "full"),
+    # The work group of the submodule CB Content (D-CBC-1): not read; /cbc and the messages it waits for are
+    # taken by that submodule itself.
+    RoleDef("cbc", "group", "CBC", "presence"),
+    # The base group of CB Content (D-CBC-12): a card for every text and picture; not read either.
+    RoleDef("cbcdb", "group", "CBC DB", "presence"),
 )
 BUILTIN_PERMISSIONS: dict[str, set[str]] = {"admin": {ANY}}
 
@@ -67,7 +72,7 @@ class Directory:
 
     # ---- reads -------------------------------------------------------------------------------
     def user_role(self, tg_id: int | None) -> str:
-        return self.users.get(tg_id, GUEST) if tg_id is not None else GUEST
+        return self.users.get(tg_id, USER) if tg_id is not None else USER
 
     def allowed(self, tg_id: int | None) -> set[str]:
         """Commands of a user; ANY in the result allows every command. Rights belong to users only."""

@@ -32,6 +32,7 @@ from typing import Any, ClassVar
 from pydantic import BaseModel
 
 from autocash.core.commands.rights import can_run, deny
+from autocash.core.directory import STAFF as directory_staff
 from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.core.pool.pool import ACCOUNT_ADDED
 from autocash.core.record import MessageRecord
@@ -40,6 +41,8 @@ from autocash.modules.api import Context, Event, Module, Services
 from autocash.modules.autosup import AS_accounts
 from autocash.modules.autosup.AS_accounts import Schedule, ScheduleError
 from autocash.modules.autosup.AS_ids import FoundId, find_id
+from autocash.modules.autosup.AS_open import Opening
+from autocash.modules.autosup.AS_ww import WWFlow
 from autocash.modules.players import players_store
 from autocash.modules.role_manager.RM_module import SERVICE_USERS
 from autocash.modules.ticket_system import TS_api
@@ -49,7 +52,7 @@ log = logging.getLogger(__name__)
 PREFIX = "AS"
 NAME = "autosup"
 SWITCH_ROLE = "tech"  # /as works only in a group with this role (customer, 2026-11-18)
-STAFF = frozenset({"casher", "support", "manager", "admin", "dev"})  # their private messages are not tickets
+STAFF = directory_staff  # roles whose private messages are not tickets
 
 
 class ASConfig(BaseModel):
@@ -63,6 +66,24 @@ class ASConfig(BaseModel):
     # Out of the working hours of the account (D-AS-8). OPEN-QUESTION: the text of the customer comes later.
     away_text: str = "Здравствуйте! Сейчас нерабочее время. Мы ответим вам в рабочие часы."
     accounts_dir: str = "accounts"  # folders of the accounts with account.yaml (AS_accounts)
+    # The flow of a WW ticket (AS_ww, D-AS-9).
+    ww_code_text: str = "Пришлите ваш четырехзначный код вывода"
+    ww_confirm_text: str = "По этой заявке обращаетесь?"
+    ww_reaction: str = "👀"
+    ww_wait_hours: float = 6.0  # WORKING hours of the account a request waits (customer, 2026-11-25)
+    # The opening of a ticket (AS_open, D-AS-10): silence for open_wait_s, then the greeting and what is missing.
+    open_wait_s: float = 5.0
+    open_ask_id_d_text: str = "Здравствуйте! Пришлите ваш ID, чтобы решить ваш вопрос с депозитом"
+    open_ask_id_ww_text: str = "Здравствуйте! Пришлите ваш ID, чтобы решить ваш вопрос с выводом"
+    open_ask_type_text: str = "Здравствуйте! Уточните, обращаетесь по поводу вывода или депозита?"
+    open_hello_text: str = "Здравствуйте!"
+    # Records in `logs`. Fields: {id} {code} {player} {account} {order} / {kassa} {chat} {msg} / {stage} {what} {hours}.
+    ww_code_log_text: str = "AS: WW тикет #{id} — код {code} · игрок {player} · аккаунт {account} · заявка: {order}"
+    ww_permission_text: str = ("AS: ошибка WW тикета #{id} — заявка по коду {code} найдена в «{kassa}» (группа {chat}, "
+                               "карточка {msg}), но у аккаунта {account} нет доступа к группе · игрок {player} · "
+                               "статус WE-permission")
+    ww_timeout_text: str = ("AS: WW тикет #{id} — игрок {player} не ответил за {hours} рабочих ч ({stage}: {what}) · "
+                            "статус WE-timeout")
 
 
 class AutosupModule(Module):
@@ -73,12 +94,14 @@ class AutosupModule(Module):
     commands: ClassVar[list[str]] = ["as"]
     config_model: ClassVar[type[BaseModel] | None] = ASConfig
     migrations: ClassVar[Path | None] = Path(__file__).parent / "AS_migrations"
-    periodic_s: ClassVar[float | None] = 2.0  # ends of the 60 s grace and of the 7 days of waiting
+    periodic_s: ClassVar[float | None] = 1.0  # the 5 s of an opening, the 60 s grace, the 7 days of waiting
     timeout_s: ClassVar[float] = 120.0  # contact.second reads the history through the limiter
 
     def __init__(self) -> None:
         self.enabled = True  # the switch /as on|off (as_settings), read at start
         self.schedules: dict[int, Schedule] = {}  # account -> working hours (D-AS-8); missing: the default
+        self.ww = WWFlow(self)  # the flow of a WW ticket (D-AS-9)
+        self.opening = Opening(self)  # the opening of a ticket: greeting, ID, type (D-AS-10)
 
     @property
     def svc(self) -> Services:
@@ -151,18 +174,22 @@ class AutosupModule(Module):
             return
         if protocol in TS_api.PROTOCOLS:
             await self._ticket_log(subject, data)
+            opened = await self.opening.on_typed(subject, str(data["ticket"]))
+            if not opened and protocol == "ticket.ww":
+                await self.ww.start(subject)  # a ticket from before the openings: the old way
             return
         account_id, chat_id = int(data["account_id"]), int(data["chat_id"])
         if chat_id != subject or not self.enabled:
             return  # private dialogs only; switched off: nothing
-        contact = protocol.removeprefix("contact.")
-        if contact == "second":
-            found = await self._search_history(account_id, subject)
-            if found is not None:
-                msg_id, fid = found
-                await self._register(subject, account_id, contact, "history", msg_id, fid)
-                return
-        await self._grace(subject, account_id, contact, data.get("trace_id"))
+        # The first contact works only for a person the system sees for the first time and who has NO PlayerID
+        # (D-AS-10, customer 2026-11-28); staff never. The second contact (an old dialog) is not a protocol of its
+        # own any more: no search of the history; a person new to the system is a first contact either way (our
+        # own away reply may already be in the dialog and make RM call it "second").
+        if self.svc.runtime().directory.user_role(subject) in STAFF:
+            return
+        if await players_store.player_of(self.svc.db.pool, "tg", subject) is not None:
+            return
+        await self._grace(subject, account_id, protocol.removeprefix("contact."), data.get("trace_id"))
 
     async def _grace(self, tg_id: int, account_id: int, contact: str, trace_id: Any) -> None:
         """Wait grace_s from the first message: the user may send the ID without being asked (D-AS-6)."""
@@ -179,6 +206,11 @@ class AutosupModule(Module):
 
     async def _ask(self, tg_id: int, account_id: int) -> None:
         cfg = self.cfg()
+        if self.opening.asked_id(await self.opening.state_of(tg_id)):
+            # The opening of the ticket has asked the ID (or has it): the first contact does not ask again.
+            await self.svc.db.pool.execute("UPDATE as_dialogs SET state = 'awaiting_id', asked_at = now(), "
+                                           "updated_at = now() WHERE tg_id = $1 AND state = 'grace'", tg_id)
+            return
         changed = await self.svc.db.pool.fetchval(
             "UPDATE as_dialogs SET state = 'awaiting_id', asked_at = now(), updated_at = now() "
             "WHERE tg_id = $1 AND state = 'grace' RETURNING tg_id", tg_id)
@@ -222,11 +254,15 @@ class AutosupModule(Module):
             return
         if rec.chat_id <= 0 or rec.sender_id != rec.chat_id or rec.origin != "external" or rec.event != "new":
             return
-        await self._to_ts(rec)
+        taken = await self._to_ts(rec)
         if self.enabled:
             await self._away(rec)
+        if taken:
+            await self.opening.on_message(int(rec.sender_id or 0), rec.account_id, rec.msg_id, rec.text or "")
         if not rec.text or not self.enabled:
             return
+        if taken:
+            await self.ww.on_message(int(rec.sender_id), rec.msg_id)  # a withdrawal code awaited (D-AS-9)
         row = await ctx.fetchrow(
             "SELECT account_id, contact, state, contact_at, asked_at FROM as_dialogs "
             "WHERE tg_id = $1 AND state IN ('grace', 'awaiting_id') AND expires_at > now()", rec.sender_id)
@@ -241,13 +277,14 @@ class AutosupModule(Module):
         await self._register(rec.sender_id, rec.account_id, row["contact"], "reply", rec.msg_id, fid)
 
     # ---- the ticket system (D-TS-1, D-TS-3) -------------------------------------------------------
-    async def _to_ts(self, rec: MessageRecord) -> None:
-        """Hand a private message of a player to TS (staff and Telegram's service messages are not tickets)."""
+    async def _to_ts(self, rec: MessageRecord) -> bool:
+        """Hand a private message of a player to TS (staff and Telegram's service messages are not tickets).
+        False: the message is not for TS."""
         rt = self.svc.runtime()
         tg_id = int(rec.sender_id or 0)
         if (TS_api.config(rt) is None or rec.source == "backfill" or tg_id in SERVICE_USERS
-                or rt.directory.user_role(tg_id) in STAFF):
-            return  # history is never a ticket (D-TS-4); TS also drops messages written before it started
+                or tg_id in rt.config.defaults.senders or rt.directory.user_role(tg_id) in STAFF):
+            return False  # history is never a ticket (D-TS-4); TS also drops messages written before it started
         pool = self.svc.db.pool
         media = await pool.fetchval("SELECT media_type FROM messages WHERE trace_id = $1::uuid LIMIT 1",
                                     rec.trace_id) if rec.trace_id else None
@@ -255,6 +292,19 @@ class AutosupModule(Module):
                                    msg_date=datetime.fromtimestamp(rec.msg_date, UTC), text=rec.text, media_type=media)
         if await TS_api.receive(pool, rt, msg):
             self.svc.wake_protocols()
+        return True
+
+    async def who(self, tg_id: int) -> str:
+        """The player for the records in `logs`: TGID (@username, MelID …, PlayerID #N)."""
+        pool = self.svc.db.pool
+        user = await pool.fetchrow("SELECT username FROM rm_users WHERE tg_id = $1", tg_id)
+        mels = await players_store.mels_of_tg(pool, tg_id)
+        player_id = await players_store.player_of(pool, "tg", tg_id)
+        about = [f"@{user['username']}"] if user is not None and user["username"] else []
+        more = f" и ещё {len(mels) - 5}" if len(mels) > 5 else ""  # a player may have thousands of MelIDs
+        about += [f"MelID {', '.join(mels[:5])}{more}"] if mels else []
+        about += [f"PlayerID #{player_id}"] if player_id is not None else []
+        return f"{tg_id} ({', '.join(about)})" if about else str(tg_id)
 
     async def _ticket_log(self, ticket_id: int, data: dict[str, Any]) -> None:
         """A typed ticket -> one record in `logs` (D-TS-3); once per ticket and type (the dedup key)."""
@@ -264,17 +314,12 @@ class AutosupModule(Module):
             return
         pool = self.svc.db.pool
         tg_id, account_id = int(data["tg_id"]), int(data["account_id"])
-        user = await pool.fetchrow("SELECT username FROM rm_users WHERE tg_id = $1", tg_id)
-        mels = await players_store.mels_of_tg(pool, tg_id)
-        about = [f"@{user['username']}"] if user is not None and user["username"] else []
-        more = f" и ещё {len(mels) - 5}" if len(mels) > 5 else ""  # a player may have thousands of MelIDs
-        about += [f"MelID {', '.join(mels[:5])}{more}"] if mels else []
-        player = f"{tg_id} ({', '.join(about)})" if about else str(tg_id)
-        account = await pool.fetchval("SELECT name FROM accounts WHERE account_id = $1", account_id) or account_id
+        player = await self.who(tg_id)
+        account =await pool.fetchval("SELECT name FROM accounts WHERE account_id = $1", account_id) or account_id
         words = ", ".join(f"«{w}»" for w in data.get("trigger") or [])
         reason = data.get("reason")
         trigger = (f"{words} — депозит и вывод в одном сообщении" if reason == "mixed"
-                   else f"код вывода {words} найден в базе кодов" if reason == "code"
+                   else f"код вывода {words} найден в выводах игрока" if reason == "code"
                    else words if words else "нет за первую минуту")
         text = self.cfg().ticket_log_text.format(id=ticket_id, ticket=data["ticket"], player=player, account=account,
                                                  trigger=trigger)
@@ -337,6 +382,9 @@ class AutosupModule(Module):
             draft = OutboundDraft(chat_id=tg_id, text="", rule="pin_id", kind="client_reply", via_account=account_id,
                                   action="pin", pin_msg_id=msg_id, dedup_key=f"{NAME}:pin:{tg_id}")
         await self._outbox(draft)
+        # The opening of the ticket goes on (D-AS-10); a ticket from before the openings - the WW flow (D-AS-9).
+        if not await self.opening.after_register(tg_id, fid.mel_id, msg_id):
+            await self.ww.after_register(tg_id)
 
     async def _outbox(self, draft: OutboundDraft) -> None:
         create = self.svc.outbox
@@ -380,3 +428,5 @@ class AutosupModule(Module):
             "WHERE state IN ('grace', 'awaiting_id') AND expires_at <= now()")
         if expired and expired != "UPDATE 0":
             log.info("AS: waiting for the ID stopped: %s", expired)
+        await self.opening.periodic()  # the end of the first seconds of the tickets (D-AS-10)
+        await self.ww.periodic()

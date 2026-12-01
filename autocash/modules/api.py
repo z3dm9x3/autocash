@@ -131,6 +131,19 @@ class Services:
     # The express lane of the Outbox (D-QK-2), only for modules with `express_path` or `draft_path`:
     # (account, drafts, module, ttl_s, *, clear_draft=False) -> ExpressRun; raises ExpressRefused.
     express: Callable[..., Awaitable[Any]] | None = None
+    # (account, chat, after msg id, limit) -> ONE page of the history of a chat forward in time (ids > after,
+    # 0: from the very first message), oldest first; one getHistory through the limiter of the account at
+    # the backfill priority. Raises FloodWait / TelegramError as is (Silent Seeker, D-SS-2).
+    read_history: Callable[[int, int, int, int], Awaitable[list[RawEvent]]] | None = None
+    # chat -> (accounts of the pool in it, its title from the dialog lists or None): the membership map in memory.
+    chats: Callable[[], dict[int, tuple[list[int], str | None]]] = lambda: {}
+    # (account, @username) -> the marked id; one read through the limiter of that account, which keeps the
+    # access hash and so may write there afterwards. Raises FloodWait / TelegramError as is (D-CB-3).
+    resolve: Callable[[int, str], Awaitable[int]] | None = None
+    # The ACTIVE accounts of the pool: account -> kind ("user" / "bot") (D-CB-3).
+    accounts: Callable[[], dict[int, str]] = lambda: {}
+    # Every account of the pool (any state) -> its @username without @, lower case, where it has one (D-FC-1).
+    usernames: Callable[[], dict[int, str]] = lambda: {}
 
 
 TraceResolver = Callable[[str], Awaitable[list[str]]]
@@ -160,6 +173,9 @@ class Module(ABC):
     # An exception module (D-QK2-1): `draft()` sees every change of a cloud draft of a private dialog of
     # a pool account, in the Gateway; it gets the express lane too.
     draft_path: ClassVar[bool] = False
+    # `reaction()` sees every change of the reactions of a group message, in the Gateway (D-FC-2). The update is
+    # never stored; Telegram sends it to some accounts and not to others, so every account of the pool counts.
+    reaction_path: ClassVar[bool] = False
     services: Services | None = None
 
     def bind(self, services: Services) -> None:
@@ -179,6 +195,9 @@ class Module(ABC):
 
     def draft(self, event: RawEvent, received: float) -> None:  # noqa: B027
         """The draft hook (draft_path): synchronous, must not block; starts its own task to act."""
+
+    def reaction(self, event: RawEvent, received: float) -> None:  # noqa: B027
+        """The reaction hook (reaction_path): synchronous, must not block; starts its own task to act."""
 
     def wants(self, record: MessageRecord) -> bool:
         """Last filter of delivery; for "unknown" a module gets the message only if it wants it."""

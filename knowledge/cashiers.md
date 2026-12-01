@@ -243,30 +243,12 @@ Username берётся из `raw_payload->>'sender_username'` последне�
 
 ## 12. Источники и обновление
 
-Монитор, PG 5433, БД `rucash`, только чтение:
+Справочник составлен 2026-11-20 по архиву Cash Monitor Dev — старой модели. Это происхождение знаний, а не источник данных: Autocash базу монитора не читает (AGENTS.md, D-INDEP-1).
 
-```sql
--- кассиры: кто выдал реквизит (бот ответил «Реквизиты успешно отправлены»)
-select r.title, a.sender_id, max(a.raw_payload->>'sender_username') as username, count(*)
-from raw_messages b
-join raw_messages a on a.chat_id = b.chat_id and a.telegram_account_id = b.telegram_account_id
-                   and a.telegram_message_id = b.reply_to_message_id
-join chat_registry r on r.chat_id = a.chat_id and r.telegram_account_id = a.telegram_account_id
-where b.sender_id = 7185799444 and b.text like 'Реквизиты успешно отправлены%'
-group by 1, 2 order by 1, 4 desc;
+В Autocash сведения о кассах приходят из Telegram:
+- кто выдавал реквизиты (§3) — `orders_requisites`, кассиры по кассам — `orders_kassa_cashiers`; такие люди получают роль `casher`, если у них нет другой роли (D-ORDERS-10). Кто просто пишет в группах касс — `orders_kassa_senders`, это только статистика;
+- группы касс с карточками — `orders_kassas`.
 
--- номера методов в группе
-select chat_id, substring(text from '^/(?:turn_on|turn_off|change_dep_limits)\s*(\d+)') as method_no, count(*)
-from raw_messages where text ~ '^/(turn_on|turn_off|change_dep_limits)' group by 1, 2;
-
--- название метода: ответ бота
-select chat_id, message_date, text from raw_messages
-where sender_id = 7185799444 and text ~ 'Метод оплаты .* успешно (включен|выключен)';
-```
-
-- `raw_payload->>'sender_username'` заполнен не у всех сообщений; брать последнее непустое по аккаунту.
-- Группы без названия в `chat_registry` (`-1004479515951`, `-1004450405945`, `-1004436739036`, `-5241452952`, `-1004372047251`) опознаны по методам и кассирам; их названия в Telegram стоит внести в реестр.
-- В мониторе есть справочник касс WW Helper: `ww_helper_cashdesks` (около 100 касс, город, у части — номер метода в `cash_number`) и `ww_helper_cashdesk_aliases`.
 - В Autocash роль группы задаётся в Role Manager: `/rm set <chat_id> dop|ww`.
 
 Как пополнять:

@@ -21,6 +21,12 @@ ROOT = Path(__file__).resolve().parents[4]
 MIGRATIONS = Path(__file__).resolve().parents[1] / "orders_migrations"
 FIXTURE = ROOT / "tests/fixtures/messages/orders_cards.jsonl"
 CARDS = [json.loads(line) for line in FIXTURE.read_text("utf-8").splitlines()]
+# Real answers of the bot about issued requisites (Autocash, 2026-11-25), numbers and names replaced.
+REQUISITES = [json.loads(line) for line in
+              (ROOT / "tests/fixtures/messages/orders_requisites.jsonl").read_text("utf-8").splitlines()]
+# Cards of the new form of the IDs, 2026-11-26: «TG: <TGID>» and «ID: <MelID>» (D-ORDERS-12), numbers replaced.
+CARDS_TG = [json.loads(line) for line in
+            (ROOT / "tests/fixtures/messages/orders_cards_tg.jsonl").read_text("utf-8").splitlines()]
 T0 = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
 
 
@@ -65,9 +71,46 @@ async def test_every_real_card_is_parsed_with_its_kind_and_keys(db: asyncpg.Pool
             continue
         assert f["deposit_id"].isdigit(), f
         if f["kind"] in ("request", "receipt"):
-            assert {"tg_id", "mel_id", "amount", "method", "user_type"} <= f.keys(), f
+            assert {"tg_id", "mel_id", "amount", "method"} <= f.keys(), f
+            assert "user_type" not in f  # «Тип пользователя» is not stored (D-ORDERS-11)
     assert await parse(db, "Реквизиты успешно отправлены пользователю ID 123") is None
     assert await parse(db, "") is None
+
+
+async def test_the_new_form_of_the_ids_tg_is_the_tgid_and_id_is_the_melid(db: asyncpg.Pool) -> None:
+    """D-ORDERS-12: since 2026-11-26 «TG: <TGID>» and «ID: <MelID>»; the old form («ID: <TGID>», «Номер счёта»)
+    and the old Polygon («ID: <TGID>» alone) are read as before."""
+    for c in CARDS_TG:
+        f = await parse(db, c["text"], c["media"])
+        assert f is not None, c["note"]
+        assert {k: f.get(k) for k in c["expect"]} == c["expect"], c["note"]
+        for key in c.get("absent", []):
+            assert key not in f, c["note"]  # no MelID is made up from the TGID
+    # The text of the card is not changed for anyone else: only the parser sees the old form.
+    text = CARDS_TG[0]["text"]
+    assert await db.fetchval("SELECT orders_ids_old_form($1) LIKE '%Номер счёта: 1111111111%'", text)
+    assert await db.fetchval("SELECT orders_ids_old_form($1)", CARDS[0]["text"]) == CARDS[0]["text"]
+
+
+async def test_the_player_of_a_requisite_answer_in_both_forms(db: asyncpg.Pool) -> None:
+    for text in ("Реквизиты успешно отправлены пользователю ID 7000000001\n\nПереведите точную сумму\n442 рублей\n\n"
+                 "💳 Реквизиты: +79000000009\n🏦 Банк: т банк",
+                 "Реквизиты успешно отправлены пользователю TG 7000000001\n\nПереведите точную сумму\n442 рублей\n\n"
+                 "💳 Реквизиты: +79000000009\n🏦 Банк: т банк"):
+        got = json.loads(await db.fetchval("SELECT orders_parse_requisite($1)", text))
+        assert got["player"] == "7000000001" and got["requisite"] == "+79000000009", text[:50]
+
+
+async def test_the_requisite_of_every_real_answer_of_the_bot(db: asyncpg.Pool) -> None:
+    """The requisite, bank, recipient, bonus and total of «Реквизиты успешно отправлены», Top Pay «✅ Реквизиты
+    выданы» and a preset card (D-ORDERS-11)."""
+    for r in REQUISITES:
+        raw = await db.fetchval("SELECT orders_parse_requisite($1)", r["text"])
+        got = json.loads(raw)
+        want = r["expect"]
+        assert {k: got.get(k) for k in want} == want, r["note"]
+        if "recipient" not in want:
+            assert "recipient" not in got, r["note"]  # «Не указан» is no recipient
 
 
 async def test_fields_of_each_kind(db: asyncpg.Pool) -> None:
@@ -94,7 +137,7 @@ async def test_fields_of_each_kind(db: asyncpg.Pool) -> None:
     bare = card(lambda c: c["text"].startswith("[ДЕПОЗИТ ПОЛИГОН]") and c["text"].rstrip().endswith("❌"))
     polygon = await parse(db, bare["text"], bare["media"])
     assert polygon is not None
-    assert polygon["kind"] == "receipt" and polygon["outcome"] == "rejected" and polygon["user_type"] == "ADMIN"
+    assert polygon["kind"] == "receipt" and polygon["outcome"] == "rejected"
     assert polygon["method"] == "Полигон Новый ⬡" and polygon["tg_id"].isdigit()  # «ID: <TGID>» of Polygon
 
     accepted = await parse(db, card(lambda c: c["kind"] == "dep_accepted" and "@" in c["text"])["text"])

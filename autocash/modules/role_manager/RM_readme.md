@@ -2,7 +2,17 @@
 
 Первый модуль Autocash. Ведёт пользователей, группы, роли и права в PostgreSQL.
 По роли группы ядро решает, читать ли её; по роли пользователя — какие команды ему доступны.
-Решения: `docs/decisions.md`, D-RM-2…D-RM-9 (D-RM-1 заменено D-RM-7).
+Решения: `knowledge/decisions.md`, D-RM-2…D-RM-18 (D-RM-1 заменено D-RM-7, D-RM-14 — D-PLAYERS-3).
+
+## Роли пользователей (D-RM-18)
+
+| Роль | Кто |
+|---|---|
+| `user` | Каждый, кого видит система: написал в личку аккаунту пула или указан в заявке на депозит или вывод (`TG`; до 2026-11-26 — `ID`). Роль по умолчанию; запись в `rm_users` — один раз, первым из этих двух путей (`source`: `dm` или `cards`). |
+| `casher` | Кассир: выдавал реквизиты в группе DOP и не имел другой роли (D-ORDERS-10). Юзер, у которого уже есть PlayerID, кассиром автоматически не становится — только вручную. |
+| `support`, `manager`, `admin`, `dev` | Персонал, назначается вручную (`/urole`). |
+
+**Плеер — не роль.** Это PlayerID модуля players: связи TGID—MelID и их склейка (`players_readme.md`). У юзера, получившего роль персонала, связи становятся `staff` (модуль players, раз в 30 с), его PlayerID остаётся в базе без него.
 
 ## Команды
 
@@ -15,6 +25,7 @@
 | `/grole <ID группы> -<роль>` | снять роль: группа получает `other` |
 | `/rm set <ID> <роль>` | то же, что `/urole` или `/grole`: по роли понятно, пользователь это или группа |
 | `/rm ?` | в группе: роль этой группы |
+| `/rm id` | TGID этого чата: группы (полный id и короткий — для `/grole`) или личного диалога (TGID собеседника). Работает в любой группе, в том числе нечитаемой |
 
 - Роль пишется любым регистром: `Admin` = `admin`.
 - Нет совпадения (пользователя нет в базе, группа неизвестна, роли нет) — команда отвечает автору, что не так, и ничего не меняет.
@@ -30,13 +41,18 @@
 
 | Пользователи | Группы | Политика группы |
 |---|---|---|
-| Guest — по умолчанию | Other — по умолчанию | `presence`: известна, не читается, реакций нет |
-| Player | Tech | `full`: читается и обрабатывается |
-| Casher | Dop | `full` |
-| Support | WW | `full` |
-| Manager | | |
+| User — по умолчанию | Other — по умолчанию | `presence`: известна, не читается, реакций нет |
+| Casher | Tech | `full`: читается и обрабатывается |
+| Support | Dop | `full`; живой приём заявок orders (`orders.card`, `orders.requisite`, D-ORDERS-11) |
+| Manager | WW | `full`; живой приём карточек выводов orders |
 | Admin | | |
 | Dev | | |
+
+Роли `guest` и `player` убраны миграцией `RM_migrations/005_rm_user_role.sql` (D-RM-18): `guest` → `user`, плеер — PlayerID модуля players.
+
+Группы с ролью `dop` и `ww` получают правила разбора по своей роли (`defaults.template_by_role` → шаблон `kassa_cards`), без записи в `sources`. Других групп касс Autocash не читает.
+
+Роль группы `cbc` (миграция `RM_migrations/006_rm_cbc_role.sql`, D-CBC-1) — рабочая группа подмодуля CB Content: политика `presence`, ядро её не читает, команду `/cbc` и нужные ей сообщения берёт сам CBC (`combinator/CBC/CBC_readme.md`). Выдаётся как любая роль группы: `/grole <ID группы> cbc`. Роль `cbcdb` (миграция `007_rm_cbcdb_role.sql`, D-CBC-12) — база текстов и изображений CB Content, тоже `presence`: `/grole <ID группы> cbcdb`.
 
 ## Права
 
@@ -63,7 +79,7 @@
 | Таблица | Поля |
 |---|---|
 | `rm_roles` | `code`, `scope` (user/group), `title`, `policy` (только группы), `sort` |
-| `rm_users` | `user_id`, `tg_id` (уникальный), `username`, `role`, `source` (dm, import:cmd, cli, seed, manual), `had_dm`, `contact_protocol` (first/second), `contact_at`, `created_at`, `updated_at`, `updated_by` |
+| `rm_users` | `user_id`, `tg_id` (уникальный), `username`, `role`, `source` (dm, cards, requisites, import:cmd, cli, seed, manual), `had_dm`, `contact_protocol` (first/second), `contact_at`, `created_at`, `updated_at`, `updated_by` |
 | `rm_groups` | `group_id`, `group_tg_id` (без минуса, уникальный), `title`, `role`, `casher_id` (позже), `updated_by` |
 | `rm_permissions` | `role`, `command` (`*` — все) |
 | `rm_history` | `at`, `author`, `entity` (user/group), `tg_id`, `before`, `after` |
@@ -85,28 +101,34 @@
 | нет | была | `contact.second` |
 
 - «Была ли переписка» — сначала по нашей базе, затем один `getHistory` через лимитер; если Telegram не ответил — считаем «была».
-- RM первым записывает пользователя (guest, `source=dm`) в той же транзакции, что и запуск протокола (`protocol_runs`), поэтому протокол срабатывает один раз на человека.
+- RM первым записывает пользователя (`user`, `source=dm`) в той же транзакции, что и запуск протокола (`protocol_runs`), поэтому протокол срабатывает один раз на человека.
 - Другие модули участвуют, объявив `protocols = ["contact.first", ...]` и `on_protocol(...)`. Сейчас таких модулей нет: запуски фиксируются и закрываются.
 - Пользователю RM ничего не пишет. Импорт протоколы не запускает.
 
-## Начальное заполнение и импорт (`RM_cli.py`)
+## Начальное заполнение (`RM_cli.py`)
 
-Раздел `users` из конфигурации убран (D-RM-10): единственный источник — PostgreSQL.
+Раздел `users` из конфигурации убран (D-RM-10): единственный источник — PostgreSQL Autocash.
 
     python -m autocash.modules.role_manager.RM_cli --env-file <pg.env> user <TGID> dev
-    python -m autocash.modules.role_manager.RM_cli --env-file <pg.env> import-cmd --source-ini <settings.ini Cash Monitor Dev> [--roles-csv <файл>] [--dry-run]
 
-`import-cmd` читает базу Cash Monitor Dev только на чтение, пишет пачками, Telegram не трогает (D-RM-13).
-Роли ADMIN/CASHER оттуда не переносятся — список уходит в CSV для ручного разбора.
+Других баз Autocash не читает (D-INDEP-1). Импорт из Cash Monitor Dev (`import-cmd`, D-RM-13) удалён. Пользователи, импортированные им раньше, остаются в `rm_users` как данные Autocash (`source = 'import:cmd'`). Новые пользователи появляются из Telegram:
+- личные диалоги — RM, `source = dm`;
+- заявки на депозит и вывод (`ID` карточки) — orders, `source = cards`: сразу в живом приёме и после `/ss scan`;
+- кассиры по выданным реквизитам — orders, `source = requisites`.
+
+Запись в `rm_users` однократная: кто уже есть, тот не переписывается.
+
+## Поиск игрока
+
+По TGID, MelID или PlayerID — `players_store.resolve` модуля players (`/player tg:… | mel:… | #N`). PlayerID юзера в `rm_users` не хранится: он берётся одним чтением индекса `players_nodes` и известен сразу, как только появилась связь TGID—MelID (D-RM-18).
 
 ## Описано, но не реализовано
 
 - `/rm scan tgid` — тихое медленное сканирование базы на TGID, которых нет в `rm_users`. Отложено.
-- Таблица Players (несколько TGID и MelID одного человека) и пары TGID–MelID из Cash Monitor Dev. Ждут одобрения.
 
 ## Зависимости от ядра (явные)
 
-- `autocash/core/directory.py` — `Directory`: роли в памяти и снимок.
+- `autocash/core/directory.py` — `Directory`: роли в памяти и снимок; `USER` (роль по умолчанию), `STAFF` (роли персонала).
 - `autocash/core/commands/rights.py` — `can_run`, `deny`.
 - `autocash/core/config/loader.py` — `bare_group_id`, `Runtime.source`: роль группы из `Directory` важнее ролей из `sources`.
 - `autocash/core/gateway/gateway.py` — приём команд из групп, которые не читаются (`commands_any_chat`).
@@ -123,7 +145,11 @@
 | `RM_ids.py` | разбор ID группы |
 | `RM_migrations/001_rm_directory.sql` | таблицы и начальные роли |
 | `RM_migrations/002_rm_contacts.sql` | откуда пользователь, протокол контакта |
-| `RM_cli.py` | первый Dev, импорт из Cash Monitor Dev |
+| `RM_migrations/003_rm_players.sql`, `004_rm_players_to_players.sql` | таблицы игроков RM (D-RM-14) и их перенос в модуль players с удалением |
+| `RM_migrations/005_rm_user_role.sql` | роль `user` вместо `guest`, роли `player` нет (D-RM-18) |
+| `RM_migrations/006_rm_cbc_role.sql` | роль группы `cbc` (D-CBC-1) |
+| `RM_migrations/007_rm_cbcdb_role.sql` | роль группы `cbcdb` (D-CBC-12) |
+| `RM_cli.py` | первый Dev (роль пользователя вне работающего сервиса) |
 | `RM_tests/RM_test_contacts.py` | протоколы первого и второго контакта |
 | `RM_tests/RM_test_ids.py` | все формы ID |
 | `RM_tests/RM_test_grole.py` | команды, права, отказы, снимок — на фейковом Telegram и настоящем PostgreSQL |

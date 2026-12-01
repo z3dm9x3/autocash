@@ -6,8 +6,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-HISTORY_SOURCE = "cash_monitor"
-
 
 @dataclass(slots=True)
 class Found:
@@ -28,7 +26,7 @@ async def deposits(db: Any, tgs: Sequence[int], mels: Sequence[str], limit: int)
     rows = await db.fetch(
         "SELECT d.deposit_id, d.tg_id, d.mel_id, d.status, d.amount, d.receipt_amount, d.method, d.chat_id, "
         "d.cancel_by, d.cancel_reason, d.created_at, coalesce(c.title, '') AS title FROM orders_deposits d "
-        "LEFT JOIN orders_history_chats c ON c.chat_id = d.chat_id "
+        "LEFT JOIN orders_kassas c ON c.chat_id = d.chat_id "
         f"WHERE {_where(*args)} ORDER BY d.created_at DESC NULLS LAST, d.deposit_id DESC LIMIT $3", *args, limit)
     stats = await db.fetch(
         "SELECT status, count(*) AS n, coalesce(sum(coalesce(receipt_amount, amount)), 0)::float8 AS s, "
@@ -42,7 +40,7 @@ async def withdrawals(db: Any, tgs: Sequence[int], mels: Sequence[str], limit: i
     rows = await db.fetch(
         "SELECT w.chat_id, w.msg_id, w.tg_id, w.mel_id, w.amount, w.result, w.result_text, w.result_code, "
         "w.method, w.message_date AS created_at, coalesce(c.title, '') AS title FROM orders_withdrawals w "
-        "LEFT JOIN orders_history_chats c ON c.chat_id = w.chat_id "
+        "LEFT JOIN orders_kassas c ON c.chat_id = w.chat_id "
         f"WHERE {_where(*args)} ORDER BY w.message_date DESC, w.msg_id DESC LIMIT $3", *args, limit)
     stats = await db.fetch(
         "SELECT result AS status, count(*) AS n, coalesce(sum(amount), 0)::float8 AS s, "
@@ -56,17 +54,3 @@ def _found(rows: list[Any], stats: list[Any]) -> Found:
     firsts = [r["first"] for r in stats if r["first"] is not None]
     lasts = [r["last"] for r in stats if r["last"] is not None]
     return Found(list(rows), sum(n for n, _ in by.values()), by, min(firsts, default=None), max(lasts, default=None))
-
-
-async def history(db: Any, source: str = HISTORY_SOURCE) -> dict[str, Any]:
-    """The state of the history scan and what it filled (for /dev hist)."""
-    row = await db.fetchrow("SELECT * FROM orders_history WHERE source = $1", source)
-    counts = await db.fetchrow(
-        "SELECT (SELECT count(*) FROM orders_deposits) AS deposits, "
-        "(SELECT count(*) FROM orders_withdrawals) AS withdrawals, "
-        "(SELECT count(*) FROM orders_history_chats WHERE cards > 0) AS kassas, "
-        "(SELECT count(*) FROM players_links WHERE source LIKE 'history:%') AS links, "
-        "(SELECT count(*) FROM players_links WHERE source LIKE 'history:%' AND state = 'staff') AS staff_links, "
-        "(SELECT count(*) FROM players WHERE merged_into IS NULL "
-        " AND EXISTS (SELECT 1 FROM players_nodes n WHERE n.player_id = players.player_id)) AS players")
-    return {"state": dict(row) if row is not None else None, **dict(counts)}

@@ -19,3 +19,4 @@ sessions/
 config/
 *.log
 data/
+autocash/modules/silent_seeker/SS_cache/

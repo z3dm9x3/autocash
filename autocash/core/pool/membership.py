@@ -26,6 +26,7 @@ class Membership:
         self._on_change = on_change
         self.chats: dict[int, dict[int, bool]] = {}  # chat -> account -> can send
         self.kinds: dict[int, str] = {}
+        self.titles: dict[int, str] = {}  # from the dialog lists (memory only; Silent Seeker, D-SS-1)
 
     def members(self, chat_id: int) -> dict[int, bool]:
         return self.chats.get(chat_id, {})
@@ -79,6 +80,8 @@ class Membership:
                 changed = True
         for chat_id, dialog in fresh.items():
             self.kinds[chat_id] = dialog.kind
+            if dialog.title:
+                self.titles[chat_id] = dialog.title
             accounts = self.chats.setdefault(chat_id, {})
             # A send ban learned from an error is kept: the dialog list does not always show it.
             can_send = dialog.can_send and accounts.get(account_id, True)

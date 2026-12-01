@@ -3,8 +3,9 @@
 Pairs TGID <-> MelID come from two places:
 - typed messages carrying both fields `tgid` and `mel_id` (kassa cards: deposit.*, withdrawal.*, player.*);
 - other modules calling players_store.add_link directly (Autosup: the ID a user sent in private).
-A pair whose TGID is staff (RM role) or a cashier (card field user_type CASHIER, ADMIN) is kept as a staff link
-and joins nothing: staff create deposits for many players.
+A pair whose TGID is staff (an RM role of the personnel) is kept as a staff link and joins nothing: staff create
+deposits for many players. A user given a staff role later (by hand, D-RM-18): his active links become staff
+links within `staff_sweep_s`; his player stays in the base, without him.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from pydantic import BaseModel
 
 from autocash.actions.entities import report
 from autocash.core.commands.rights import can_run, deny
+from autocash.core.directory import STAFF
 from autocash.core.reactions.engine import register_action
 from autocash.core.trace.codes import Reason, Status
 from autocash.modules.api import Context, EntityDecl, Event, Module, Services
@@ -28,13 +30,11 @@ log = logging.getLogger(__name__)
 NAME = "players"
 PREFIX = "players"
 COMMANDS = ("player", "player_deposits", "unlink", "relink")
-STAFF = frozenset({"casher", "support", "manager", "admin", "dev"})  # RM roles whose pairs join nothing
+STAFF_AUTHOR = "role"  # changed_by of the links turned staff because their TGID got a staff role
 
 
 class PlayersConfig(BaseModel):
     deposits_days: int = 30
-    # Card values of «Тип пользователя» that mark a cashier creating a deposit for a player.
-    staff_user_types: list[str] = ["CASHIER", "ADMIN"]
     card_links: int = 40  # links listed in /player at most
 
 
@@ -49,6 +49,7 @@ class PlayersModule(Module):
     config_model: ClassVar[type[BaseModel] | None] = PlayersConfig
     # Joins are serialized by an advisory lock anyway; one worker keeps them in arrival order.
     concurrency: ClassVar[int] = 1
+    periodic_s: ClassVar[float | None] = 30.0  # staff_sweep: links of users who got a staff role
 
     def bind(self, services: Services) -> None:
         super().bind(services)
@@ -61,6 +62,16 @@ class PlayersModule(Module):
         healed = await players_store.heal(self.services.db.pool)
         if healed:
             log.info("%s: %d links got their players at start", PREFIX, healed)
+        await self.periodic()
+
+    async def periodic(self) -> None:
+        """A user given a staff role (by hand, D-RM-18): his active links become staff links. His player is not
+        deleted: it keeps its number and journal, and loses only this TGID (and MelIDs reached only through it)."""
+        assert self.services is not None
+        staff = [tg for tg, role in self.services.runtime().directory.users.items() if role in STAFF]
+        turned = await players_store.staff_links(self.services.db.pool, staff, author=STAFF_AUTHOR)
+        if turned:
+            log.info("%s: %d links of staff users are staff links now", PREFIX, turned)
 
     def cfg(self, ctx: Context) -> PlayersConfig:
         return PlayersConfig.model_validate(ctx.config)
@@ -102,9 +113,8 @@ class PlayersModule(Module):
                 await players_store.note_name(conn, int(tgid), f.get("username"), f.get("name"))
         if not (tgid.isdigit() and mel_id):
             return
-        cfg = self.cfg(ctx)
-        role = self.services.runtime().directory.user_role(int(tgid))
-        staff = role in STAFF or str(f.get("user_type") or "").upper() in cfg.staff_user_types
+        # Staff by the role in Autocash only: «Тип пользователя» of a card is a status of another system (D-ORDERS-10).
+        staff = self.services.runtime().directory.user_role(int(tgid)) in STAFF
         await players_store.add_link(pool, int(tgid), mel_id, source=f"msg:{event.msg_type}", ref=event.trace_id,
                                 staff=staff, at=datetime.fromtimestamp(event.record.msg_date, UTC))
 

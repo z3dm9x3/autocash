@@ -34,6 +34,8 @@
 
 ## 2. Поля карточки
 
+> **С 2026-11-26** в карточке `TG: <TGID>` вместо `ID: <TGID>` в строке `Пользователь`, а MelID — в строке `ID: <MelID>` вместо `Номер счёта: <MelID>` (подробно — `deposits.md` §2). Пример ниже — прежний вид; разбор понимает оба.
+
 ```
 [ВЫВОД]
 Пользователь: @<username> ID: <TGID>
@@ -186,7 +188,7 @@ id №<TGID> код вывода на 80 000 CxQz через примьер
 
 Последние два условия отсекают шум: суммы, годы, части номеров. Из-за них правило отбрасывает около 1 % настоящих кодов — коды с тремя цифрами подряд, включая коды из 4 цифр (61 из 6 419).
 
-Кандидат становится кодом вывода, только если он найден в базе кодов (`tickets.md` §1). База — коды из карточек `[ВЫВОД]`; искать по паре (MelID, Код), если MelID есть в сообщении, иначе — по коду с учётом §5.2.
+Кандидат становится кодом вывода, только если найден вывод **этого игрока** с таким кодом (`tickets.md` §1, §8): карточки `[ВЫВОД]` (`orders_withdrawals`) ищутся строго по порядку TGID + Код → MelID игрока + Код → все TGID и MelID его PlayerID + Код. По одному коду без игрока не ищем (§5.2).
 
 ---
 
@@ -334,30 +336,11 @@ id №<TGID> код вывода на 80 000 CxQz через примьер
 
 ## 11. Источники данных
 
-Монитор, PG 5433, БД `rucash` (только чтение; DSN — в `settings.ini` монитора, не выводить):
+Сводки и образцы этого файла сняты 2026-11-20 из архива Cash Monitor Dev — старой модели. Это происхождение знаний, а не источник данных: Autocash базу монитора не читает (AGENTS.md, D-INDEP-1).
 
-- `raw_messages` — последняя версия сообщения. Карточки: `text like '[ВЫВОД]%' and sender_id = 7185799444 and raw_payload->>'fwd_from' is null`.
-  Ключ `fwd_from` есть в каждом `raw_payload`, у непересланных — со значением JSON `null`: `->'fwd_from' is null` не находит ни одной строки, проверять через `->>` (текст).
-- `seeker_source_versions` (`raw_message_id`, `snapshot_json`) — все версии; кнопки и `callback data` — в `snapshot_json->'payload'->'reply_markup'`.
-- `chat_registry.title` — название группы; WW-группы: `title ilike any (array['%WW%','%вывод%','%withdraw%'])`.
-
-```sql
--- карточки вывода с разбором полей
-select r.title, m.telegram_message_id, m.message_date,
-       substring(m.text from '(?m)^Номер счёта: (\d+)')      as mel_id,
-       substring(m.text from 'ID: (\d+)')                    as tgid,
-       substring(m.text from '(?m)^Код: ?(.*)$')             as code,
-       substring(m.text from '(?m)^Сумма вывода: (.*)$')     as amount,
-       substring(m.text from '(?m)^(✅|❌)')                  as result,
-       substring(m.text from '\(код: (\d+)\)')               as platform_code
-from raw_messages m
-join chat_registry r on r.chat_id = m.chat_id and r.telegram_account_id = m.telegram_account_id
-where m.text like '[ВЫВОД]%' and m.sender_id = 7185799444 and m.raw_payload->>'fwd_from' is null;
-
--- сообщения кассы и поддержки по карточке
-select a.* from raw_messages a
-where a.chat_id = :chat_id and a.reply_to_message_id = :card_msg_id order by a.telegram_message_id;
-```
+Данные о выводах в Autocash — только из Telegram:
+- карточки `[ВЫВОД]` WW-групп заносит Silent Seeker (`/ss scan`) в `orders_withdrawals` (`orders_readme.md`); WW-группы — по роли `ww` или по названию (`WW`, «вывод», «withdraw»);
+- пересланные копии (`forwarded`) и сообщения не бота платформы (`7185799444`) карточками не считаются.
 
 Autocash:
 - `ticket_system` — тип тикета по коду вывода: `TS_rules.code_candidates` (§5.5), `TS_codes` — база кодов вывода (пока заглушка), таблицы миграций `TS_migrations/002_ts_codes.sql`.

@@ -102,12 +102,17 @@ class SourceCfg(Strict):
 class DefaultsCfg(Strict):
     unknown_chat_policy: Policy = "meta"
     # Private dialogs (players writing to a pool account) are not listed as sources one by one:
-    # they share this policy, the role "dm" and, optionally, a template (docs/decisions.md, D-1b-6).
+    # they share this policy, the role "dm" and, optionally, a template (knowledge/decisions.md, D-1b-6).
     private_chat_policy: Policy = "full"
     private_template: str | None = None
     # Policies of the roles written in `sources` (legacy). Roles of groups given by Role Manager carry
     # their policy in rm_roles (D-RM-7); a group without any role is "other": known, not read.
     policy_by_role: dict[str, Policy] = {"channel": "presence", "logs": "ignore", "debug": "ignore"}
+    # The sorting rules of a group by its Role Manager role (dop, ww -> a template): every group with the role
+    # gets them, without being listed in `sources` (D-ORDERS-11).
+    template_by_role: dict[str, str] = {}
+    # user_id -> sender role in every chat (the kassa platform bot ...); `sources.senders` win in their chat.
+    senders: dict[int, str] = {}
 
 
 class ServiceChatsCfg(Strict):
@@ -170,7 +175,7 @@ class PoolCfg(Strict):
     scan_interval_s: float = 2.0
     api_concurrency: int = Field(default=1, ge=1, le=2)  # FT-10.1
     # Active API calls per second by account kind. Telegram publishes no limits for user
-    # accounts, so the default is deliberately low (docs/decisions.md, D-1b-4).
+    # accounts, so the default is deliberately low (knowledge/decisions.md, D-1b-4).
     api_rate_per_s: dict[str, float] = {"user": 1.0, "bot": 10.0}
     backfill_share: float = Field(default=0.5, gt=0, le=1)  # backfill runs this much slower
     flood_slowdown: float = 1.0  # off: the OBX fuse halves the limits after a FloodWait (D-OBX-7)
@@ -219,6 +224,10 @@ class OutboxCfg(Strict):
     }
     # Tasks finally not delivered are reported to the group logs at most once per this window.
     failure_notice_window_s: float = 600.0
+    # An edit that may be resent (D-FC-3): the sender can not edit for this long (a FloodWait pause, a lost or
+    # restricted account) - the new text goes as a new message from another account and the old one is deleted.
+    # 120 s: a usual FloodWait of edits is seconds to a minute; longer is "for long" (customer, 2026-11-27).
+    edit_resend_after_s: float = 120.0
 
 
 class RetentionCfg(Strict):
@@ -278,7 +287,7 @@ class ReactionRuleCfg(Strict):
     priority: int = 5
     autoreply: bool = False  # an automatic answer to a player: human pause and limits apply (FT-8.10)
     when: ReactionWhenCfg = ReactionWhenCfg()
-    if_: Any = Field(default=None, alias="if")  # JSONLogic condition (docs/decisions.md D-3-1)
+    if_: Any = Field(default=None, alias="if")  # JSONLogic condition (knowledge/decisions.md D-3-1)
     then: list[dict[str, Any]] = []
 
 
@@ -302,7 +311,7 @@ class BackfillCfg(Strict):
 
 
 class WebCfg(Strict):
-    """The web admin (stage 5, docs/decisions.md D-5-1): a part of the same process."""
+    """The web admin (stage 5, knowledge/decisions.md D-5-1): a part of the same process."""
 
     enabled: bool = False
     host: str = "127.0.0.1"  # NFT-20: not exposed; reach it through an SSH tunnel or a reverse proxy
@@ -357,6 +366,9 @@ class Config(Strict):
                 raise ValueError(f"source {src.chat_id}: unknown template {src.template!r}")
         if self.defaults.private_template is not None and self.defaults.private_template not in self.templates:
             raise ValueError(f"defaults.private_template: unknown template {self.defaults.private_template!r}")
+        for role, name in self.defaults.template_by_role.items():
+            if name not in self.templates:
+                raise ValueError(f"defaults.template_by_role.{role}: unknown template {name!r}")
         rule_ids = [r.id for r in self.reactions.rules]
         if len(rule_ids) != len(set(rule_ids)):
             raise ValueError("reactions: duplicate rule ids")

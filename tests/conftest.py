@@ -64,13 +64,21 @@ BASE_CONFIG: dict[str, Any] = {
 }
 
 _db_counter = itertools.count(1)
+_shared_cluster: PgCluster | None = None
 
 
 @pytest.fixture(scope="session")
 def pg_cluster() -> Iterator[PgCluster]:
-    cluster = PgCluster()
-    cluster.init()
-    cluster.start()
+    # Module conftests re-export this fixture (`from tests.conftest import *`), so pytest builds it once per
+    # such conftest. One cluster per process: a second PgCluster() would take another lock directory
+    # (the locks live until the process ends) and a full run would run out of the 5 of them.
+    global _shared_cluster
+    if _shared_cluster is None:
+        _shared_cluster = PgCluster()
+        _shared_cluster.init()
+    cluster = _shared_cluster
+    if not cluster.running:
+        cluster.start()
     asyncio.run(_drop_leftovers(cluster))
     try:
         yield cluster

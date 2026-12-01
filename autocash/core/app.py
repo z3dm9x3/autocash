@@ -30,12 +30,13 @@ from autocash.core.pool.poller import Poller
 from autocash.core.pool.pool import AccountPool
 from autocash.core.pool.scheduler import Scheduler
 from autocash.core.pool.sessions import ClientFactory, SessionError, SessionWatcher, load_key
+from autocash.core.pool.state import AccountState
 from autocash.core.protocols import Protocols
 from autocash.core.queue.manager import QueueManager
 from autocash.core.sorter.sorter import Sorter
 from autocash.core.storage.pg import Database, is_connection_error
 from autocash.core.storage.writer import BatchWriter
-from autocash.core.telegram.api import RawEvent, TelegramClient
+from autocash.core.telegram.api import RawEvent, TelegramClient, TelegramError
 from autocash.core.trace.monitor import TraceMonitor
 from autocash.core.uploader.uploader import Uploader
 from autocash.core.watchdog import SystemdNotifier
@@ -267,7 +268,11 @@ class App:
                              self.outbox.enqueue, lambda account_id: str(self.pool.state(account_id)),
                              self._dialog_history, self.protocols.wake, self._create_outbound,
                              self._read_dialog,
-                             self._express if module.express_path or module.draft_path else None))
+                             self._express if module.express_path or module.draft_path else None,
+                             read_history=self._read_history, chats=self._chats, resolve=self._resolve,
+                             accounts=self._active_accounts, usernames=self._usernames))
+        if module.reaction_path:
+            self.gateway.reaction_hooks.append(module.reaction)
         if module.express_path:
             self.gateway.express_hooks.append(module.express)
         if module.draft_path:
@@ -315,6 +320,40 @@ class App:
             out += page
             after = page[-1].msg_id
         return out
+
+    def _chats(self) -> dict[int, tuple[list[int], str | None]]:
+        """The membership map: chat -> (pool accounts in it, title of the dialog list)."""
+        ms = self.pool.membership
+        return {chat: (sorted(accounts), ms.titles.get(chat)) for chat, accounts in ms.chats.items()}
+
+    def _active_accounts(self) -> dict[int, str]:
+        """The active accounts of the pool and their kind (D-CB-3)."""
+        return {a: acc.kind for a, acc in self.pool.accounts.items() if self.pool.state(a) is AccountState.ACTIVE}
+
+    def _usernames(self) -> dict[int, str]:
+        """Every account of the pool -> its @username (lower case, no @), where it has one (D-FC-1)."""
+        out = {}
+        for a, acc in self.pool.accounts.items():
+            name = getattr(acc.client, "username", None)
+            if a and name:
+                out[a] = str(name).lstrip("@").lower()
+        return out
+
+    async def _resolve(self, account_id: int, username: str) -> int:
+        """@username -> marked id through the limiter of the account, as a read (D-CB-3)."""
+        acc = self.pool.accounts.get(account_id)
+        if acc is None:
+            raise TelegramError("ACCOUNT_GONE", f"account {account_id} is not in the pool")
+        return await acc.limiter.call(READ, "resolveUsername", partial(acc.client.resolve_username, username))
+
+    async def _read_history(self, account_id: int, chat_id: int, after_id: int, limit: int) -> list[RawEvent]:
+        """One page of the history of a chat, forward in time, through the limiter of the account at the
+        backfill priority (D-SS-2); FloodWait and Telegram errors reach the caller."""
+        acc = self.pool.accounts.get(account_id)
+        if acc is None:
+            raise TelegramError("ACCOUNT_GONE", f"account {account_id} is not in the pool")
+        return await acc.limiter.call(BACKFILL, "getHistory", partial(
+            acc.client.get_history, chat_id, after_id, datetime(2013, 8, 1, tzinfo=UTC), limit))
 
     async def _dialog_history(self, account_id: int, chat_id: int, before_msg_id: int) -> bool | None:
         """Did the private dialog have messages before this one? One getHistory (limit 1, the oldest

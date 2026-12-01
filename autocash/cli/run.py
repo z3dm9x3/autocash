@@ -30,13 +30,17 @@ from autocash.core.telegram.api import TelegramClient
 from autocash.core.telegram.telethon_client import TelethonClient
 from autocash.modules.api import Module
 from autocash.modules.autosup.AS_module import AutosupModule
+from autocash.modules.combinator.CB_module import CombinatorModule
+from autocash.modules.combinator.CBC.CBC_module import CBContentModule
 from autocash.modules.demo.module import DemoModule
 from autocash.modules.deposits.module import DepositsModule
+from autocash.modules.focus.FC_module import FocusModule
 from autocash.modules.orders.orders_module import OrdersModule
 from autocash.modules.players.players_module import PlayersModule
 from autocash.modules.quickcast2.QK2_module import QuickCast2Module
 from autocash.modules.quickkast.QK_module import QuickKastModule
 from autocash.modules.role_manager.RM_module import RoleManagerModule
+from autocash.modules.silent_seeker.SS_module import SilentSeekerModule
 from autocash.modules.ticket_system.TS_module import TicketSystemModule
 
 log = logging.getLogger("autocash")
@@ -48,7 +52,9 @@ AVAILABLE: dict[str, type[Module]] = {"role_manager": RoleManagerModule, "autosu
                                       "ticket_system": TicketSystemModule, "demo": DemoModule,
                                       "players": PlayersModule, "deposits": DepositsModule,
                                       "reactions": ReactionsModule, "orders": OrdersModule,
-                                      "quickkast": QuickKastModule, "quickcast2": QuickCast2Module}
+                                      "quickkast": QuickKastModule, "quickcast2": QuickCast2Module,
+                                      "silent_seeker": SilentSeekerModule, "combinator": CombinatorModule,
+                                      "cbc": CBContentModule, "focus": FocusModule}
 
 
 def build_modules(app_config_modules: dict[str, object]) -> list[Module]:

@@ -49,7 +49,8 @@ class PersistentFake(FakeTelegram):
         self._log({"t": "post", "chat": chat_id, "next": chat.next_id + 1})
         return super().post(chat_id, sender_id, text, **kw)
 
-    def send(self, account_id: int, chat_id: int, text: str, random_id: int, reply_to: int | None) -> int:
+    def send(self, account_id: int, chat_id: int, text: str, random_id: int, reply_to: int | None,
+             entities: list[dict[str, Any]] | None = None, media_from: tuple[int, int] | None = None) -> int:
         self._api_call(account_id, "send")
         if (account_id, random_id) in self.random_ids:
             raise RandomIdDuplicate()

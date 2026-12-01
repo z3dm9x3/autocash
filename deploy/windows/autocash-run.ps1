@@ -1,4 +1,4 @@
-# Autocash on a Windows dev machine: start / stop / status / log (docs/ops.md).
+# Autocash on a Windows dev machine: start / stop / status / log (knowledge/ops.md).
 #
 #   .\deploy\windows\autocash-run.ps1 start|stop|status|log [-Lines 50]
 #

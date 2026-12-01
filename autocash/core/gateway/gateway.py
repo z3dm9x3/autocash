@@ -81,6 +81,9 @@ class Gateway:
         # Draft hooks (D-QK2-1): every change of a cloud draft of a private dialog, (event, received);
         # a draft is never stored and goes nowhere else. Same rule: no blocking.
         self.draft_hooks: list[Callable[[RawEvent, float], None]] = []
+        # Reaction hooks (D-FC-2): every change of the reactions of a group message, (event, received); it is
+        # never stored and goes nowhere else. Same rule: no blocking.
+        self.reaction_hooks: list[Callable[[RawEvent, float], None]] = []
         self.duplicates = 0
         self.rejected = 0
         self.ignored = 0
@@ -103,6 +106,13 @@ class Gateway:
         received = time.time()
         if self.express_hooks and ev.kind == "new" and ev.source == "live" and ev.chat_id is not None:
             self._express(ev, received)
+        if ev.kind == "reaction":
+            for hook in self.reaction_hooks:
+                try:
+                    hook(ev, received)
+                except Exception:
+                    log.exception("reaction hook failed (chat %s, message %s)", ev.chat_id, ev.msg_id)
+            return
         if ev.kind == "draft":
             for hook in self.draft_hooks:
                 try:
@@ -186,7 +196,8 @@ class Gateway:
             "source_roles": sorted(src.roles), "src_priority": src.cfg.priority,
             "edit_date": ev.edit_date.timestamp() if ev.edit_date else None, "received_at": received,
             "extracted_at": extracted, "reply_to": ev.reply_to, "media_type": ev.media_type,
-            "media_ref": ev.media_ref, "text": text if full else None, "text_hash": hash_ if full else None,
+            "media_ref": ev.media_ref, "file_name": ev.file_name, "forwarded": ev.forwarded,
+            "text": text if full else None, "text_hash": hash_ if full else None,
             "features": features if full else None, "is_command": is_command,
             "manifest_version": manifest_version, "config_version": rt.version,
             "dedup_key": dedup_key, "dedup_exact": dedup_exact,

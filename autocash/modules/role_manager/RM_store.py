@@ -48,11 +48,11 @@ async def add_contact(pool: asyncpg.Pool, tg_id: int, protocol: str, data: dict[
     async with pool.acquire() as conn, conn.transaction():
         row = await conn.fetchrow(
             "INSERT INTO rm_users (tg_id, role, source, had_dm, contact_protocol, contact_at) "
-            "VALUES ($1, 'guest', 'dm', true, $2, now()) ON CONFLICT (tg_id) DO NOTHING RETURNING tg_id",
+            "VALUES ($1, 'user', 'dm', true, $2, now()) ON CONFLICT (tg_id) DO NOTHING RETURNING tg_id",
             tg_id, kind)
         if row is None:
             return False
-        await conn.execute(_HISTORY, None, "user", tg_id, None, "guest")
+        await conn.execute(_HISTORY, None, "user", tg_id, None, "user")
         await emit(conn, protocol, tg_id, data)
         return True
 

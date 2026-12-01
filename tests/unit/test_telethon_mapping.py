@@ -6,9 +6,17 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from telethon import errors, types
 
-from autocash.core.telegram.telethon_client import draft_event, error_code, message_event, sent_message_id
+from autocash.core.telegram.api import TelegramError
+from autocash.core.telegram.telethon_client import (
+    draft_event,
+    entity_from_dict,
+    error_code,
+    message_event,
+    sent_message_id,
+)
 
 ME = 111
 DATE = datetime(2026, 11, 14, 10, 0, tzinfo=UTC)
@@ -106,3 +114,22 @@ def test_draft_of_a_private_dialog() -> None:
     assert empty is not None and empty.text == ""
     assert draft_event(ME, types.UpdateDraftMessage(peer=types.PeerUser(ME), draft=draft)) is None  # Saved
     assert draft_event(ME, types.UpdateDraftMessage(peer=types.PeerChannel(1000000001), draft=draft)) is None
+
+
+def test_formatting_and_the_forward_of_a_channel_post_are_kept_raw() -> None:
+    """D-CBC-3, D-CBC-4: custom emoji and links as Telegram has them; the channel and number of a forwarded post."""
+    entities = [types.MessageEntityCustomEmoji(offset=0, length=2, document_id=5368324170671202286),
+                types.MessageEntityTextUrl(offset=3, length=6, url="https://t.me/post404")]
+    fwd = types.MessageFwdHeader(date=DATE, from_id=types.PeerChannel(2435298902), channel_post=15)
+    ev = message_event("new", ME, msg(types.PeerChannel(1000000001), from_id=types.PeerUser(9), message="🔥 ссылка",
+                                      entities=entities, fwd_from=fwd))
+    assert ev.forwarded and (ev.fwd_chat_id, ev.fwd_msg_id) == (-1002435298902, 15)
+    assert ev.entities == (
+        {"_": "MessageEntityCustomEmoji", "offset": 0, "length": 2, "document_id": 5368324170671202286},
+        {"_": "MessageEntityTextUrl", "offset": 3, "length": 6, "url": "https://t.me/post404"})
+    assert [entity_from_dict(e) for e in ev.entities] == entities  # and back, for the send
+    hidden = message_event("new", ME, msg(types.PeerChannel(1000000001), fwd_from=types.MessageFwdHeader(
+        date=DATE, from_name="Канал")))
+    assert hidden.forwarded and hidden.fwd_chat_id is None and hidden.entities is None
+    with pytest.raises(TelegramError):
+        entity_from_dict({"_": "Message", "id": 1})

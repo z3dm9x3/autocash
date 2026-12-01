@@ -441,7 +441,7 @@ class AccountPool:
                 log.error("account %s: dialog list failed: %r", acc.account_id, exc)
                 break
             # A bot gets no dialog list from Telegram: its map is built from updates and from
-            # what was stored before (docs/decisions.md, D-1b-5).
+            # what was stored before (knowledge/decisions.md, D-1b-5).
             if dialogs or acc.kind != "bot":
                 self.membership.replace(acc.account_id, dialogs)
             for dialog in dialogs:
