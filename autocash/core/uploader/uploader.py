@@ -189,6 +189,7 @@ class Uploader:
         await self._db.ensure_partitions(conn, {r.payload["msg_date"] for r in rows})
         payloads: list[dict[str, Any]] = []
         seen_only: list[dict[str, Any]] = []
+        first_copy: dict[tuple[int, str], dict[str, Any]] = {}  # the copies of this batch not in the base yet
         for row in rows:
             p = row.payload
             p["buffered_at"] = row.buffered_at
@@ -200,10 +201,17 @@ class Uploader:
                     "WHERE chat_id = $1 AND dedup_key = $2 AND NOT dedup_exact AND scope_id <> $3 LIMIT 1",
                     p["chat_id"], p["dedup_key"], p["scope_id"],
                 )
+                if orig is None:
+                    # The other account's copy may be in this very batch: it is not in the base until the batch is
+                    # inserted, and a command would be processed once per account (D-UPL-1).
+                    orig = first_copy.get((p["chat_id"], p["dedup_key"]))
+                    if orig is not None and orig["scope_id"] == p["scope_id"]:
+                        orig = None  # the same account: two messages that look alike, both are kept
                 if orig is not None:
                     seen_only.append({**p, "scope_id": orig["scope_id"], "msg_id": orig["msg_id"],
                                       "version": orig["version"]})
                     continue
+                first_copy.setdefault((p["chat_id"], p["dedup_key"]), p)
             payloads.append(p)
         inserted: dict[str, int] = {}
         if payloads:

@@ -28,7 +28,10 @@ from typing import Any, ClassVar
 
 from pydantic import BaseModel
 
+from autocash.core import logcard
+from autocash.core.alerts import as_card
 from autocash.core.commands.rights import can_run, deny
+from autocash.core.directory import COMMAND_ROLE
 from autocash.core.outbox.OBX_express import ExpressRefused, ExpressRun
 from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.core.telegram.api import RawEvent
@@ -217,8 +220,8 @@ class QuickKastModule(Module):
             return
         self._failure_at, count, self._failures = now, self._failures, 0
         more = f"; неудач с прошлого сообщения: {count}" if count > 1 else ""
-        self.svc.notify(f"{PREFIX}: триггер «{text}» в диалоге {chat} (аккаунт {account}) не отработал: "
-                        f"{reason}{more}")
+        self.svc.notify(as_card(f"{PREFIX}: триггер «{text}» в диалоге {chat} (аккаунт {account}) не отработал: "
+                        f"{reason}{more}", logcard.FAIL))
 
     @staticmethod
     async def _safe(coro: Any) -> None:
@@ -237,7 +240,7 @@ class QuickKastModule(Module):
             deny(self.svc.notify, rt, rec.sender_id, rec.chat_id, "qk")  # the chat gets nothing (D-RM-8)
             ctx.finish(Status.CANCELLED, Reason.ACCESS_DENIED)
             return
-        if rt.group_role(rec.chat_id) != SWITCH_ROLE:
+        if rt.group_role(rec.chat_id) not in (SWITCH_ROLE, COMMAND_ROLE):
             ctx.reply(f"Команда /qk работает только в группе с ролью {SWITCH_ROLE}.", rule="command.qk",
                       kind="command_reply")
             return
@@ -252,7 +255,8 @@ class QuickKastModule(Module):
             return HELP
         if op in ("on", "off") and not tail:
             await cat.set_enabled(pool, op == "on", user)
-            self.svc.notify(f"{PREFIX}: QuickKast {'включён' if op == 'on' else 'выключен'}; автор {user}")
+            self.svc.notify(as_card(f"{PREFIX}: QuickKast {'включён' if op == 'on' else 'выключен'}; автор {user}",
+                                    logcard.SUCCESS))
             return f"QuickKast: {'ON' if cat.enabled else 'OFF'}. Профиль: {cat.active}."
         if op == "add":
             return await self._add(tail, user, chat, reply_to)
@@ -293,7 +297,7 @@ class QuickKastModule(Module):
                 return "Имя profile запрещено. Выберите другое имя."
             created = await cat.create_profile(pool, name)
             if created:
-                self.svc.notify(f"{PREFIX}: создан профиль {name}; автор {user}")
+                self.svc.notify(as_card(f"{PREFIX}: создан профиль {name}; автор {user}", logcard.SUCCESS))
             return f"Профиль «{name}» создан. Выбрать: /qk set {name}" if created else f"Профиль «{name}» уже есть."
         trigger = first.strip()
         if trigger.lower() in RESERVED_TRIGGERS:
@@ -308,7 +312,8 @@ class QuickKastModule(Module):
         if not template:
             return "Нет текста шаблона: /qk add ТРИГГЕР ТЕКСТ или ответом на сообщение с текстом."
         variant = await cat.add_variant(pool, cat.active, trigger, template)
-        self.svc.notify(f"{PREFIX}: шаблон {trigger}-{variant} в профиле {cat.active}; автор {user}")
+        self.svc.notify(as_card(
+            f"{PREFIX}: шаблон {trigger}-{variant} в профиле {cat.active}; автор {user}", logcard.SUCCESS))
         return f"QuickKast «{trigger}», вариант {variant}, сохранён в профиле {cat.active}."
 
     async def _delete(self, value: str) -> str:
@@ -344,7 +349,7 @@ class QuickKastModule(Module):
         if profile is None:
             return f"Профиль «{name}» не найден."
         await self.catalog.set_active(self.svc.db.pool, profile, user)
-        self.svc.notify(f"{PREFIX}: активный профиль {profile}; автор {user}")
+        self.svc.notify(as_card(f"{PREFIX}: активный профиль {profile}; автор {user}", logcard.SUCCESS))
         return f"Активный профиль QuickKast: {profile}."
 
     async def _stats(self) -> str:

@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from autocash.core.app import App
 from autocash.core.telegram.api import FloodWait, RawEvent
@@ -18,10 +19,11 @@ from autocash.modules.orders.orders_module import OrdersModule
 from autocash.modules.players.players_module import PlayersModule
 from autocash.modules.role_manager.RM_module import RoleManagerModule
 from autocash.modules.silent_seeker import SS_memory
+from autocash.modules.silent_seeker.SS_check import check_due
 from autocash.modules.silent_seeker.SS_module import SilentSeekerModule, SSConfig
 from autocash.modules.silent_seeker.SS_scanner import Scanner, classify, is_card
 from tests.conftest import ACCOUNT, LOGS, PLAYER, AppFactory
-from tests.fake_telegram.server import FakeTelegram
+from tests.fake_telegram.server import FakeMessage, FakeTelegram
 from tests.helpers import sent_by, started, wait_for
 
 DEV = 8002
@@ -30,6 +32,10 @@ DOP = -1001000000201  # a supergroup: "Blade Dop"
 WW = -4000000202  # a basic group: "Kamelot WW" (message ids of its own per account)
 OTHER = -1001000000203  # neither DOP nor WW: never read
 P1, P2 = 9001, 9002
+ACC2 = 222  # a second account of the pool
+OLD = -4000000301  # a basic group (the ids of its messages are the account's own): "Old Dop"
+OLDS = -1001000000302  # a supergroup: "Old Dop SG"
+MSK = ZoneInfo("Europe/Moscow")
 CASHIER = 6100
 T0 = datetime.now(UTC).replace(microsecond=0) - timedelta(days=30)
 
@@ -87,7 +93,7 @@ def ss_cfg(config: dict[str, Any], **ss: Any) -> dict[str, Any]:
     config["outbox"]["antiflood"]["user"]["reads_per_minute"] = 0
     config["modules"] = {"role_manager": {}, "players": {}, "orders": {"config": {"history": {"enabled": False}}},
                          "silent_seeker": {"config": {"page": 2, "min_interval_s": 0.01, "bots": [BOT],
-                                                      "error_pause_s": 0.2,
+                                                      "error_pause_s": 0.2, "check_enabled": False,
                                                       "memory_dir": tempfile.mkdtemp(prefix="ss_memory_"), **ss}}}
     return config
 
@@ -141,6 +147,8 @@ async def test_scan_reads_the_whole_history_of_dop_and_ww_into_orders(app_factor
     chats = {r["chat_id"]: r for r in await pool.fetch("SELECT * FROM ss_chats")}
     assert set(chats) == {DOP, WW} and {c["state"] for c in chats.values()} == {"done"}
     assert chats[DOP]["messages"] == 12 and chats[DOP]["cards"] == 3
+    # The coverage: the dates of the oldest and the newest message read (D-SS-10), whichever account read them.
+    assert chats[DOP]["covered_from"] == T0 and chats[DOP]["covered_to"] == T0 + timedelta(minutes=11)
     kassa = await pool.fetchrow("SELECT title, kassa, role FROM orders_kassas WHERE chat_id = $1", DOP)
     assert tuple(kassa) == ("Blade Dop", "Blade", "dop")
     assert await pool.fetchval("SELECT kassa FROM orders_kassas WHERE chat_id = $1", WW) == "Kamelot"
@@ -152,7 +160,7 @@ async def test_scan_reads_the_whole_history_of_dop_and_ww_into_orders(app_factor
     assert tuple(dep) == ("MessageMediaDocument", "receipt_20.11.2026.pdf")
 
     # Roles and pairs as orders gives them; the end is told to logs; the kassa groups get nothing.
-    await wait_for(lambda: any("SS: сканирование #1 завершено" in t for _, t in sent_by(fake, LOGS)),
+    await wait_for(lambda: any("Сканирование #1 завершено" in t for _, t in sent_by(fake, LOGS)),
                    what="the summary in logs")
     assert app.store.directory.user_role(P1) == "user"  # a person of the cards: a user (D-RM-18)
     assert await app.db.pool.fetchval("SELECT source FROM rm_users WHERE tg_id = $1", P1) == "cards"
@@ -316,3 +324,197 @@ def test_the_tempo_is_30_percent_of_the_standard_read_limit() -> None:
     s = scanner(1.0, 20)
     s.slow[1], s.flood_at[1] = 4.0, time.monotonic()
     assert abs(s.interval(1, cfg) - 40.0) < 1e-9
+
+
+async def test_scan_by_roles_reads_only_the_groups_of_those_roles(app_factory: AppFactory, fake: FakeTelegram,
+                                                                  config: dict[str, Any]) -> None:
+    history(fake)
+    app = await ss_app(app_factory, ss_cfg(config))
+    pool = app.db.pool
+    assert "неизвестно: foo" in await ask(fake, "/ss scan foo", "Формат")
+
+    async def done() -> bool:
+        return await run_state(app) == "done"
+
+    assert "чатов 1 (DOP 1)" in await ask(fake, "/ss scan dop", "начато")
+    await wait_for(done, timeout=60, what="the scan of DOP")
+    assert {r["chat_id"] for r in await pool.fetch("SELECT chat_id FROM ss_chats")} == {DOP}
+    assert await pool.fetchval("SELECT count(*) FROM orders_withdrawals") == 0  # the WW group was not read
+    assert await pool.fetchval("SELECT roles FROM ss_runs WHERE run_id = 1") == ["dop"]
+    assert "чатов 1 (WW 1)" in await ask(fake, "/ss scan ww", "начато")
+    await wait_for(lambda: _both(app), timeout=60, what="the scan of WW")
+    assert await pool.fetchval("SELECT count(*) FROM orders_withdrawals") == 1
+
+
+async def _both(app: App) -> bool:
+    return await run_state(app) == "done" and await app.db.pool.fetchval("SELECT count(*) FROM ss_chats") == 2
+
+
+async def _second_account(app: App, fake: FakeTelegram, module: SilentSeekerModule) -> None:
+    await app.pool.add(fake.client(ACC2), "second", announce=True)
+    await wait_for(lambda: ACC2 in module.svc.chats().get(OLD, ([], None))[0] and ACC2 in module.svc.accounts(),
+                   what="the second account in the chat")
+
+
+async def test_the_check_finds_older_messages_and_they_are_read_back(
+        app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any]) -> None:
+    """D-SS-10: the border is a date. Messages older than the covered stretch appear (an account that sees an older
+    history, history that was hidden): the check finds them with one request per chat, the reading back reads them up
+    to the old border; a second check is quiet."""
+    fake.add_chat(OLDS, "supergroup", "Old Dop SG", members=(ACCOUNT,))
+    fake.chats[OLDS].next_id = 2  # the id 1 is left for the old message
+    fake.post(OLDS, BOT, request(702, P2, 222), date=T0)
+    app = await ss_app(app_factory, ss_cfg(config, check_per_minute=6000, back_night_until="23:59"))
+    pool = app.db.pool
+    module = next(m for m in app.modules if isinstance(m, SilentSeekerModule))
+
+    async def done() -> bool:
+        return await run_state(app) == "done"
+
+    await ask(fake, "/ss scan", "начато")
+    await wait_for(done, timeout=60, what="the first scan")
+    border = await pool.fetchrow("SELECT covered_from, older_from FROM ss_chats WHERE chat_id = $1", OLDS)
+    assert border["covered_from"] == T0 and border["older_from"] is None
+    old_at = T0 - timedelta(days=10)
+    fake.chats[OLDS].messages.append(FakeMessage(OLDS, BOT, request(701, P1, 111), old_at, {0: 1}))  # shows up now
+    before = fake.calls["getHistory"]
+    res = await module.checker.run(module.cfg())
+    assert fake.calls["getHistory"] - before == 1 and res["probes"] == 1  # one request per account and chat
+    assert next(iter(res["found"].values())).startswith("Old Dop SG")
+    await wait_for(lambda: _told(fake, "Дочитывание назад #2 начато — чатов 1"), what="the start of the reading back")
+    texts = [t for _, t in sent_by(fake, LOGS)]
+    assert any("Проверка границ начата — чатов 1, аккаунтов 1" in t for t in texts)
+    assert any("Проверка границ завершена" in t and "найдены в 1 чатах (Old Dop SG" in t for t in texts)
+    marked = await pool.fetchrow("SELECT older_from, older_account FROM ss_chats WHERE chat_id = $1", OLDS)
+    assert marked["older_from"] == old_at and marked["older_account"] == ACCOUNT
+
+    await wait_for(done, timeout=60, what="the reading back")
+    assert await pool.fetchval("SELECT kind FROM ss_runs WHERE run_id = 2") == "back"
+    assert await status(app, 701) == "open"  # the older request is in
+    border = await pool.fetchrow("SELECT covered_from, older_from, back_msg_id, state FROM ss_chats WHERE chat_id = $1",
+                                 OLDS)
+    assert (border["covered_from"], border["older_from"], border["back_msg_id"], border["state"]) == (
+        old_at, None, 0, "done")
+    await wait_for(lambda: _told(fake, "Дочитывание назад (старше прежней границы) #2 завершено"),
+                   what="the end in logs")
+
+    again = await module.checker.run(module.cfg())  # nothing new: quiet, no run
+    assert again["found"] == {} and await pool.fetchval("SELECT count(*) FROM ss_runs") == 2
+    assert await pool.fetchval("SELECT count(*) FROM ss_checks WHERE state = 'done'") == 2
+
+
+async def test_the_check_sees_past_the_service_messages_of_a_group(
+        app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any]) -> None:
+    """A group begins with service messages (created, joined) which the history drops: the one request of the check
+    still finds the first ordinary message and sets the border of a chat that had none (found on 2026-12-01: with
+    one message asked, 142 of 189 chats got no border)."""
+    fake.add_chat(OLDS, "supergroup", "Service Dop SG", members=(ACCOUNT,))
+    for i in range(3):  # the group was created, two users joined
+        fake.chats[OLDS].messages.append(FakeMessage(OLDS, None, "", T0 - timedelta(days=30 - i), {0: i + 1},
+                                                     service=True))
+    fake.chats[OLDS].next_id = 4
+    fake.post(OLDS, BOT, request(703, P1, 111), date=T0)
+    app = await ss_app(app_factory, ss_cfg(config, check_per_minute=6000))
+    pool = app.db.pool
+    module = next(m for m in app.modules if isinstance(m, SilentSeekerModule))
+    await ask(fake, "/ss scan", "начато")
+    await wait_for(lambda: _done(app), timeout=60, what="the scan")
+    await pool.execute("UPDATE ss_chats SET covered_from = NULL WHERE chat_id = $1", OLDS)  # read before 006
+    before = fake.calls["getHistory"]
+    res = await module.checker.run(module.cfg())
+    assert fake.calls["getHistory"] - before == 1 and res["calibrated"] == 1 and res["found"] == {}
+    assert await pool.fetchval("SELECT covered_from FROM ss_chats WHERE chat_id = $1", OLDS) == T0
+
+
+async def _done(app: Any) -> bool:
+    return await run_state(app) == "done"
+
+
+async def test_a_basic_group_is_not_read_back_by_another_account(app_factory: AppFactory, fake: FakeTelegram,
+                                                                config: dict[str, Any]) -> None:
+    """The ids of a basic group are the account's own: what another account sees older stays marked, it is not
+    written next to the cards of the first one (the same id could be another message)."""
+    fake.add_chat(OLD, "group", "Old Dop", members=(ACCOUNT, ACC2))
+    fake._acct_seq[ACC2] = 100
+    old_at = T0 - timedelta(days=10)
+    fake.chats[OLD].messages.append(FakeMessage(OLD, BOT, request(701, P1, 111), old_at, {ACC2: 1}))
+    fake.post(OLD, BOT, request(702, P2, 222), date=T0)
+    app = await ss_app(app_factory, ss_cfg(config, check_per_minute=6000))
+    pool = app.db.pool
+    module = next(m for m in app.modules if isinstance(m, SilentSeekerModule))
+    await ask(fake, "/ss scan", "начато")
+    await wait_for(lambda: _both1(app), timeout=60, what="the first scan")
+    await _second_account(app, fake, module)
+    res = await module.checker.run(module.cfg())
+    assert len(res["found"]) == 1  # ACC2 sees older messages: marked
+    await wait_for(lambda: _told(fake, "дочитывать небезопасно"), what="the line about the basic group")
+    assert await pool.fetchval("SELECT count(*) FROM ss_runs") == 1  # no reading back
+    assert await pool.fetchval("SELECT older_from FROM ss_chats WHERE chat_id = $1", OLD) == old_at
+    assert await status(app, 701) is None
+
+
+async def _both1(app: App) -> bool:
+    return await run_state(app) == "done"
+
+
+def _told(fake: FakeTelegram, text: str) -> bool:
+    return any(text in t for _, t in sent_by(fake, LOGS))
+
+
+async def test_the_check_of_the_day_waits_for_a_scan_then_skips_the_day(
+        app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any]) -> None:
+    history(fake)
+    app = await ss_app(app_factory, ss_cfg(config, page=1, min_interval_s=30.0))  # a slow scan: it is running
+    pool = app.db.pool
+    module = next(m for m in app.modules if isinstance(m, SilentSeekerModule))
+    await ask(fake, "/ss scan", "начато")
+    midnight = datetime.combine(datetime.now(MSK).date(), datetime.min.time(), MSK) + timedelta(minutes=5)
+    cfg = module.cfg().model_copy(update={"check_enabled": True})
+    await module.checker.tick(cfg, now=midnight)
+    assert await pool.fetchval("SELECT count(*) FROM ss_checks") == 0  # it waits for the scan
+    await module.checker.tick(cfg, now=midnight + timedelta(hours=7))
+    assert await pool.fetchval("SELECT state FROM ss_checks") == "skipped"
+    await wait_for(lambda: _told(fake, "Проверка границ пропущена"), what="the line in logs")
+
+
+async def test_the_check_of_the_day_runs_once_and_spends_a_request_per_chat(
+        app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any]) -> None:
+    history(fake)
+    app = await ss_app(app_factory, ss_cfg(config, check_per_minute=6000))
+    pool = app.db.pool
+    module = next(m for m in app.modules if isinstance(m, SilentSeekerModule))
+
+    async def done() -> bool:
+        return await run_state(app) == "done"
+
+    await ask(fake, "/ss scan", "начато")
+    await wait_for(done, timeout=60, what="the scan")
+    midnight = datetime.combine(datetime.now(MSK).date(), datetime.min.time(), MSK) + timedelta(minutes=5)
+    before = fake.calls["getHistory"]
+    cfg = module.cfg().model_copy(update={"check_enabled": True})
+    await module.checker.tick(cfg, now=midnight)
+    assert module.checker.task is not None
+    await module.checker.task
+    assert fake.calls["getHistory"] - before == 2  # DOP and WW, one account: two requests, no page read
+    row = await pool.fetchrow("SELECT state, chats, accounts, probes, found FROM ss_checks")
+    assert tuple(row) == ("done", 2, 1, 2, 0)
+    await wait_for(lambda: _told(fake, "старше границы ничего нет"), what="the end in logs")
+    assert _told(fake, "Проверка границ начата — чатов 2, аккаунтов 1") and _told(fake, "Проверка границ завершена")
+    await module.checker.tick(cfg, now=midnight + timedelta(hours=1))  # the same day: nothing more
+    assert await pool.fetchval("SELECT count(*) FROM ss_checks") == 1
+
+
+def test_when_the_check_is_due_and_the_tempo_of_the_reading_back() -> None:
+    at = lambda d, h, m: datetime(2026, 12, d, h, m, tzinfo=MSK)  # noqa: E731
+    assert check_due(at(2, 0, 10), None, "00:00")
+    assert not check_due(at(2, 0, 10), at(2, 0, 5), "00:00")  # started today already
+    assert check_due(at(2, 0, 10), at(1, 0, 20), "00:00")  # yesterday's was the last
+    assert not check_due(at(1, 23, 50), at(1, 0, 20), "00:00")
+    assert not check_due(at(2, 2, 0), None, "03:00")  # the time has not come
+    assert check_due(at(2, 14, 0), None, "00:00")  # a day missed (the machine was off) is made up for
+    cfg = SSConfig()
+    scanner = Scanner(SimpleNamespace())  # type: ignore[arg-type]
+    assert scanner.share(cfg, at(2, 3, 0)) == cfg.share  # a scan: always the standard
+    scanner.kind = "back"
+    assert scanner.share(cfg, at(2, 3, 0)) == cfg.share and scanner.share(cfg, at(2, 6, 59)) == cfg.share
+    assert scanner.share(cfg, at(2, 7, 0)) == 0.10 and scanner.share(cfg, at(2, 15, 0)) == 0.10

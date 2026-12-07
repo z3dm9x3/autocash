@@ -78,7 +78,7 @@ class CombinatorModule(Module):
     # ---- /cb ---------------------------------------------------------------------------------------------
     async def handle(self, event: Event, ctx: Context) -> None:
         rec = event.record
-        if event.msg_type != f"command.{COMMAND}" or not event.external:
+        if event.msg_type != f"command.{COMMAND}" or rec.origin == "system":
             return
         rt = self.svc.runtime()
         if rt.directory.user_role(rec.sender_id) not in STAFF:

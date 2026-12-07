@@ -20,16 +20,21 @@ from pydantic import BaseModel
 from autocash.core.commands import render
 from autocash.core.commands.rights import can_run, deny
 from autocash.core.outbox.OBX_tasks import OutboundDraft
+from autocash.core.record import MessageRecord
 from autocash.core.trace.codes import Reason, Status
 from autocash.modules.api import Context, EntityDecl, Event, Module, Services
-from autocash.modules.orders import orders_live, orders_store
+from autocash.modules.orders import orders_banks, orders_live, orders_paid, orders_store
 from autocash.modules.orders.orders_store import Found
+from autocash.modules.orders.ORS import ORS_args, ORS_stat
 from autocash.modules.players import players_store
 
 log = logging.getLogger(__name__)
 
 NAME = "orders"
 COMMAND = "dev"
+ORDERS_COMMAND = "orders"  # /orders banklist (D-ORDERS-13)
+STAT_COMMANDS = ["ors", "stat"]  # the statistics of a kassa (ORS, D-ORDERS-18): both names give the same card
+ORDERS_HELP = "Команды:\n/orders banklist — банки, которые указывали игроки в выводах (без алиасов)"
 MSK = ZoneInfo("Europe/Moscow")  # business time of the project
 
 HELP = ("Команды:\n"
@@ -46,6 +51,10 @@ WITHDRAWAL_MARK = {"success": "✅", "bare_ok": "✅ (без текста)", "fa
 
 
 class OrdersConfig(BaseModel):
+    stat_prepare_text: str = "Подготавливаю отчёт по {kassa}..."  # ORS: sent before the card is counted
+    stat_all_name: str = "Rucash"  # ORS: the name of the whole project in that text (no kassa given)
+    stat_timeout_ms: int = 30000  # ORS: the time the card may be counted (the reports pool cuts at 1 s)
+    appeals_source: str = "cashcard"  # ORS: where the appeals come from: cashcard (cards of `sup`) | ts (not yet)
     delete_after_s: float = 300.0  # /dev: the command and its reply are deleted (0: kept)
     list_limit: int = 20  # lines of a reply by default
     list_max: int = 60
@@ -53,17 +62,32 @@ class OrdersConfig(BaseModel):
     # that issues a requisite itself (Top Pay: no cashier).
     bots: list[int] = [7185799444, 7973286850]  # the kassa platform bot, the Polygon coordinator
     integration_heads: list[str] = ["✅ Реквизиты выданы"]
+    # The banks of the players (D-ORDERS-13): the notice of a new bank in `logs` and the answers to it.
+    bank_new_text: str = orders_banks.NOTICE
+    bank_merged_text: str = orders_banks.MERGED
+    bank_unknown_text: str = orders_banks.UNKNOWN_ALIAS
+    # The paid withdrawals (D-ORDERS-16): the matching runs by itself, a paid card gets the reaction.
+    paid_sweep: bool = True
+    paid_reaction: str = "💯"
+    paid_priority: int = 8  # the Outbox: 1 the highest, 10 the lowest
+    # The log of the closed withdrawals in the group wwlogs (D-ORDERS-17); the deposits go after the text.
+    paid_log_text: str = "Заявка {code} на кассе {kassa} была закрыта\nЧеки: "
+    paid_log_priority: int = 10
 
 
 class OrdersModule(Module):
     name: ClassVar[str] = NAME
     migrations: ClassVar[Path | None] = Path(__file__).parent / "orders_migrations"
-    subscriptions: ClassVar[list[str]] = [f"command.{COMMAND}", orders_live.CARD, orders_live.REQUISITE]
-    commands: ClassVar[list[str]] = [COMMAND]
-    commands_logs_chat: ClassVar[list[str]] = [COMMAND]
+    subscriptions: ClassVar[list[str]] = [f"command.{COMMAND}", f"command.{ORDERS_COMMAND}",
+                                          *(f"command.{c}" for c in STAT_COMMANDS), orders_live.CARD,
+                                          orders_live.REQUISITE, "unknown"]
+    commands: ClassVar[list[str]] = [COMMAND, ORDERS_COMMAND, *STAT_COMMANDS]
+    commands_logs_chat: ClassVar[list[str]] = [COMMAND, ORDERS_COMMAND, *STAT_COMMANDS]
+    logs_chat_replies: ClassVar[bool] = True  # an answer to «обнаружен новый банк» (D-ORDERS-13)
     entities: ClassVar[list[EntityDecl]] = [EntityDecl("order", "orders_deposits, orders_withdrawals")]
     config_model: ClassVar[type[BaseModel] | None] = OrdersConfig
     timeout_s: ClassVar[float] = 30.0
+    periodic_s: ClassVar[float | None] = 60.0  # the sweep of the paid withdrawals (D-ORDERS-16)
 
     @property
     def svc(self) -> Services:
@@ -79,25 +103,59 @@ class OrdersModule(Module):
                                            "to_regclass('rm_users') IS NULL"):
             raise RuntimeError("orders needs the modules role_manager and players in `modules` of the configuration")
 
+    async def periodic(self) -> None:
+        cfg = self.cfg()
+        if cfg.paid_sweep:
+            await orders_paid.sweep(self.svc, NAME, cfg)
+
     # ---- /dev ------------------------------------------------------------------------------------
+    def wants(self, record: MessageRecord) -> bool:
+        """Of the untyped messages only a reply of a person in `logs` (an answer to a notice of a new bank)."""
+        if record.msg_type != "unknown":
+            return True
+        logs = self.svc.runtime().config.service_chats.logs if self.services is not None else None
+        return logs is not None and record.chat_id == logs and record.reply_to is not None
+
     async def handle(self, event: Event, ctx: Context) -> None:
         rec = event.record
+        if event.msg_type == "unknown":
+            if self.wants(rec) and rec.origin == "external" and rec.event == "new":
+                await orders_banks.answer(self.svc, rec, self.cfg())
+            return
         if event.msg_type == orders_live.CARD:
-            await orders_live.take_card(self.svc, rec, set(self.cfg().bots))
+            f = await orders_live.take_card(self.svc, rec, set(self.cfg().bots))
+            if f is not None and f.get("kind") == "withdrawal" and rec.source == "live" and rec.event == "new":
+                await orders_banks.note_withdrawal(self.svc, f, rec.chat_id, rec.msg_id, self.cfg())
             return
         if event.msg_type == orders_live.REQUISITE:
             cfg = self.cfg()
             await orders_live.take_requisite(self.svc, rec, set(cfg.bots), tuple(cfg.integration_heads))
             return
-        if event.msg_type != f"command.{COMMAND}" or not event.external:
+        known = (f"command.{COMMAND}", f"command.{ORDERS_COMMAND}", *(f"command.{c}" for c in STAT_COMMANDS))
+        if event.msg_type not in known or rec.origin == "system":
             return
+        command = event.msg_type.removeprefix("command.")
         rt = self.svc.runtime()
-        if not can_run(rt, rec.sender_id, rec.chat_id, COMMAND):
-            deny(self.svc.notify, rt, rec.sender_id, rec.chat_id, COMMAND)  # the chat gets nothing (D-RM-8)
+        if not can_run(rt, rec.sender_id, rec.chat_id, command):
+            deny(self.svc.notify, rt, rec.sender_id, rec.chat_id, command)  # the chat gets nothing (D-RM-8)
             ctx.finish(Status.CANCELLED, Reason.ACCESS_DENIED)
             return
         cfg = self.cfg()
         args = [str(a) for a in rec.fields.get("args") or []]
+        if command in STAT_COMMANDS:  # no players' data in the card: the reply stays
+            await self._stat_prepare(rec, args, cfg)
+            try:
+                text = await ORS_stat.run(self.svc.db.reports, args, datetime.now(MSK).date(), cfg.appeals_source,
+                                    cfg.stat_timeout_ms)
+            except ValueError as exc:
+                text = str(exc)
+            ctx.reply(render.clip(text), rule=f"command.{command}", kind="command_reply")
+            return
+        if command == ORDERS_COMMAND:
+            what = args[0].lower() if args else ""
+            text = await orders_banks.banklist(self.svc.db.reports) if what == "banklist" else ORDERS_HELP
+            ctx.reply(render.clip(text), rule=f"command.{command}", kind="command_reply")
+            return
         try:
             text = await self.run(args, cfg)
         except ValueError as exc:
@@ -110,6 +168,19 @@ class OrdersModule(Module):
                 chat_id=rec.chat_id, text="", rule=f"command.{COMMAND}.delete", kind="command_reply",
                 action="delete", target_msg_id=rec.msg_id, not_before_s=cfg.delete_after_s,
                 prefer_account=rec.account_id))
+
+    async def _stat_prepare(self, rec: MessageRecord, args: list[str], cfg: OrdersConfig) -> None:
+        """«Подготавливаю отчёт по КАССА...» goes out at once, before the card is counted (ORS, D-ORDERS-18)."""
+        if self.svc.outbox is None:
+            return
+        try:
+            q = ORS_args.parse(args, datetime.now(MSK).date())
+        except ValueError:
+            return  # the card itself tells what is wrong with the arguments
+        text = cfg.stat_prepare_text.format(kassa=q.kassa or cfg.stat_all_name)
+        await self.svc.outbox(OutboundDraft(chat_id=rec.chat_id, text=text, rule=f"command.{COMMAND}.prepare",
+                                            kind="command_reply", reply_to=rec.msg_id,
+                                            dedup_key=f"stat-prepare:{rec.chat_id}:{rec.msg_id}"), NAME)
 
     async def run(self, args: list[str], cfg: OrdersConfig) -> str:
         if not args:

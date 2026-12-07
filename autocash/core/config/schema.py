@@ -228,6 +228,10 @@ class OutboxCfg(Strict):
     # restricted account) - the new text goes as a new message from another account and the old one is deleted.
     # 120 s: a usual FloodWait of edits is seconds to a minute; longer is "for long" (customer, 2026-11-27).
     edit_resend_after_s: float = 120.0
+    # A forward through bufferbox (D-OBX-10): the reaction "taken" of the account on the copy, and the priority of
+    # the delete of the copy - the lowest (lower goes first; 10 is the last, customer 2026-12-01).
+    bufferbox_reaction: str = "🕊"
+    bufferbox_delete_priority: int = 10
 
 
 class RetentionCfg(Strict):

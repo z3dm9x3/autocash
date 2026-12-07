@@ -41,8 +41,10 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel
 
+from autocash.core import logcard
+from autocash.core.alerts import as_card
 from autocash.core.commands.rights import deny
-from autocash.core.directory import STAFF
+from autocash.core.directory import COMMAND_ROLE, STAFF
 from autocash.core.outbox.OBX_tasks import OutboundDraft, chain_step
 from autocash.core.telegram.api import FloodWait, RawEvent, TelegramError
 from autocash.core.trace.codes import Reason, Status
@@ -228,7 +230,7 @@ class CBContentModule(Module):
             ctx.finish(Status.CANCELLED, Reason.ACCESS_DENIED)
             return
         role = self._role(rec.chat_id)
-        if role not in (ROLE, DB_ROLE):
+        if role not in (ROLE, DB_ROLE, COMMAND_ROLE):
             _reply(ctx, f"{PREFIX}: команда /{COMMAND} работает только в группе с ролью {ROLE}")
             return
         in_db = role == DB_ROLE
@@ -346,7 +348,7 @@ class CBContentModule(Module):
                 order.std, list(order.clock), author)
             times = ", ".join(order.clock)
             log.info("CBC: st%s is %s (%s)", order.std, times, author)
-            self.svc.notify(f"{PREFIX}: стандартное время st{order.std} = {times} ({author})")
+            self.svc.notify(as_card(f"{PREFIX}: стандартное время st{order.std} = {times} ({author})", logcard.SUCCESS))
             return f"{PREFIX} ✅ st{order.std}: {times}", []
         if order.kind == TIME_LIST:
             rows = await pool.fetch("SELECT n, clock FROM cbc.times ORDER BY n")
@@ -407,17 +409,19 @@ class CBContentModule(Module):
                 row["author"], row["created_at"], author)
         await self._drop_card(dict(row), f"text:{text_id}:{int(row['created_at'].timestamp())}")
         log.info("CBC: template %s deleted by %s", text_id, author)
-        self.svc.notify(f"{PREFIX}: шаблон №{text_id} удалён ({author})")
+        self.svc.notify(as_card(f"{PREFIX}: шаблон №{text_id} удалён ({author})", logcard.SUCCESS))
         return f"{PREFIX} ✅ шаблон №{text_id} удалён"
 
     async def _del_pic(self, pic_id: int, author: int) -> str:
-        """The picture and its card go (its card is where it is kept): not while a run in the queue needs it."""
+        """The picture and its card go (its card is where it is kept): not while a send in the queue or a watcher
+        that watches needs it (D-CBC-14): a watcher reads the card at each post it takes."""
         pool = self.svc.db.pool
-        busy = await pool.fetchval(
-            "SELECT id FROM cbc.runs WHERE kind = $1 AND state = ANY($2::text[]) AND pic_id = $3 ORDER BY id "
-            "LIMIT 1", POST, list(OPEN), pic_id)
+        busy = await pool.fetchrow(
+            "SELECT id, kind FROM cbc.runs WHERE kind = ANY($1::text[]) AND state = ANY($2::text[]) AND pic_id = $3 "
+            "ORDER BY id LIMIT 1", [POST, WATCH], list(OPEN), pic_id)
         if busy is not None:
-            return f"{PREFIX}: изображение №{pic_id} нужно #{busy}: сначала /cbc del {busy}"
+            who = "слежению" if busy["kind"] == WATCH else "отправке"
+            return f"{PREFIX}: изображение №{pic_id} нужно {who} #{busy['id']}: сначала /cbc del {busy['id']}"
         async with pool.acquire() as conn, conn.transaction():
             row = await conn.fetchrow("DELETE FROM cbc.pics WHERE id = $1 RETURNING *", pic_id)
             if row is None:
@@ -428,7 +432,7 @@ class CBContentModule(Module):
                 row["id"], row["media_type"], row["author"], row["how"], row["created_at"], author)
         await self._drop_card(dict(row), f"pic:{pic_id}:{int(row['created_at'].timestamp())}")
         log.info("CBC: picture %s deleted by %s", pic_id, author)
-        self.svc.notify(f"{PREFIX}: изображение №{pic_id} удалено ({author})")
+        self.svc.notify(as_card(f"{PREFIX}: изображение №{pic_id} удалено ({author})", logcard.SUCCESS))
         return f"{PREFIX} ✅ изображение №{pic_id} удалено"
 
     async def _drop_card(self, row: dict[str, Any], name: str) -> None:
@@ -462,7 +466,7 @@ class CBContentModule(Module):
             "UPDATE cbc.runs SET state = 'cancelled', error = $2, finished_at = now() WHERE id = $1",
             run_id, "снято из очереди: /cbc del")
         log.info("CBC: run %s taken out of the queue by %s", run_id, author)
-        self.svc.notify(f"{PREFIX}: #{run_id} снят из очереди ({author})")
+        self.svc.notify(as_card(f"{PREFIX}: #{run_id} снят из очереди ({author})", logcard.SUCCESS))
         return f"{PREFIX} ✅ #{run_id} снят из очереди"
 
     # ---- the worker --------------------------------------------------------------------------------------

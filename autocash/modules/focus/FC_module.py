@@ -27,8 +27,10 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, field_validator
 
+from autocash.core import logcard
+from autocash.core.alerts import as_card
 from autocash.core.commands.rights import deny
-from autocash.core.directory import STAFF
+from autocash.core.directory import COMMAND_ROLE, STAFF
 from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.core.telegram.api import RawEvent
 from autocash.core.trace.codes import Reason, Status
@@ -66,6 +68,11 @@ class FCConfig(BaseModel):
     edit_every_s: float = 10.0  # at most one edit of a board this often: the latest text wins
     notice_ttl_s: float = 86400.0
     board_ttl_s: float = 4 * 3600.0
+    # D-FC-9: Telegram does not push every reaction; open requests are re-read this often (0 - never), at most
+    # `poll_chats` chats a pass (one getMessages each), requests not older than `poll_days`.
+    poll_every_s: float = 120.0
+    poll_chats: int = 5
+    poll_days: int = 2
 
     @field_validator("shift", "counted")
     @classmethod
@@ -93,6 +100,9 @@ class FocusModule(Module):
         self._removed: frozenset[str] = frozenset()  # /fc del: pool usernames not watched
         self._muted: frozenset[int] = frozenset()  # /fc off (D-FC-8): groups whose tags are not requests
         self._loaded = False
+        self._polled = 0.0  # loop time of the last poll of reactions (D-FC-9)
+        self._polling = False
+        self._poll_from = 0  # the chats of a pass go round when there are more than `poll_chats`
 
     @property
     def svc(self) -> Services:
@@ -139,6 +149,8 @@ class FocusModule(Module):
         pool = set(self.svc.chats().get(chat, ([], None))[0]) | set(usernames)
         if event.sender_id is None or event.sender_id in pool:
             return  # an anonymous admin, a channel, or the pool itself: no request
+        if event.sender_bot or event.sender_id in rt.config.defaults.senders:
+            return  # a bot (the kassa bot: its order card names the @username of the one who made it, D-FC-9)
         text = event.plain if event.plain is not None else event.text
         extra, removed = self._extra, self._removed
         found = T.tagged(text, event.entities, pool, usernames, removed)
@@ -203,7 +215,7 @@ class FocusModule(Module):
             return
         self._spawn(self._answer(event, received))
 
-    async def _answer(self, ev: RawEvent, received: float) -> None:
+    async def _answer(self, ev: RawEvent, received: float, polled: bool = False) -> None:
         cfg, zone = self.cfg(), self._zone()
         at = datetime.fromtimestamp(received, UTC)
         key = "0" if ev.chat_kind in ("supergroup", "channel") else str(ev.account_id)
@@ -221,7 +233,8 @@ class FocusModule(Module):
             row["id"], at, ev.account_id, seconds, mark)
         if done:
             log.info("FC: request #%s answered by a reaction in %s s (%s)", row["id"], seconds, mark)
-            await self._journal(row["id"], None, "answered", f"{seconds} s, {mark}, seen by {ev.account_id}")
+            await self._journal(row["id"], None, "answered", f"{seconds} s, {mark}, seen by {ev.account_id}"
+                                + (" (poll)" if polled else ""))
             self._spawn(self._tick())
 
     # ---- /fc close ----------------------------------------------------------------------------------------------
@@ -242,7 +255,7 @@ class FocusModule(Module):
             async with self._lock:
                 _reply(ctx, await self._mute(rec.chat_id, mute.group(1).lower() == "off", rec.sender_id))
             return
-        if rt.group_role(rec.chat_id) != ROLE:
+        if rt.group_role(rec.chat_id) not in (ROLE, COMMAND_ROLE):
             _reply(ctx, f"{PREFIX}: команда /{COMMAND} работает только в группе с ролью {ROLE}")
             return
         w = _WATCH.match(rec.text or "")
@@ -311,7 +324,7 @@ class FocusModule(Module):
                 await pool.execute("DELETE FROM fc_watch WHERE username = $1", name)
             text = f"{PREFIX}: убрано @{name}"
         await self._load_watch()
-        self.svc.notify(f"{PREFIX}: /fc {verb} @{name} ({who})")
+        self.svc.notify(as_card(f"{PREFIX}: /fc {verb} @{name} ({who})", logcard.SUCCESS))
         return text
 
     async def _mute(self, chat: int, off: bool, who: int | None) -> str:
@@ -323,7 +336,7 @@ class FocusModule(Module):
         else:
             await pool.execute("DELETE FROM fc_mute WHERE chat_id = $1", chat)
         await self._load_watch()
-        self.svc.notify(f"{PREFIX}: /fc {'off' if off else 'on'} ({who}) в чате {chat}")
+        self.svc.notify(as_card(f"{PREFIX}: /fc {'off' if off else 'on'} ({who}) в чате {chat}", logcard.SUCCESS))
         return (f"{PREFIX}: теги из этой группы не попадают в фокус" if off
                 else f"{PREFIX}: теги из этой группы снова попадают в фокус")
 
@@ -338,7 +351,8 @@ class FocusModule(Module):
             for rid in ids:
                 await self._journal(rid, None, "closed", f"/fc close by {who}")
             if ids:
-                self.svc.notify(f"{PREFIX}: /fc close ({who}) — закрыто обращений: {len(ids)}")
+                self.svc.notify(as_card(f"{PREFIX}: /fc close ({who}) — закрыто обращений: {len(ids)}",
+                                        logcard.SUCCESS))
             return f"{PREFIX}: закрыто обращений без ответа: {len(ids)}"
         # The numbers of the current list: the shift of the latest board, before the first one - of this moment.
         cfg = self.cfg()
@@ -353,7 +367,8 @@ class FocusModule(Module):
             "UPDATE fc_requests SET closed_at = coalesce(closed_at, $2), closed_kind = 'manual', closed_by = $3, "
             "mark = 'robot' WHERE id = $1", rid, now, who)
         await self._journal(rid, None, "closed", f"/fc close {number} by {who}")
-        self.svc.notify(f"{PREFIX}: /fc close {number} ({who}) — обращение {number} за {day:%d.%m.%Y} закрыто")
+        self.svc.notify(as_card(
+            f"{PREFIX}: /fc close {number} ({who}) — обращение {number} за {day:%d.%m.%Y} закрыто", logcard.SUCCESS))
         return f"{PREFIX}: обращение {number} закрыто 🤖"
 
     # ---- the periodic work: notices, their deletion, boards -------------------------------------------------------
@@ -364,6 +379,54 @@ class FocusModule(Module):
             except Exception:
                 log.exception("FC: the watch list is not loaded")
         await self._tick()
+        every = self.cfg().poll_every_s
+        now = asyncio.get_running_loop().time()
+        if every > 0 and now - self._polled >= every and not self._polling:
+            self._polled = now
+            self._polling = True
+            self._spawn(self._poll())
+
+    async def _poll(self) -> None:
+        """D-FC-9: open requests re-read by number; one with reactions is answered (the time is that of the read)."""
+        try:
+            cfg = self.cfg()
+            read = self.svc.read_messages
+            if read is None:
+                return
+            rows = await self.svc.db.pool.fetch(
+                "SELECT chat_id, msg_ids, seen_by FROM fc_requests WHERE closed_at IS NULL "
+                "AND requested_at > now() - make_interval(days => $1) ORDER BY requested_at DESC", cfg.poll_days)
+            members = self.svc.chats()
+            active = self.svc.accounts()
+            jobs: dict[tuple[int, int], set[int]] = {}  # (account, chat) -> message ids of that account
+            for r in rows:
+                ids = json.loads(r["msg_ids"]) if isinstance(r["msg_ids"], str) else r["msg_ids"]
+                chat = int(r["chat_id"])
+                in_chat = [a for a in members.get(chat, ([], None))[0] if a in active]
+                for key, msg in ids.items():
+                    if key == "0":
+                        acc = next((a for a in r["seen_by"] if a in in_chat), in_chat[0] if in_chat else None)
+                    else:
+                        acc = int(key) if int(key) in in_chat else None
+                    if acc is not None:
+                        jobs.setdefault((acc, chat), set()).add(int(msg))
+            if self._poll_from >= len(jobs):
+                self._poll_from = 0
+            for (acc, chat), ids_set in list(jobs.items())[self._poll_from:self._poll_from + cfg.poll_chats]:
+                try:
+                    events = await read(acc, chat, sorted(ids_set)[:100])
+                except Exception as exc:
+                    log.warning("FC: re-read of %s in %s by %s failed: %s", sorted(ids_set), chat, acc, exc)
+                    continue
+                received = datetime.now(UTC).timestamp()
+                for ev in events:
+                    if ev.reactions and ev.chat_id is not None and ev.chat_id < 0:
+                        await self._answer(ev, received, polled=True)
+            self._poll_from += cfg.poll_chats
+        except Exception:
+            log.exception("FC: the poll of reactions failed")
+        finally:
+            self._polling = False
 
     async def _tick(self) -> None:
         if self._lock.locked():

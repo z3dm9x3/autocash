@@ -19,6 +19,7 @@ from typing import Any
 
 import asyncpg
 
+from autocash.core import logcard
 from autocash.core.config.loader import ConfigStore
 from autocash.core.pool.limiter import READ, AccountLimiter
 from autocash.core.pool.membership import Membership
@@ -100,8 +101,8 @@ class AccountPool:
         self._pts_snapshot: dict[int, int] = {}
         self._stored_pauses: dict[int, list[tuple[str, float]]] = {}
         self._handler: EventHandler | None = None
-        self._alarm: Callable[[str, int | None], None] = lambda text, exclude: None
-        self._notify: Callable[[str], None] = lambda text: None
+        self._alarm: Callable[..., None] = lambda text, exclude: None
+        self._notify: Callable[..., None] = lambda text: None
         self._listeners: list[Callable[[], None]] = []
         self._bg: set[asyncio.Task[Any]] = set()
         self._timers: set[asyncio.TimerHandle] = set()
@@ -114,8 +115,8 @@ class AccountPool:
         self._flusher: asyncio.Task[None] | None = None
 
     # ---- wiring --------------------------------------------------------------------------
-    def bind(self, handler: EventHandler, alarm: Callable[[str, int | None], None],
-             notify: Callable[[str], None]) -> None:
+    def bind(self, handler: EventHandler, alarm: Callable[..., None],
+             notify: Callable[..., None]) -> None:
         self._handler, self._alarm, self._notify = handler, alarm, notify
 
     def subscribe(self, listener: Callable[[], None]) -> None:
@@ -190,7 +191,8 @@ class AccountPool:
         zero = {chat for chat, have, _ in self.under_covered() if have == 0}
         for chat_id in sorted(zero - self._zero_coverage):
             name = self._store.current.source(chat_id).cfg.name or str(chat_id)
-            self._alarm(f"Покрытие 0: в чате «{name}» ({chat_id}) нет ни одного аккаунта пула", None)
+            self._alarm(logcard.card("Пул", f"Покрытие 0 — {name}", logcard.IMPORTANT)
+                        .row("чат", logcard.Code(chat_id)).row("", "в чате нет ни одного аккаунта пула"), None)
         self._zero_coverage = zero
 
     # ---- adding and removing accounts ------------------------------------------------------
@@ -338,10 +340,13 @@ class AccountPool:
 
         self._writer.submit(write, after=lambda started: self.on_account_added() if started else None)
         if new is AccountState.RESTRICTED:
-            self._alarm(f"Аккаунт {acc.name} ({acc.account_id}) ограничен на отправку ({reason}); приём продолжается",
-                        acc.account_id)
+            self._alarm(logcard.card("Пул", f"Аккаунт ограничен на отправку — {acc.name}", logcard.IMPORTANT)
+                        .row("аккаунт", logcard.Code(acc.account_id)).row("причина", *logcard.auto(str(reason)))
+                        .row("", "приём продолжается"), acc.account_id)
         elif new is AccountState.LOST:
-            self._alarm(f"Аккаунт {acc.name} ({acc.account_id}) потерян: {reason}", acc.account_id)
+            self._alarm(logcard.card("Пул", f"Аккаунт потерян — {acc.name}", logcard.ERROR)
+                        .row("аккаунт", logcard.Code(acc.account_id)).row("причина", *logcard.auto(str(reason))),
+                        acc.account_id)
         self._changed()
 
     def set_restricted(self, account_id: int, restricted: bool, reason: str) -> None:
@@ -544,8 +549,10 @@ class AccountPool:
         """"difference too long": the source gets a gap mark and open entities are reconciled (FT-2.7)."""
         pts_from = self.pts.get(chat_id)
         target = pts_to if pts_to is not None else self._seen_pts.get(chat_id, pts_from or 0)
-        name = self._store.current.source(chat_id).cfg.name or str(chat_id)
-        self._notify(f"Разрыв в источнике «{name}» ({chat_id}): пропущено слишком много обновлений, нужна сверка")
+        name = self._store.current.source(chat_id).cfg.name or await self._writer.submit_sync(
+            lambda conn: conn.fetchval("SELECT title FROM sources WHERE chat_id = $1", chat_id)) or str(chat_id)
+        self._notify(logcard.card("Пул", f"Разрыв в источнике — {name}", logcard.IMPORTANT)
+                     .row("чат", logcard.Code(chat_id)).row("", "пропущено слишком много обновлений, нужна сверка"))
         gap_id = await self._writer.submit_sync(lambda conn: conn.fetchval(
             "INSERT INTO source_gaps (chat_id, pts_from, pts_to) VALUES ($1, $2, $3) RETURNING id",
             chat_id, pts_from, target))

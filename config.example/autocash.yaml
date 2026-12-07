@@ -15,7 +15,7 @@ defaults:
   # is "other": known to exist, not read. The policies below are for roles written in `sources`.
   policy_by_role: {channel: presence, logs: ignore, debug: ignore}
   # Live intake of orders (D-ORDERS-11): groups dop / ww get the card rules by their role.
-  template_by_role: {dop: kassa_cards, ww: kassa_cards}
+  template_by_role: {dop: kassa_cards, polygon: kassa_cards, ww: kassa_cards, sup: cashcard, failcheck: cashcard}
   senders: {7185799444: kassa_bot, 7973286850: kassa_bot}   # the platform bot, the Polygon coordinator
 
 sources:
@@ -53,6 +53,14 @@ manifest:
 # Sorting rules grouped into templates (FT-6.1..6.3). The first matching rule wins.
 # The real kassa template is the subject of stage 2 and needs recorded messages (NFT-21).
 templates:
+  cashcard:                           # CK: the groups sup / failcheck - every message to Cashcard
+    rules:
+    - id: cashcard_message
+      type: cashcard.message
+      when:
+        source_role: [sup, failcheck]
+        text_regex: '^\s*(?:[^/\s]|$)'    # not a command: /ck, /grole, /scan stay commands
+      priority: 3
   kassa_cards:                         # cards and issued requisites -> orders (orders_readme.md)
     rules:
       - id: orders_card
@@ -61,7 +69,7 @@ templates:
         priority: 3
       - id: orders_requisite
         type: orders.requisite
-        when: {sender_role: [kassa_bot], source_role: [dop],
+        when: {sender_role: [kassa_bot], source_role: [dop, polygon],
                text_regex: '^\s*(Реквизиты успешно отправлены|✅ Реквизиты выданы)'}
         priority: 3
   kassa:
@@ -102,6 +110,8 @@ queue:
 modules:
   role_manager: {}                     # the first module: users, groups, roles, rights (RM_readme.md)
   players: {}                          # one person behind many TGIDs and MelIDs; needed by autosup (players_readme.md)
+  cashcard: {}                         # CK: cards of tickets for the kassa in sup / failcheck (cashcard/CK_readme.md)
+  index: {}                            # IX: cards u / p / g in the group with the role index (index/IX_readme.md)
   autosup:                             # talks to players: the ID; hands messages to TS, logs tickets (AS_readme.md)
     config:
       grace_s: 60

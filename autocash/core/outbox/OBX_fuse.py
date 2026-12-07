@@ -13,6 +13,7 @@ import asyncio
 import logging
 from collections.abc import Callable
 
+from autocash.core import logcard
 from autocash.core.storage.pg import Database
 
 log = logging.getLogger(__name__)
@@ -21,7 +22,7 @@ TRIPPED = 0.5
 
 
 class Fuse:
-    def __init__(self, db: Database, notify: Callable[[str], None]) -> None:
+    def __init__(self, db: Database, notify: Callable[..., None]) -> None:
         self._db = db
         self._notify = notify
         self.factors: dict[int, float] = {}  # account -> 1.0 or 0.5
@@ -43,8 +44,10 @@ class Fuse:
         if self.factor(account_id) < 1.0:
             return  # tripped already: once only
         self.factors[account_id] = TRIPPED
-        self._notify(f"Outbox: FloodWait {seconds:.0f} с на {method}, аккаунт {account_id}. "
-                     f"Лимиты аккаунта снижены вдвое до ручного сброса (/obx reset {account_id}).")
+        self._notify(logcard.card("Outbox", f"FloodWait {seconds:.0f} с — лимиты аккаунта снижены вдвое",
+                                  logcard.NOTICE)
+                     .row("аккаунт", logcard.User(account_id)).row("метод", logcard.Code(method))
+                     .row("сброс", logcard.Code(f"/obx reset {account_id}")))
         task = asyncio.get_running_loop().create_task(self._store(account_id, method, seconds))
         self._bg.add(task)
         task.add_done_callback(self._bg.discard)

@@ -14,6 +14,7 @@ import logging
 import time
 from collections.abc import Callable
 
+from autocash.core import logcard
 from autocash.core.config.loader import Runtime
 from autocash.core.directory import ANY
 
@@ -38,7 +39,7 @@ def can_run(rt: Runtime, user_id: int | None, chat_id: int, command: str) -> boo
     return ANY in allowed or command in allowed
 
 
-def deny(notify: Callable[[str], None], rt: Runtime, user_id: int | None, chat_id: int, command: str) -> None:
+def deny(notify: Callable[..., None], rt: Runtime, user_id: int | None, chat_id: int, command: str) -> None:
     """Report a refused command; the caller ends the task with ACCESS_DENIED, the chat gets nothing.
 
     The notice to `logs` goes at most once per user in DENIAL_WINDOW_S; attempts between are counted.
@@ -54,5 +55,8 @@ def deny(notify: Callable[[str], None], rt: Runtime, user_id: int | None, chat_i
         return
     directory.denied_at[key] = now
     count, directory.denied_count[key] = directory.denied_count[key], 0
-    more = f"; попыток с прошлого сообщения: {count}" if count > 1 else ""
-    notify(f"Отказ в правах: пользователь {user_id} (роль {role}), команда /{command}, чат {chat_id}{more}")
+    notify(logcard.card("Ядро", "Отказ в правах", logcard.NOTICE)
+           .row("кто", logcard.User(user_id or 0), f" ({role})")
+           .row("команда", logcard.Code(f"/{command}"))
+           .row("чат", logcard.Code(chat_id))
+           .row("попыток с прошлого сообщения", str(count) if count > 1 else ""))

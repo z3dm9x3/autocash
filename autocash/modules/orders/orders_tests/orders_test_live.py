@@ -30,7 +30,7 @@ KASSA_CARDS = {"rules": [
     {"id": "orders_card", "type": "orders.card",
      "when": {"sender_role": ["kassa_bot"], "text_regex": r"^\s*(\[ДЕПОЗИТ|\[ВЫВОД\]|❌ Заявка #|✅ Депозит принят)"}},
     {"id": "orders_requisite", "type": "orders.requisite",
-     "when": {"sender_role": ["kassa_bot"], "source_role": ["dop"],
+     "when": {"sender_role": ["kassa_bot"], "source_role": ["dop", "polygon"],
               "text_regex": r"^\s*(Реквизиты успешно отправлены|✅ Реквизиты выданы)"}},
 ]}
 
@@ -61,7 +61,7 @@ def withdrawal(tg: int, mel: int) -> str:
 
 def live_cfg(config: dict[str, Any]) -> dict[str, Any]:
     config["templates"]["kassa_cards"] = KASSA_CARDS
-    config["defaults"] = {"template_by_role": {"dop": "kassa_cards", "ww": "kassa_cards"},
+    config["defaults"] = {"template_by_role": {"dop": "kassa_cards", "polygon": "kassa_cards", "ww": "kassa_cards"},
                           "senders": {BOT: "kassa_bot"}}
     config["modules"] = {"role_manager": {}, "players": {}, "orders": {"config": {"bots": [BOT]}}}
     return config
@@ -146,7 +146,7 @@ async def test_cards_and_requisites_go_to_orders_as_they_come(app_factory: AppFa
     # PlayerID at once.
     # The role is given right after the requisite is written: wait for it, not assert at once.
     await wait_for(lambda: app.store.directory.user_role(CASHIER) == "casher", what="the role casher")
-    await wait_for(lambda: any(f"кассир {CASHIER}" in t for _, t in sent_by(fake, LOGS)), what="the cashier in logs")
+    await wait_for(lambda: any(f"ассир {CASHIER}" in t for _, t in sent_by(fake, LOGS)), what="the cashier in logs")
     row = await pool.fetchrow("SELECT role, source FROM rm_users WHERE tg_id = $1", P1)
     assert tuple(row) == ("user", "cards")
     assert await players_store.player_of(pool, "tg", P1) is not None
@@ -189,3 +189,26 @@ async def test_cards_and_requisites_go_to_orders_as_they_come(app_factory: AppFa
     await wait_for(ww, what="the withdrawal")
     assert {r["source"] for r in await pool.fetch("SELECT source FROM orders_deposit_messages")} == {"live"}
     assert sent_by(fake, DOP) == [] and sent_by(fake, WW) == []  # the kassa groups get nothing
+
+
+async def test_a_requisite_in_a_group_of_polygon_gives_casher_polygon_and_his_links_join(
+        app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any]) -> None:
+    """D-RM-22: a person who is no personnel and gives a requisite in a group of Polygon becomes casher_polygon even
+    with a PlayerID; his pairs stay active links of players (a casher's pairs are staff links)."""
+    poly = -1001000000304
+    app = await live_app(app_factory, fake, config)
+    fake.add_chat(poly, "supergroup", "Полигон Blue DOP", members=(ACCOUNT,))
+    await app.db.pool.execute("INSERT INTO rm_groups (group_tg_id, title, role) VALUES ($1, 'Полигон Blue DOP', "
+                              "'polygon')", bare_group_id(poly))
+    app.store.directory.set_group(bare_group_id(poly), "polygon")
+    pool = app.db.pool
+    # The cashier was a player first: a card of his own.
+    fake.post(DOP, BOT, request(601, CASHIER, 555))
+    await wait_for(lambda: players_store.player_of(pool, "tg", CASHIER), what="the cashier as a player")
+    card = fake.post(poly, BOT, request(602, P1, 111))
+    answer = fake.post(poly, CASHIER, "+79000000009\nт банк\n442", reply_to=card.id_for(ACCOUNT))
+    fake.post(poly, BOT, sent(P1), reply_to=answer.id_for(ACCOUNT))
+    await wait_for(lambda: app.store.directory.user_role(CASHIER) == "casher_polygon", what="casher_polygon")
+    assert await pool.fetchval("SELECT state FROM players_links WHERE tg_id = $1", CASHIER) == "active"
+    await app.modules[[m.name for m in app.modules].index("players")].periodic()
+    assert await pool.fetchval("SELECT state FROM players_links WHERE tg_id = $1", CASHIER) == "active"

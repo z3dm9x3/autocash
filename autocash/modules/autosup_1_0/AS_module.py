@@ -1,0 +1,167 @@
+"""AS 1.0: Autosup 1.0 - the appeals of players in private dialogs led by the manifest (AS_manifest.md, D-AS-28).
+
+Every private message of a player (a guest or a user: not staff, not a bot) to an account of `accounts` goes into his
+active appeal on that account, or opens one. The appeal has a category, a case type and a stage (the directories in
+PostgreSQL, AS_directory); the engine (AS_engine) runs the action of the stage and moves by its results.
+
+Not loaded by Autocash yet: Autosup 0.5 (`autocash/modules/autosup`) works; 1.0 is switched on by adding it to
+`AVAILABLE` of cli/run.py and to `modules` of the configuration in place of 0.5.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import ClassVar
+
+from pydantic import BaseModel
+
+from autocash.core.outbox.OBX_tasks import OutboundDraft
+from autocash.modules.api import Context, Event, Module, Services
+from autocash.modules.autosup import AS_accounts
+from autocash.modules.autosup_1_0 import AS_debug, AS_directory
+from autocash.modules.autosup_1_0.AS_engine import Engine
+from autocash.modules.role_manager.RM_module import SERVICE_USERS
+
+log = logging.getLogger(__name__)
+
+NAME = "autosup_1_0"
+PLAYER_ROLES = ("guest", "user", "user_vip")  # the only roles Autosup answers (customer, 2026-12-01)
+BOT_ROLES = ("bot", "kassa_bot")  # sender roles of bots (Telegram's flag; defaults.senders)
+WATCH_EVERY_S = 5.0  # the watching of DOP<30 and of hanging appeals
+
+
+class AS10Config(BaseModel):
+    accounts: list[int] = []  # the accounts Autosup 1.0 works on; none - it works nowhere
+    open_wait_s: float = 15.0  # the silence of the player after his first message: he says what the question is
+    reply_wait_s: float = 15.0  # every reply is read after this much silence (customer 2026-12-02)
+    greetings: list[str] = ["Здравствуйте!", "{daypart}"]  # AS_greet: the first message of the day, or after idle
+    greeting_idle_hours: float = 5.0
+    candidate_days: float = 30.0  # the deposits of the player looked through (D-AS-26)
+    success_hours: float = 2.0  # a credited deposit is still a candidate this long
+    receipt_window_hours: float = 3.0  # a PDF and the card with the receipt of the same payment (D-AS-24)
+    operator_idle_hours: float = 24.0  # an appeal handed to the operator closes after this silence of the player
+    debug_users: list[int] = []  # /asd: testers besides the staff of the level support and higher (D-AS-30)
+    accounts_dir: str = "accounts"  # the folders of the accounts with account.yaml: the working hours (D-AS-32)
+
+
+class Autosup10Module(Module):
+    name: ClassVar[str] = NAME
+    private_dialogs: ClassVar[bool] = True
+    config_model: ClassVar[type[BaseModel] | None] = AS10Config
+    migrations: ClassVar[Path | None] = Path(__file__).parent / "AS_migrations"
+    periodic_s: ClassVar[float | None] = 1.0
+    commands: ClassVar[list[str]] = list(AS_debug.COMMANDS)  # /asd - the debug mode, in private dialogs (D-AS-30)
+
+    def __init__(self) -> None:
+        self.directory = AS_directory.Directory()
+        self.engine = Engine(self)
+        self.debug = AS_debug.Debug(self)
+        self._lock = asyncio.Lock()
+        self._watch_at = datetime.min.replace(tzinfo=UTC)
+
+    @property
+    def svc(self) -> Services:
+        assert self.services is not None, "the module is not bound to the App"
+        return self.services
+
+    def cfg(self) -> AS10Config:
+        mod = self.svc.runtime().config.modules.get(NAME)
+        return AS10Config.model_validate(mod.config if mod is not None else {})
+
+    async def start(self) -> None:
+        await self.reload()
+        await self.debug.load()
+
+    async def reload(self) -> None:
+        """Read the directories of the manifest again (after a change in the database)."""
+        self.directory = await AS_directory.load(self.svc.db.pool)
+        log.info("AS1: %s stages, %s transitions, %s triggers; accounts %s", len(self.directory.stages),
+                 len(self.directory.transitions), len(self.directory.triggers), self.cfg().accounts or "none")
+
+    async def outbox(self, draft: OutboundDraft) -> None:
+        assert self.svc.outbox is not None
+        await self.svc.outbox(draft, NAME)
+
+    def opens_at(self, account_id: int, at: datetime) -> datetime | None:
+        """None - the account works at `at` (account.yaml, as Autosup 0.5 and away read it); else the start of its
+        next working hours. A broken file - the default hours."""
+        try:
+            schedule, _ = AS_accounts.load(Path(self.cfg().accounts_dir), account_id)
+        except AS_accounts.ScheduleError:
+            log.warning("AS1: account.yaml of %s is broken, the default hours", account_id)
+            schedule = AS_accounts.DEFAULT
+        return None if schedule.is_open(at) else schedule.next_open(at)
+
+    def person(self, tg_id: int, sender_role: str | None) -> bool:
+        """A player: the role guest or user - not staff, not a bot, not a service account (D-AS-12)."""
+        rt = self.svc.runtime()
+        if tg_id in SERVICE_USERS or tg_id in rt.config.defaults.senders or tg_id in rt.directory.bots:
+            return False
+        return sender_role not in BOT_ROLES and rt.directory.user_role(tg_id) in PLAYER_ROLES
+
+    # ---- intake -------------------------------------------------------------------------------------------------
+    async def handle(self, event: Event, ctx: Context) -> None:
+        rec = event.record
+        if rec.chat_id <= 0 or rec.event != "new" or rec.source == "backfill":
+            return
+        # /asd: written by the account of the pool itself in any private dialog (for the person of the dialog), or by a
+        # tester to the account (D-AS-30).
+        own = rec.sender_id == rec.account_id and rec.origin == "human"
+        if event.msg_type in AS_debug.COMMAND_TYPES and (own or (rec.sender_id == rec.chat_id
+                                                                 and rec.origin == "external")):
+            async with self._lock:
+                await self.debug.command(rec, ctx, own=own)
+                await self.debug.flush()
+            return
+        if rec.sender_id != rec.chat_id or rec.origin != "external":
+            return
+        # The debug mode (/asd): Autosup 1.0 leads the tester on any account, whatever his role (D-AS-30).
+        debug = self.debug.state(rec.chat_id, rec.account_id) is not None
+        if debug:
+            if rec.sender_role in BOT_ROLES:
+                return
+        elif rec.account_id not in self.cfg().accounts or not self.person(rec.chat_id, rec.sender_role):
+            return
+        pool = self.svc.db.pool
+        row = await pool.fetchrow("SELECT media_type, file_name FROM messages WHERE chat_id = $1 AND msg_id = $2 "
+                                  "AND account_id = $3 ORDER BY version DESC LIMIT 1", rec.chat_id, rec.msg_id,
+                                  rec.account_id)
+        at = datetime.fromtimestamp(rec.msg_date, UTC)
+        async with self._lock:
+            appeal_id = await pool.fetchval("SELECT id FROM as1_appeals WHERE tg_id = $1 AND account_id = $2 "
+                                            "AND status <> 'closed'", rec.chat_id, rec.account_id)
+            if appeal_id is None:
+                # Back within 24 h after an appeal with an order closed by his silence: «по этой заявке?» (D-AS-31).
+                back = await self.engine.returning(rec.chat_id, rec.account_id, debug=debug)
+                appeal_id = await self.engine.open(rec.chat_id, rec.account_id, "RETURN" if back else "GREET",
+                                                   debug=debug, fields=back)
+            await self.engine.take(int(appeal_id), rec.msg_id, at, rec.text or "",
+                                   row["media_type"] if row else None, row["file_name"] if row else None)
+            await self.debug.flush()
+
+    # ---- the waiting of the stages -----------------------------------------------------------------------------
+    async def periodic(self) -> None:
+        async with self._lock:
+            for appeal_id in await self.engine.due():
+                try:
+                    await self.engine.tick(appeal_id)
+                except Exception:
+                    log.exception("AS1: appeal #%s", appeal_id)
+            now = datetime.now(UTC)
+            # The watchers (D-AS-31): DOP<30 at the end of its regulation; appeals that hang.
+            if now >= self._watch_at:
+                self._watch_at = now + timedelta(seconds=WATCH_EVERY_S)
+                for job in (self.engine.watch, self.engine.stuck):
+                    try:
+                        await job()
+                    except Exception:
+                        log.exception("AS1: %s", job.__name__)
+            idle = now - timedelta(hours=self.cfg().operator_idle_hours)
+            for r in await self.svc.db.pool.fetch(
+                    "SELECT id FROM as1_appeals WHERE status = 'operator' AND coalesce(last_msg_at, stage_at) < $1",
+                    idle):
+                await self.engine.close(int(r["id"]), "ignored", silent=True)
+            await self.debug.flush()

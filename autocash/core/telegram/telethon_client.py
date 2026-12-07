@@ -9,10 +9,12 @@ NOT verified against live Telegram: automated tests cover the pure conversions o
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
+import time
 from collections.abc import Awaitable, Callable
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, TypeVar
 
@@ -39,6 +41,23 @@ T = TypeVar("T")
 # Recent dialogs read when the access hash of a private peer is not cached (D-OBX-6): one request;
 # a new private dialog is on top of the list.
 PEER_DIALOGS = 20
+# The list of dialogs is read by pages of this size with a pause between them, and a FloodWait in the middle does not
+# start it over (D-POOL-1): Telethon asks all pages at once, an account with a long list was stopped by Telegram
+# after the same number of pages every time and never got further than that.
+DIALOGS_PAGE = 100
+DIALOGS_PAUSE_S = 2.0
+DIALOGS_RESUME_S = 600.0  # a half-read list older than this is read again from the start
+
+
+@dataclass(slots=True)
+class DialogsPaging:
+    """Where the reading of the dialog list stopped (a FloodWait): what is read and where to go on."""
+
+    out: dict[int, DialogInfo] = field(default_factory=dict)
+    date: datetime | None = None
+    msg_id: int = 0
+    peer: Any = None
+    at: float = field(default_factory=time.monotonic)
 
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 # Base classes of Telethon errors: their names say nothing, the server text is in `.message`.
@@ -129,15 +148,29 @@ def reaction_count(reactions: Any) -> int | None:
     return sum(int(getattr(r, "count", 0) or 0) for r in (getattr(reactions, "results", None) or []))
 
 
+def my_reactions(reactions: Any) -> tuple[str, ...] | None:
+    """The emoji the receiving account itself chose (`chosen_order` is set on them, D-CK-6); None for a "min"
+    update, where Telegram leaves the own choice out."""
+    if reactions is None:
+        return ()
+    if getattr(reactions, "min", False):
+        return None
+    return tuple(str(r.reaction.emoticon) for r in (getattr(reactions, "results", None) or [])
+                 if getattr(r, "chosen_order", None) is not None and isinstance(r.reaction, types.ReactionEmoji))
+
+
 def reaction_event(account_id: int, update: Any) -> RawEvent | None:
-    """UpdateMessageReactions -> RawEvent "reaction" with the number of reactions now (D-FC-2); groups only."""
+    """UpdateMessageReactions -> RawEvent "reaction" with the number of reactions now (D-FC-2) and the own ones of
+    the account (D-CK-6); groups only."""
     peer = getattr(update, "peer", None)
     if peer is None or isinstance(peer, types.PeerUser):
         return None
-    count = reaction_count(getattr(update, "reactions", None)) or 0
+    reactions = getattr(update, "reactions", None)
+    count = reaction_count(reactions) or 0
     kind: ChatKind = "supergroup" if isinstance(peer, types.PeerChannel) else "group"
     return RawEvent(kind="reaction", account_id=account_id, msg_id=int(update.msg_id),
-                    chat_id=int(utils.get_peer_id(peer)), chat_kind=kind, reactions=count)
+                    chat_id=int(utils.get_peer_id(peer)), chat_kind=kind, reactions=count,
+                    my_reactions=my_reactions(reactions))
 
 
 def forward_origin(msg: Any) -> tuple[int | None, int | None]:
@@ -169,6 +202,11 @@ def message_event(kind: EventKind, account_id: int, msg: Any, chat_title: str | 
     reply = getattr(msg, "reply_to", None)
     media_type, media_ref = media_info(msg)
     fwd_chat_id, fwd_msg_id = forward_origin(msg)
+    # A bot: the user entities the update brought (no request); in a private dialog the chat is the other side.
+    sender = getattr(msg, "_sender", None)
+    if sender is None and ckind == "private" and not getattr(msg, "out", False):
+        sender = getattr(msg, "_chat", None)
+    sender_bot = bool(getattr(sender, "bot", False)) if sender_id is not None else False
     return RawEvent(
         kind=kind, account_id=account_id, msg_id=msg.id, chat_id=chat_id, chat_kind=ckind, sender_id=sender_id,
         date=msg.date, edit_date=getattr(msg, "edit_date", None), text=message_text(msg),
@@ -176,7 +214,8 @@ def message_event(kind: EventKind, account_id: int, msg: Any, chat_title: str | 
         forwarded=getattr(msg, "fwd_from", None) is not None, anonymous=anonymous, chat_title=chat_title,
         pts=pts if ckind in ("supergroup", "channel") else None,
         plain=getattr(msg, "message", None), file_name=file_name(msg), entities=entities_of(msg),
-        fwd_chat_id=fwd_chat_id, fwd_msg_id=fwd_msg_id,
+        fwd_chat_id=fwd_chat_id, fwd_msg_id=fwd_msg_id, sender_bot=sender_bot,
+        reactions=reaction_count(getattr(msg, "reactions", None)),  # how many now (FC poll, D-FC-9)
     )
 
 
@@ -256,6 +295,7 @@ class TelethonClient:
         self.account_id = 0  # known after start()
         # Set by the pool (D-OBX-7): a Telegram call the adapter makes by itself waits for the read budget.
         self.extra_call: Callable[[str], Awaitable[None]] | None = None
+        self._dialogs_paging: DialogsPaging | None = None
         self.kind = "bot" if bot_token else "user"
         self.username: str | None = None  # known after start()
 
@@ -399,16 +439,28 @@ class TelethonClient:
 
     async def send_message(self, chat_id: int, text: str, *, random_id: int, reply_to: int | None = None,
                            clear_draft: bool = False, entities: list[dict[str, Any]] | None = None,
-                           media_from: tuple[int, int] | None = None) -> int:
-        method = "messages.sendMedia" if media_from else "messages.sendMessage"
+                           media_from: tuple[int, int] | None = None,
+                           file: tuple[str, str] | None = None) -> int:
+        method = "messages.sendMedia" if media_from or file else "messages.sendMessage"
         result = await self._call(method, self._send(chat_id, text, random_id, reply_to, clear_draft, entities,
-                                                     media_from))
+                                                     media_from, file))
         return sent_message_id(result, random_id)
 
     async def _send(self, chat_id: int, text: str, random_id: int, reply_to: int | None, clear_draft: bool,
-                    raw: list[dict[str, Any]] | None = None, media_from: tuple[int, int] | None = None) -> Any:
+                    raw: list[dict[str, Any]] | None = None, media_from: tuple[int, int] | None = None,
+                    file: tuple[str, str] | None = None) -> Any:
         client = self._client
         peer = await self._peer(chat_id)
+        if file is not None:
+            # A text document uploaded and sent by the low-level request: the random_id stays ours, so a repeat
+            # after a failure is recognised by Telegram (invariant 3).
+            name, content = file
+            uploaded = await client.upload_file(content.encode("utf-8"), file_name=name)
+            media = types.InputMediaUploadedDocument(
+                file=uploaded, mime_type="text/plain", attributes=[types.DocumentAttributeFilename(file_name=name)])
+            reply = types.InputReplyToMessage(reply_to_msg_id=reply_to) if reply_to else None
+            return await client(functions.messages.SendMediaRequest(
+                peer=peer, media=media, message=text, random_id=random_id, reply_to=reply))
         if raw is not None:
             plain, entities = text, [entity_from_dict(e) for e in raw]  # as is: custom emoji survive (D-CBC-3)
         else:
@@ -447,6 +499,34 @@ class TelethonClient:
     async def _react(self, chat_id: int, msg_id: int, emoji: str) -> Any:
         return await self._client(functions.messages.SendReactionRequest(
             peer=await self._peer(chat_id), msg_id=msg_id, reaction=[types.ReactionEmoji(emoticon=emoji)]))
+
+    async def download_media(self, chat_id: int, msg_id: int, path: str) -> str | None:
+        return await self._call("upload.getFile", self._download(chat_id, msg_id, path))
+
+    async def _download(self, chat_id: int, msg_id: int, path: str) -> str | None:
+        message = await self._client.get_messages(await self._peer(chat_id), ids=msg_id)
+        if message is None or message.media is None:
+            return None
+        saved = await self._client.download_media(message, file=path)
+        return str(saved) if saved else None
+
+    async def read_history(self, chat_id: int, max_id: int) -> None:
+        await self._call("messages.readHistory", self._read(chat_id, max_id))
+
+    async def _read(self, chat_id: int, max_id: int) -> Any:
+        return await self._client(functions.messages.ReadHistoryRequest(peer=await self._peer(chat_id), max_id=max_id))
+
+    async def add_member(self, chat_id: int, user_id: int) -> None:
+        method = "channels.inviteToChannel" if str(chat_id).startswith("-100") else "messages.addChatUser"
+        await self._call(method, self._add_member(chat_id, user_id))
+
+    async def _add_member(self, chat_id: int, user_id: int) -> Any:
+        user = await self._client.get_input_entity(user_id)
+        if str(chat_id).startswith("-100"):
+            return await self._client(functions.channels.InviteToChannelRequest(
+                channel=await self._peer(chat_id), users=[user]))
+        return await self._client(functions.messages.AddChatUserRequest(chat_id=-chat_id, user_id=user,
+                                                                       fwd_limit=0))
 
     async def edit_message(self, chat_id: int, msg_id: int, text: str, *,
                            entities: list[dict[str, Any]] | None = None) -> None:
@@ -487,12 +567,37 @@ class TelethonClient:
         return await self._call("messages.getDialogs", self._dialogs())
 
     async def _dialogs(self) -> list[DialogInfo]:
-        out = []
-        async for dialog in self._client.iter_dialogs():
-            info = dialog_info(dialog)
-            if info is not None:
-                out.append(info)
-        return out
+        """The dialog list, a page at a time, resumable: a FloodWait leaves what is read in `_dialogs_paging` and the
+        next call goes on from there (D-POOL-1)."""
+        paging = self._dialogs_paging
+        if paging is None or time.monotonic() - paging.at > DIALOGS_RESUME_S:
+            paging = self._dialogs_paging = DialogsPaging()
+        client = self._client
+        try:
+            while True:
+                batch = await client.get_dialogs(
+                    limit=DIALOGS_PAGE, offset_date=paging.date, offset_id=paging.msg_id,
+                    offset_peer=paging.peer if paging.peer is not None else types.InputPeerEmpty(),
+                    ignore_pinned=paging.peer is not None)  # the pinned ones came with the first page
+                for dialog in batch:
+                    info = dialog_info(dialog)
+                    if info is not None:
+                        paging.out[info.chat_id] = info
+                paging.at = time.monotonic()
+                if len(batch) < DIALOGS_PAGE:
+                    break
+                last = next((d for d in reversed(batch) if getattr(d, "message", None) is not None), None)
+                paging.date = last.message.date if last is not None else None
+                paging.msg_id = last.message.id if last is not None else 0
+                paging.peer = batch[-1].input_entity
+                await asyncio.sleep(DIALOGS_PAUSE_S)
+        except errors.FloodWaitError:
+            raise  # `_dialogs_paging` stays: the next call goes on from this page
+        except BaseException:
+            self._dialogs_paging = None
+            raise
+        self._dialogs_paging = None
+        return list(paging.out.values())
 
     async def get_history(self, chat_id: int, after_id: int, since: datetime, limit: int) -> list[RawEvent]:
         # reverse=True reads from old to new: from `since` at first, then after the last loaded id.

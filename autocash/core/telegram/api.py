@@ -49,6 +49,11 @@ class RawEvent:
     fwd_msg_id: int | None = None
     # kind "reaction" (D-FC-2): the number of reactions the message has now (0: all were taken back).
     reactions: int | None = None
+    # kind "reaction" (D-CK-6): the emoji the receiving account itself has on the message now (() - none); None -
+    # Telegram did not say (a "min" update).
+    my_reactions: tuple[str, ...] | None = None
+    # The sender is a bot (Telegram's flag of the user, when the update carries the user): sender_role "bot" (D-AS-12).
+    sender_bot: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,10 +111,12 @@ class TelegramClient(Protocol):
 
     async def send_message(self, chat_id: int, text: str, *, random_id: int, reply_to: int | None = None,
                            clear_draft: bool = False, entities: list[dict[str, Any]] | None = None,
-                           media_from: tuple[int, int] | None = None) -> int:
+                           media_from: tuple[int, int] | None = None,
+                           file: tuple[str, str] | None = None) -> int:
         """`clear_draft`: Telegram also empties the cloud draft of the chat (QuickCast2, D-QK2-2).
         `entities` (D-CBC-3): `text` is plain and goes with this formatting as is (no markdown).
-        `media_from` (chat, message): the picture / file of that message goes with `text` as its caption."""
+        `media_from` (chat, message): the picture / file of that message goes with `text` as its caption.
+        `file` (name, UTF-8 text): a text document with this name goes with `text` as its caption (D-SS-13)."""
         ...
 
     async def pin_message(self, chat_id: int, msg_id: int) -> None:
@@ -129,6 +136,19 @@ class TelegramClient(Protocol):
 
     async def send_reaction(self, chat_id: int, msg_id: int, emoji: str) -> None:
         """Put the reaction `emoji` on a message (Outbox action "react", D-OBX-9)."""
+        ...
+
+    async def download_media(self, chat_id: int, msg_id: int, path: str) -> str | None:
+        """Save the file of a message to `path` (a read; SS get, D-SS-12); the saved path, None: no file."""
+        ...
+
+    async def read_history(self, chat_id: int, max_id: int) -> None:
+        """Mark the private dialog `chat_id` read up to the message `max_id` (Outbox action "read", D-OBX-12)."""
+        ...
+
+    async def add_member(self, chat_id: int, user_id: int) -> None:
+        """Add the user `user_id` to the group `chat_id` (Outbox action "invite", D-OBX-11). A member already:
+        TelegramError USER_ALREADY_PARTICIPANT (the Outbox counts it done)."""
         ...
 
     async def edit_message(self, chat_id: int, msg_id: int, text: str, *,

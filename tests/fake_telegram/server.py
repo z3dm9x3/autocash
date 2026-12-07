@@ -10,6 +10,7 @@ import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from autocash.core.telegram.api import (
@@ -45,6 +46,9 @@ class FakeMessage:
     fwd_chat_id: int | None = None  # a forwarded channel post: the channel, the post (None: hidden)
     fwd_msg_id: int | None = None
     media_from: tuple[int, int] | None = None  # sent with the media of this (chat, message)
+    service: bool = False  # a service message (group created, user joined): the history drops it, as Telethon does
+    file_text: str | None = None  # a text document sent by the Outbox (D-SS-13): its content
+    sender_bot: bool = False  # the sender is a bot (Telegram's flag)
 
     def id_for(self, account_id: int) -> int:
         return self.ids.get(0) or self.ids[account_id]
@@ -76,8 +80,11 @@ class FakeTelegram:
         self.forwards: list[tuple[int, int, int, int, int]] = []
         self.edits: list[tuple[int, int, int, str]] = []  # (account_id, chat_id, msg_id, new text)
         self.reactions: list[tuple[int, int, int, str]] = []  # (account_id, chat_id, msg_id, emoji)
+        self.reads: list[tuple[int, int, int]] = []  # (account_id, chat_id, max_id) - the action read
+        self.invites: list[tuple[int, int, int]] = []  # (account_id, chat_id, user_id) - the action invite
         self.forward_replies: dict[tuple[int, int, int], int | None] = {}  # (account, chat, copy) -> reply_to
         self.usernames: dict[str, int] = {}  # public @username (lower case, no @) -> marked id
+        self.files: dict[str, bytes] = {}  # file name -> contents: download_media saves them (PDFR tests)
         self.random_ids: dict[tuple[int, int], int] = {}
         # account -> queued failures: (method or None for any call, exception)
         self.failures: dict[int, deque[tuple[str | None, Exception]]] = defaultdict(deque)
@@ -154,7 +161,7 @@ class FakeTelegram:
             reply_to=msg.reply_to, media_type=msg.media_type, forwarded=msg.forwarded, anonymous=msg.anonymous,
             chat_title=chat.title, pts=pts if shared else None, file_name=msg.file_name,
             entities=tuple(msg.entities) if msg.entities else None, fwd_chat_id=msg.fwd_chat_id,
-            fwd_msg_id=msg.fwd_msg_id,
+            fwd_msg_id=msg.fwd_msg_id, sender_bot=msg.sender_bot,
         )
 
     def _push(self, kind: str, msg: FakeMessage, chat: FakeChat) -> None:
@@ -226,7 +233,8 @@ class FakeTelegram:
             calls.append(now)
 
     def send(self, account_id: int, chat_id: int, text: str, random_id: int, reply_to: int | None,
-             entities: list[dict[str, Any]] | None = None, media_from: tuple[int, int] | None = None) -> int:
+             entities: list[dict[str, Any]] | None = None, media_from: tuple[int, int] | None = None,
+             file: tuple[str, str] | None = None) -> int:
         self._api_call(account_id, "send")
         if (account_id, random_id) in self.random_ids:
             raise RandomIdDuplicate()
@@ -238,6 +246,13 @@ class FakeTelegram:
         if account_id in chat.readonly:
             raise TelegramError("CHAT_WRITE_FORBIDDEN")
         media_type = None
+        if file is not None:
+            msg = self.post(chat_id, account_id, text, reply_to=reply_to, media_type="document", file_name=file[0],
+                            file_text=file[1])
+            msg_id = msg.id_for(account_id)
+            self.random_ids[(account_id, random_id)] = msg_id
+            self.sent.append((account_id, chat_id, text, msg_id))
+            return msg_id
         if media_from is not None:
             source = self.chats.get(media_from[0])
             seen = source is not None and account_id in source.members
@@ -255,6 +270,20 @@ class FakeTelegram:
     def _message(self, account_id: int, chat: FakeChat, msg_id: int) -> FakeMessage | None:
         return next((m for m in chat.messages if not m.deleted and (0 in m.ids or account_id in m.ids)
                      and m.id_for(account_id) == msg_id), None)
+
+    def read_history(self, account_id: int, chat_id: int, max_id: int) -> None:
+        self._api_call(account_id, "read")
+        self.reads.append((account_id, chat_id, max_id))
+
+    def add_member(self, account_id: int, chat_id: int, user_id: int) -> None:
+        self._api_call(account_id, "invite")
+        chat = self.chats.get(chat_id)
+        if chat is None or account_id not in chat.members:
+            raise TelegramError("CHANNEL_PRIVATE")
+        if user_id in chat.members:
+            raise TelegramError("USER_ALREADY_PARTICIPANT")
+        chat.members.add(user_id)
+        self.invites.append((account_id, chat_id, user_id))
 
     def react(self, account_id: int, chat_id: int, msg_id: int, emoji: str) -> None:
         self._api_call(account_id, "react")
@@ -290,9 +319,10 @@ class FakeTelegram:
         self.forward_replies[(account_id, chat_id, new_id)] = reply_to
         return new_id
 
-    def set_reactions(self, msg: FakeMessage, count: int) -> None:
+    def set_reactions(self, msg: FakeMessage, count: int, mine: dict[int, tuple[str, ...]] | None = None) -> None:
         """Someone put (or took back) reactions on a message: every member of the chat gets the update (D-FC-2),
-        unless it is `deaf`. Telegram may not send it at all; tests of that simply do not call this."""
+        unless it is `deaf`; `mine` - the own emoji of the accounts (D-CK-6; others get ()). Telegram may not send
+        it at all; tests of that simply do not call this."""
         chat = self.chats[msg.chat_id]
         for account_id in sorted(chat.members):
             client = self.clients.get(account_id)
@@ -300,7 +330,7 @@ class FakeTelegram:
                 continue
             self._track(client.handler(RawEvent(
                 kind="reaction", account_id=account_id, msg_id=msg.id_for(account_id), chat_id=chat.chat_id,
-                chat_kind=chat.kind, reactions=count)))
+                chat_kind=chat.kind, reactions=count, my_reactions=(mine or {}).get(account_id, ()))))
 
     def edit_text(self, account_id: int, chat_id: int, msg_id: int, text: str,
                   entities: list[dict[str, Any]] | None = None) -> None:
@@ -372,7 +402,7 @@ class FakeTelegram:
                  and (m.id_for(account_id) > after_id if after_id else m.date >= since)]
         newer.sort(key=lambda m: m.id_for(account_id))
         return [replace(self._event("edit" if m.edit_date else "new", m, chat, account_id), source="backfill")
-                for m in newer[:limit]]
+                for m in newer[:limit] if not m.service]
 
     def dialogs(self, account_id: int) -> list[DialogInfo]:
         self._api_call(account_id, "getDialogs")
@@ -438,9 +468,10 @@ class FakeClient:
 
     async def send_message(self, chat_id: int, text: str, *, random_id: int, reply_to: int | None = None,
                            clear_draft: bool = False, entities: list[dict[str, Any]] | None = None,
-                           media_from: tuple[int, int] | None = None) -> int:
+                           media_from: tuple[int, int] | None = None,
+                           file: tuple[str, str] | None = None) -> int:
         await asyncio.sleep(0)
-        msg_id = self.server.send(self.account_id, chat_id, text, random_id, reply_to, entities, media_from)
+        msg_id = self.server.send(self.account_id, chat_id, text, random_id, reply_to, entities, media_from, file)
         if clear_draft and self.server.drafts.get((self.account_id, chat_id)):
             self.server.set_draft(self.account_id, chat_id, "")  # Telegram empties it and says so
         return msg_id
@@ -457,6 +488,24 @@ class FakeClient:
     async def send_reaction(self, chat_id: int, msg_id: int, emoji: str) -> None:
         await asyncio.sleep(0)
         self.server.react(self.account_id, chat_id, msg_id, emoji)
+
+    async def download_media(self, chat_id: int, msg_id: int, path: str) -> str | None:
+        await asyncio.sleep(0)
+        chat = self.server.chats.get(chat_id)
+        for msg in chat.messages if chat is not None else []:
+            if ((self.account_id in msg.ids or 0 in msg.ids) and msg.id_for(self.account_id) == msg_id
+                    and msg.file_name in self.server.files):
+                await asyncio.to_thread(Path(path).write_bytes, self.server.files[msg.file_name])
+                return path
+        return None  # no contents of that file in `server.files`
+
+    async def read_history(self, chat_id: int, max_id: int) -> None:
+        await asyncio.sleep(0)
+        self.server.read_history(self.account_id, chat_id, max_id)
+
+    async def add_member(self, chat_id: int, user_id: int) -> None:
+        await asyncio.sleep(0)
+        self.server.add_member(self.account_id, chat_id, user_id)
 
     async def edit_message(self, chat_id: int, msg_id: int, text: str, *,
                            entities: list[dict[str, Any]] | None = None) -> None:

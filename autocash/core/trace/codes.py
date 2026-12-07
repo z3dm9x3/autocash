@@ -41,6 +41,7 @@ class Reason(StrEnum):
     CANCELLED_BY_USER = "CANCELLED_BY_USER"  # /cancel (stage 1c, knowledge/decisions.md D-1c-4)
     SCHEDULED = "SCHEDULED"  # an outbound task waits for its not_before (D-OBX-8)
     DELETE_FAILED = "DELETE_FAILED"  # no account of the pool could delete the message (D-OBX-8)
+    OBSOLETE = "OBSOLETE"  # a question to the player not sent yet, and he answered it meanwhile (D-AS-27)
 
 
 # code -> (meaning, typical status); seeded into the reason_codes table.
@@ -62,4 +63,5 @@ REASONS: dict[Reason, tuple[str, str]] = {
     Reason.CANCELLED_BY_USER: ("отменено командой оператора", "cancelled"),
     Reason.SCHEDULED: ("задача ждёт своего времени (not_before)", "waiting"),
     Reason.DELETE_FAILED: ("сообщение не удалось удалить ни с одного аккаунта", "not_delivered"),
+    Reason.OBSOLETE: ("вопрос устарел: игрок ответил раньше, чем его отправили", "cancelled"),
 }

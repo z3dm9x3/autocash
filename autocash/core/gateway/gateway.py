@@ -14,6 +14,7 @@ from typing import Any
 
 from autocash.core.buffer.sqlite_buffer import SqliteBuffer
 from autocash.core.config.loader import ConfigStore, Runtime
+from autocash.core.directory import COMMAND_ROLE
 from autocash.core.extractor.extractor import Extraction, extract
 from autocash.core.extractor.normalize import clean_markup, text_hash
 from autocash.core.telegram.api import RawEvent
@@ -73,8 +74,12 @@ class Gateway:
         self.on_command: Callable[[dict[str, Any]], None] | None = None
         # Commands accepted from groups that are not read (policy presence/meta), e.g. /rm ? (D-RM-4).
         self.any_chat_commands: set[str] = set()
+        self.all_commands: set[str] = set()  # every command of every module: taken in a group with the role `command`
         # Commands accepted in the group `logs`; nothing else of it is read (FT-2.4, D-ORDERS-6).
         self.logs_chat_commands: set[str] = set()
+        # Replies of people in the group `logs` (an answer to a message of a module, e.g. a bank alias, D-ORDERS-13):
+        # taken when a module asks for them (Module.logs_chat_replies); they come to it untyped ("unknown").
+        self.logs_chat_replies = False
         # Express hooks (D-QK-1): called synchronously with every live new message BEFORE it is buffered;
         # (event, origin, received). A hook must not block: it starts its own task when it acts.
         self.express_hooks: list[Callable[[RawEvent, str, float], None]] = []
@@ -192,7 +197,8 @@ class Gateway:
             "trace_id": trace_id, "scope_id": scope, "chat_id": ev.chat_id, "msg_id": ev.msg_id,
             "version": version, "msg_date": date_ts, "account_id": ev.account_id, "event": ev.kind,
             "source": ev.source, "policy": policy, "origin": origin, "sender_id": ev.sender_id,
-            "sender_role": rt.sender_role(src, ev.sender_id, ev.anonymous), "can_command": not ev.anonymous,
+            "sender_role": rt.sender_role(src, ev.sender_id, ev.anonymous, bot=ev.sender_bot),
+            "can_command": not ev.anonymous,
             "source_roles": sorted(src.roles), "src_priority": src.cfg.priority,
             "edit_date": ev.edit_date.timestamp() if ev.edit_date else None, "received_at": received,
             "extracted_at": extracted, "reply_to": ev.reply_to, "media_type": ev.media_type,
@@ -218,11 +224,14 @@ class Gateway:
                 log.exception("express hook failed (chat %s, message %s)", ev.chat_id, ev.msg_id)
 
     def _logs_chat_command(self, ev: RawEvent, rt: Runtime) -> Extraction | None:
-        """A command of `logs_chat_commands` written in the group logs by a person (not a pool account)."""
-        if (not self.logs_chat_commands or ev.chat_id != rt.config.service_chats.logs or ev.kind != "new"
-                or ev.anonymous or ev.sender_id in self.pool_user_ids):
+        """A command of `logs_chat_commands` written in the group logs by a person (not a pool account), or - when a
+        module asks for them - a reply of a person to a message there."""
+        if (not (self.logs_chat_commands or self.logs_chat_replies) or ev.chat_id != rt.config.service_chats.logs
+                or ev.kind != "new" or ev.anonymous or ev.sender_id in self.pool_user_ids):
             return None
         if not (ev.text or "").lstrip().startswith("/"):
+            if self.logs_chat_replies and ev.reply_to is not None and (ev.text or "").strip():
+                return extract(ev.text, rt.manifest)
             return None
         ex = extract(ev.text, rt.manifest)
         return ex if ex.command is not None and ex.command["name"] in self.logs_chat_commands else None
@@ -233,7 +242,9 @@ class Gateway:
         if not (ev.text or "").lstrip().startswith("/"):
             return None
         ex = extract(ev.text, rt.manifest)
-        return ex if ex.command is not None and ex.command["name"] in self.any_chat_commands else None
+        in_command_group = ev.chat_id is not None and rt.group_role(ev.chat_id) == COMMAND_ROLE
+        allowed = self.all_commands if in_command_group else self.any_chat_commands
+        return ex if ex.command is not None and ex.command["name"] in allowed else None
 
     async def _store_record(self, rec: dict[str, Any]) -> None:
         result = await self._buffer.append(rec)

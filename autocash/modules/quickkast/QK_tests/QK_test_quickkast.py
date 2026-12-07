@@ -145,7 +145,7 @@ async def test_paused_account_leaves_the_trigger_and_tells_logs(app_factory: App
     assert (ev["status"], ev["reason"]) == ("refused", "FLOOD_WAIT")
     assert texts(fake, CLIENT) == [] and fake.deletes == []  # a late template is worse than none (D-QK-3)
     # The only account is paused, so the notice waits for it in the queue of `logs`; it is issued at once.
-    assert any("[logs] QK: триггер «прив»" in r.getMessage() for r in caplog.records)
+    assert any("[logs] [QK] ❌ Триггер «прив»" in r.getMessage() for r in caplog.records)
 
 
 async def test_qk_goes_first_through_a_slow_antiflood_and_a_busy_account(

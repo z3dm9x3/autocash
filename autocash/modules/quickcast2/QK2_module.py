@@ -28,7 +28,10 @@ from typing import Any, ClassVar
 
 from pydantic import BaseModel
 
+from autocash.core import logcard
+from autocash.core.alerts import as_card
 from autocash.core.commands.rights import can_run, deny
+from autocash.core.directory import COMMAND_ROLE
 from autocash.core.outbox.OBX_express import ExpressRefused, ExpressRun
 from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.core.telegram.api import RawEvent
@@ -191,8 +194,8 @@ class QuickCast2Module(Module):
             return
         self._failure_at, count, self._failures = now, self._failures, 0
         more = f"; неудач с прошлого сообщения: {count}" if count > 1 else ""
-        self.svc.notify(f"{PREFIX}: черновик «{text}» в диалоге {chat} (аккаунт {account}) не отработал: "
-                        f"{reason}{more}")
+        self.svc.notify(as_card(f"{PREFIX}: черновик «{text}» в диалоге {chat} (аккаунт {account}) не отработал: "
+                        f"{reason}{more}", logcard.FAIL))
 
     @staticmethod
     async def _safe(coro: Any) -> None:
@@ -211,7 +214,7 @@ class QuickCast2Module(Module):
             deny(self.svc.notify, rt, rec.sender_id, rec.chat_id, "qk2")  # the chat gets nothing (D-RM-8)
             ctx.finish(Status.CANCELLED, Reason.ACCESS_DENIED)
             return
-        if rt.group_role(rec.chat_id) != SWITCH_ROLE:
+        if rt.group_role(rec.chat_id) not in (SWITCH_ROLE, COMMAND_ROLE):
             ctx.reply(f"Команда /qk2 работает только в группе с ролью {SWITCH_ROLE}.", rule="command.qk2",
                       kind="command_reply")
             return
@@ -225,7 +228,8 @@ class QuickCast2Module(Module):
             await self.svc.db.pool.execute(
                 "UPDATE qk2_settings SET enabled = $1, updated_by = $2, updated_at = now() WHERE id = 1",
                 self.enabled, user)
-            self.svc.notify(f"{PREFIX}: QuickCast2 {'включён' if self.enabled else 'выключен'}; автор {user}")
+            self.svc.notify(as_card(f"{PREFIX}: QuickCast2 {'включён' if self.enabled else 'выключен'}; автор {user}",
+                                    logcard.SUCCESS))
             return f"QuickCast2: {'ON' if self.enabled else 'OFF'}. Профиль: {self.catalog.active}."
         if op == "stats":
             return await self._stats()

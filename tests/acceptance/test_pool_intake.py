@@ -89,3 +89,25 @@ async def test_pool_of_one_account_does_everything(
     assert [(r["account_id"], r["kind"], r["state"]) for r in stored] == [(ACCOUNT, "user", "active")]
     duties = await app.db.pool.fetch("SELECT DISTINCT account_id FROM duty_assignments")
     assert [r["account_id"] for r in duties] == [ACCOUNT]
+
+BASIC = -4000000042  # a basic group: its message ids differ per account (FT-2.11)
+
+
+async def test_a_basic_group_message_that_two_accounts_deliver_together_is_stored_once(
+        app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any]) -> None:
+    """FT-2.11: the copies of one message on two accounts of a basic group are one message even when they come in
+    the same batch of the uploader (before the first copy is in the base): one record, one processing."""
+    config["uploader"] = {**config["uploader"], "batch_interval_ms": 400}  # both copies in one batch
+    config["sources"] = [*config["sources"], {"chat_id": BASIC, "name": "basic", "roles": ["kassa"],
+                                              "template": "kassa", "priority": 1, "senders": {BOT: "kassa_bot"}}]
+    fake.add_chat(BASIC, "group", "basic", members=(ACCOUNT, ACC2))
+    app = await started(app_factory(cfg=config, accounts=(ACCOUNT, ACC2)))
+
+    fake.post(BASIC, BOT, DEPOSIT_TEXT.format(deposit_id=7))
+    await app.idle()
+
+    pool = app.db.pool
+    assert await pool.fetchval("SELECT count(*) FROM messages WHERE chat_id = $1", BASIC) == 1
+    assert await pool.fetchval("SELECT count(*) FROM message_seen WHERE chat_id = $1", BASIC) == 2  # both saw it
+    assert await pool.fetchval("SELECT count(*) FROM trace_inbound") == 1
+    assert await pool.fetchval("SELECT count(*) FROM trace_module WHERE status = 'processed'") == 1

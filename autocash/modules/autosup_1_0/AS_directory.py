@@ -1,0 +1,122 @@
+"""AS 1.0: the directories of the manifest read from PostgreSQL (AS_manifest.md, D-AS-28).
+
+Categories, case types, steps, stages, transitions, triggers, answers and the dictionary (AS_dictionary.md) live
+only in the database (migrations 001, 003, 004); the code holds no copy of them.
+They are read at the start and by `reload()`.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+NA = "N/A"  # the category and the case type before they are known
+ANY = "*"  # a transition for any other result
+
+
+@dataclass(frozen=True, slots=True)
+class Stage:
+    code: str
+    step: int
+    case_type: str | None
+    title: str
+    action: str
+    params: dict[str, Any]
+    expect: str | None
+    timeout_s: float | None
+    wait_s: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class Transition:
+    next_stage: str | None
+    close: str | None
+    set_category: str | None
+    set_case_type: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class Trigger:
+    category: str
+    name: str
+    pattern: re.Pattern[str] | None
+    media: str | None
+    unless: re.Pattern[str] | None
+
+    def hit(self, text: str, media: str | None) -> bool:
+        if self.media is not None:
+            return media == self.media
+        low = text.lower()
+        return (self.pattern is not None and self.pattern.search(low) is not None
+                and (self.unless is None or self.unless.search(low) is None))
+
+
+@dataclass(slots=True)
+class Directory:
+    categories: dict[str, str] = field(default_factory=dict)
+    case_types: dict[str, tuple[str, str, str]] = field(default_factory=dict)  # code -> (category, level, title)
+    steps: dict[int, str] = field(default_factory=dict)
+    stages: dict[str, Stage] = field(default_factory=dict)
+    transitions: dict[tuple[str, str], Transition] = field(default_factory=dict)
+    triggers: list[Trigger] = field(default_factory=list)
+    answers: dict[str, set[str]] = field(default_factory=dict)
+    words: dict[str, str] = field(default_factory=dict)  # the dictionary: a normal word or phrase -> its meaning
+    phrases: dict[str, list[str]] = field(default_factory=dict)  # the pools of phrases (RO - the hold)
+
+    def transition(self, stage: str, result: str) -> Transition | None:
+        return self.transitions.get((stage, result)) or self.transitions.get((stage, ANY))
+
+    def categories_of(self, text: str, media: str | None) -> set[str]:
+        """The categories in a message: the triggers, and the aliases of categories in the dictionary."""
+        found = {t.category for t in self.triggers if t.hit(text, media)}
+        padded = f" {normal(text)} "
+        found |= {norm for word, norm in self.words.items()
+                  if norm in self.categories and f" {word} " in padded}
+        return found
+
+    def meaning(self, text: str) -> str | None:
+        """The meaning of an answer by the dictionary: the whole text, else its longest first words
+        («да, по ней, спасибо» -> YES; «нет, другой вопрос» -> NO); None - not in the dictionary."""
+        words = normal(text).split()
+        for k in range(len(words), 0, -1):
+            norm = self.words.get(" ".join(words[:k]))
+            if norm is not None and norm not in self.categories:
+                return norm
+        return None
+
+
+def _rx(value: str | None) -> re.Pattern[str] | None:
+    return re.compile(value) if value else None
+
+
+async def load(db: Any) -> Directory:
+    d = Directory()
+    d.categories = {r["code"]: r["title"] for r in await db.fetch("SELECT code, title FROM as1_categories")}
+    d.case_types = {r["code"]: (r["category"], r["level"], r["title"])
+                    for r in await db.fetch("SELECT code, category, level, title FROM as1_case_types")}
+    d.steps = {int(r["step"]): r["title"] for r in await db.fetch("SELECT step, title FROM as1_steps")}
+    for r in await db.fetch("SELECT * FROM as1_stages"):
+        params = r["params"] if isinstance(r["params"], dict) else json.loads(r["params"] or "{}")
+        d.stages[r["code"]] = Stage(r["code"], int(r["step"]), r["case_type"], r["title"], r["action"], params,
+                                    r["expect"], r["timeout_s"], r["wait_s"])
+    for r in await db.fetch("SELECT * FROM as1_transitions"):
+        d.transitions[(r["stage"], r["result"])] = Transition(r["next_stage"], r["close"], r["set_category"],
+                                                              r["set_case_type"])
+    d.triggers = [Trigger(r["category"], r["name"], _rx(r["pattern"]), r["media"], _rx(r["unless"]))
+                  for r in await db.fetch("SELECT * FROM as1_triggers ORDER BY id")]
+    for r in await db.fetch("SELECT kind, text FROM as1_answers"):
+        d.answers.setdefault(r["kind"], set()).add(normal(r["text"]))
+    d.words = {normal(r["word"]): r["norm"] for r in await db.fetch("SELECT word, norm FROM as1_words")}
+    for r in await db.fetch("SELECT pool, text FROM as1_phrases ORDER BY pool, text"):
+        d.phrases.setdefault(r["pool"], []).append(r["text"])
+    return d
+
+
+_PUNCT = re.compile(r"[^\w\s👍+]")
+
+
+def normal(text: str) -> str:
+    """Lower case, «ё» as «е», no punctuation, single spaces: «Нет, спасибо!» -> «нет спасибо»."""
+    return " ".join(_PUNCT.sub(" ", text.lower().replace("ё", "е")).split())

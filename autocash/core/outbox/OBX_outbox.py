@@ -26,6 +26,9 @@ Modules create tasks (OBX_tasks); the Outbox sends them by its rules:
     is deleted; the task ends with the new message and its account.
   * a send may carry its formatting as is (`entities`, D-CBC-3) and the media of another message the account
     sees (`media_chat_id` / `media_msg_id`, D-CBC-5): one limiter call, which reads that message and sends.
+  * a forward through bufferbox (D-OBX-10, OBX_bufferbox): the account of a forward is not in the group of the
+    message - another account relays the message to bufferbox, the account reacts on the copy, forwards it and
+    the copy is deleted (the lowest priority). Only then: a regular forward never goes through bufferbox.
 Each account sends its tasks one by one, different accounts send in parallel (FT-9.2).
 """
 
@@ -43,9 +46,10 @@ from typing import Any
 
 import asyncpg
 
-from autocash.core import crashpoints
+from autocash.core import crashpoints, logcard
 from autocash.core.config.loader import ConfigStore
 from autocash.core.gateway.gateway import OwnMessages
+from autocash.core.outbox import OBX_bufferbox
 from autocash.core.outbox.OBX_antiflood import Antiflood
 from autocash.core.outbox.OBX_express import Express
 from autocash.core.outbox.OBX_fuse import Fuse
@@ -63,7 +67,7 @@ from autocash.core.trace.codes import Reason, Status
 log = logging.getLogger(__name__)
 
 # Methods that write to Telegram: paced by the Outbox queue; every other method is a read (D-OBX-7).
-WRITE_METHODS = frozenset({"send", "pin", "delete", "forward", "edit", "react"})
+WRITE_METHODS = frozenset({"send", "pin", "delete", "forward", "edit", "react", "invite", "read"})
 
 # Task kind -> API budget class of the pool limiter (FT-10.2).
 _BUDGET = {"command_reply": COMMAND_REPLY, "client_reply": CLIENT_REPLY}
@@ -71,9 +75,18 @@ _BUDGET = {"command_reply": COMMAND_REPLY, "client_reply": CLIENT_REPLY}
 _LOAD = """
 SELECT id, priority, chat_id, dialog_account_id, stage, account_id, finished_at, kind, action, binding,
        extract(epoch FROM expires_at)::float8 AS expires, extract(epoch FROM not_before)::float8 AS not_before,
-       prefer_account_id, target_msg_id, may_resend, extract(epoch FROM queued_at)::float8 AS queued
+       prefer_account_id, target_msg_id, may_resend, extract(epoch FROM queued_at)::float8 AS queued,
+       fwd_chat_id, fwd_msg_id, relay_task, relay_for, relay_msg
 FROM outbound_tasks WHERE id = $1
 """
+# The relay of a forward is delivered (D-OBX-10): the forward takes the copy in bufferbox.
+_RELAYED = """
+UPDATE outbound_tasks SET relay_chat = $2, relay_msg = $3, fwd_chat_id = $2, fwd_msg_id = $3
+WHERE id = (SELECT relay_for FROM outbound_tasks WHERE id = $1) AND finished_at IS NULL
+RETURNING id
+"""
+BUFFER_RELAY = "BUFFER_RELAY"  # a forward waits for its copy in bufferbox
+BUFFER_RELAY_FAILED = "BUFFER_RELAY_FAILED"  # the copy could not be made
 _ASSIGN = """
 UPDATE outbound_tasks SET stage = 'assigned', status = 'in_progress', account_id = $2, reason_code = NULL,
        wait_until = NULL, assigned_at = now(), router_used = $3, router_load = $4::jsonb
@@ -136,6 +149,11 @@ class _Task:
     queued: float | None = None  # when the task was made (epoch)
     resend: bool = False  # the edit goes as a new message (D-FC-3)
     gone: bool = False  # the message of the edit is gone: nothing to delete after a resend
+    fwd_chat: int | None = None  # action forward: the chat of the message
+    fwd_msg: int | None = None
+    relay_task: int | None = None  # a forward through bufferbox (D-OBX-10): its relay task
+    relay_for: int | None = None  # a relay task: the forward it serves
+    relay_msg: int | None = None  # the copy in bufferbox is made: the forward takes it
 
 
 class Outbox:
@@ -162,7 +180,7 @@ class Outbox:
         self.fuse = Fuse(db, lambda text: self.on_failure(text) if self.on_failure is not None else None)
         self._started = False
         # Final failures go to the group logs (set by the App), throttled; never about the logs themselves.
-        self.on_failure: Callable[[str], None] | None = None
+        self.on_failure: Callable[..., None] | None = None
         self._failure_last = 0.0
         self._failure_count = 0
         self.delivered = 0
@@ -365,7 +383,9 @@ class Outbox:
             task = _Task(row["id"], row["priority"], row["chat_id"], row["dialog_account_id"], row["expires"],
                          row["kind"], row["action"], row["binding"] != "none", not_before=row["not_before"],
                          prefer=row["prefer_account_id"], target=row["target_msg_id"],
-                         may_resend=bool(row["may_resend"]), queued=row["queued"])
+                         may_resend=bool(row["may_resend"]), queued=row["queued"], fwd_chat=row["fwd_chat_id"],
+                         fwd_msg=row["fwd_msg_id"], relay_task=row["relay_task"], relay_for=row["relay_for"],
+                         relay_msg=row["relay_msg"])
             if task.action == "delete":
                 # Accounts that already failed to delete the message are not tried again (also after a restart).
                 task.tried = {int(r["account_id"]) for r in await self._db.pool.fetch(
@@ -395,6 +415,8 @@ class Outbox:
             await self._finish(task, None, Status.NOT_DELIVERED, Reason.DELETE_FAILED)
             self.failed += 1
             return
+        if await self._relay(task):
+            return  # the copy in bufferbox is on its way (D-OBX-10)
         decision, reason, until = self._choose(task)
         if decision is None:
             assert reason is not None
@@ -410,6 +432,75 @@ class Outbox:
         queue.put_nowait((task.priority, task.id))
         if account_id not in self._workers or self._workers[account_id].done():
             self._workers[account_id] = asyncio.create_task(self._worker(account_id), name=f"output-{account_id}")
+
+    # ---- a forward through bufferbox (D-OBX-10) ----------------------------------------------------
+    def _forward_account(self, task: _Task) -> int | None:
+        """The account that must make a forward: the dialog's, the one named by the module, or the one repeating."""
+        if task.pinned is not None:
+            return task.pinned
+        if task.chat_id > 0:
+            return self._dialog_account(task)
+        return task.dialog_account_id if task.bound else None
+
+    async def _relay(self, task: _Task) -> bool:
+        """A bound forward of a message of a group its account is not in: the relay to bufferbox is made (once) and
+        the task waits for the copy. False: a regular task (nothing to relay, or no bufferbox to relay through)."""
+        if (task.action != "forward" or task.relay_for is not None or task.relay_msg is not None
+                or task.fwd_chat is None or task.fwd_msg is None or task.fwd_chat >= 0):
+            return False
+        account = self._forward_account(task)
+        if account is None:
+            return False
+        membership, directory = self._pool.membership, self._store.current.directory
+        route = OBX_bufferbox.plan(account, task.fwd_chat, membership.members,
+                                   OBX_bufferbox.buffers(membership.chats, directory.group_role))
+        if route is None:
+            return False
+        if task.relay_task is None:
+            active = [a for a in route.helpers if self._pool.state(a) is AccountState.ACTIVE] or route.helpers
+            found = choose(active, self.antiflood, lambda a: self._queues[a].qsize() if a in self._queues else 0,
+                           None)
+            helper = found.account_id if found is not None else active[0]
+            relay_id = await self._writer.submit_sync(partial(self._insert_relay, task, route.buffer, helper))
+            task.relay_task = relay_id
+            if relay_id is not None:
+                log.info("outbox: forward %s of %s/%s: account %s is not in the group, relay %s by %s via "
+                         "bufferbox %s", task.id, task.fwd_chat, task.fwd_msg, account, relay_id, helper,
+                         route.buffer)
+                self.enqueue([relay_id])
+        await self._park(task, BUFFER_RELAY, None)
+        return True
+
+    @staticmethod
+    async def _insert_relay(task: _Task, buffer: int, helper: int, conn: asyncpg.Connection) -> int | None:
+        row = await conn.fetchrow("SELECT trace_id, module, dedup_key, kind, config_version, "
+                                  "extract(epoch FROM expires_at - now())::float8 AS left_s "
+                                  "FROM outbound_tasks WHERE id = $1", task.id)
+        draft = OutboundDraft(chat_id=buffer, text="", rule="obx.bufferbox", kind=row["kind"], via_account=helper,
+                              action="forward", fwd_chat_id=task.fwd_chat, fwd_msg_id=task.fwd_msg,
+                              dedup_key=f"{row['dedup_key']}:bufferbox")
+        relay_id = await insert_outbound(conn, draft, parent_trace_id=str(row["trace_id"]), module=row["module"],
+                                         ttl_s=max(float(row["left_s"] or 0), 60.0),
+                                         config_version=row["config_version"] or "")
+        if relay_id is None:  # made before a restart: the same key
+            relay_id = await conn.fetchval("SELECT id FROM outbound_tasks WHERE dedup_key = $1",
+                                           draft.dedup_key)
+        await conn.execute("UPDATE outbound_tasks SET relay_for = $2 WHERE id = $1", relay_id, task.id)
+        await conn.execute("UPDATE outbound_tasks SET relay_task = $2, relay_src_chat = $3, relay_src_msg = $4 "
+                           "WHERE id = $1", task.id, relay_id, task.fwd_chat, task.fwd_msg)
+        return int(relay_id) if relay_id is not None else None
+
+    async def _relay_failed(self, forward_id: int, reason: str | None) -> None:
+        """The copy in bufferbox could not be made: the forward ends not delivered."""
+        task = self._tasks.get(forward_id)
+        if task is None:
+            row = await self._db.pool.fetchrow(_LOAD, forward_id)
+            if row is None or row["finished_at"] is not None:
+                return
+            task = _Task(forward_id, row["priority"], row["chat_id"], row["dialog_account_id"], row["expires"],
+                         row["kind"], row["action"])
+        await self._finish(task, None, Status.NOT_DELIVERED, f"{BUFFER_RELAY_FAILED}:{reason or ''}".rstrip(":"))
+        self.failed += 1
 
     def _senders(self, chat_id: int) -> list[int]:
         pool = self._pool
@@ -581,10 +672,17 @@ class Outbox:
                       follow: list[OutboundDraft] | None = None) -> None:
         waited, task.waited_ms = task.waited_ms, 0
 
+        relayed: list[int] = []
+
         async def fn(conn: asyncpg.Connection) -> list[int]:
             await conn.execute(_FINISH, task.id, stage, str(status), reason, msg_id, waited)
             if attempt is not None:
                 await conn.execute(_ATTEMPT, *attempt)
+            if task.relay_for is not None and status == Status.DELIVERED and msg_id is not None:
+                # The copy is in bufferbox: the forward takes it (D-OBX-10).
+                forward = await conn.fetchval(_RELAYED, task.id, task.chat_id, msg_id)
+                if forward is not None:
+                    relayed.append(int(forward))
             if not follow:
                 return []
             # "Send, then pin" / "send, then delete later": tasks of their own (D-OBX-5, D-OBX-8).
@@ -607,6 +705,13 @@ class Outbox:
         self._forget(task)
         if follow_ids:
             self.enqueue(follow_ids)
+        if relayed:
+            self.restart(relayed)
+        elif task.relay_for is not None and status != Status.DELIVERED:
+            await self._relay_failed(task.relay_for, reason)
+        elif task.relay_for is not None and msg_id is None:
+            # Delivered by an earlier attempt (RANDOM_ID_DUPLICATE): the copy's number is unknown.
+            await self._relay_failed(task.relay_for, "NO_MESSAGE_ID")
         if status in (Status.NOT_DELIVERED, Status.EXPIRED):
             self._report(task, reason)
 
@@ -623,18 +728,21 @@ class Outbox:
         if self._failure_last and now - self._failure_last < window:
             return
         self._failure_last, count, self._failure_count = now, self._failure_count, 0
-        more = f" (неудач с прошлого сообщения: {count})" if count > 1 else ""
-        if task.action == "delete":
-            self.on_failure(f"Outbox: сообщение {task.target} в чате {task.chat_id} не удалено (задача {task.id}): "
-                            f"{reason}{more}")
-            return
-        self.on_failure(f"Outbox: задача {task.id} в чат {task.chat_id} не доставлена: {reason}{more}")
+        title = "Сообщение не удалено" if task.action == "delete" else "Сообщение не доставлено"
+        c = (logcard.card("Outbox", title, logcard.FAIL)
+             .row("чат", logcard.Code(task.chat_id))
+             .row("сообщение", logcard.Msg(task.target, task.chat_id, int(task.target)) if task.target else "")
+             .row("задача", logcard.Code(task.id))
+             .row("причина", logcard.Code(f"[{reason}]") if reason else "")
+             .row("неудач с прошлого сообщения", str(count) if count > 1 else ""))
+        self.on_failure(c)
 
     async def _send(self, acc: Account, task: _Task) -> None:
         cfg = self._store.current.config.outbox
         row = await self._db.pool.fetchrow(
             "SELECT text, random_id, reply_to, finished_at, pin_msg_id, pin_after_send, target_msg_id, "
             "delete_after_s, fwd_chat_id, fwd_msg_id, chain, entities, media_chat_id, media_msg_id, "
+            "file_name, file_text, relay_chat, relay_msg, relay_reacted, read_after, "
             "(expires_at IS NOT NULL AND expires_at < now()) AS expired FROM outbound_tasks "
             "WHERE id = $1", task.id,
         )
@@ -657,6 +765,12 @@ class Outbox:
         if task.action == "react":
             await self._pin(acc, task, int(row["target_msg_id"]), attempts, cfg, emoji=row["text"])
             return
+        if task.action == "invite":
+            await self._pin(acc, task, int(row["target_msg_id"]), attempts, cfg, invite=True)
+            return
+        if task.action == "read":
+            await self._pin(acc, task, int(row["target_msg_id"]), attempts, cfg, read=True)
+            return
         if task.action == "delete":
             await self._delete(acc, task, int(row["target_msg_id"]), attempts, cfg)
             return
@@ -668,6 +782,14 @@ class Outbox:
             return
         if task.action == "forward":
             method = "forward"
+            if row["relay_msg"] is not None and not row["relay_reacted"]:
+                try:
+                    await self._take_copy(acc, task, int(row["relay_chat"]), int(row["relay_msg"]), cfg)
+                except FloodWait as exc:
+                    await self._write(_ATTEMPT, task.id, account, "flood_wait", exc.args[0])
+                    task.pinned = None
+                    self._release(task)
+                    return
 
             def call() -> Any:
                 return client.forward_message(chat_id, int(row["fwd_chat_id"]), int(row["fwd_msg_id"]),
@@ -681,6 +803,8 @@ class Outbox:
                 extra["entities"] = json.loads(raw) if isinstance(raw, str) else raw
             if row["media_chat_id"] is not None:  # the media of another message (D-CBC-5)
                 extra["media_from"] = (int(row["media_chat_id"]), int(row["media_msg_id"]))
+            if row["file_name"] is not None:  # a text document, `text` is the caption (D-SS-13)
+                extra["file"] = (str(row["file_name"]), str(row["file_text"]))
 
             def call() -> Any:
                 return client.send_message(chat_id, row["text"], random_id=row["random_id"], reply_to=row["reply_to"],
@@ -719,10 +843,40 @@ class Outbox:
             follow.append(OutboundDraft(chat_id=chat_id, text="", rule="delete", kind=task.kind, action="delete",
                                         target_msg_id=msg_id, not_before_s=float(row["delete_after_s"]),
                                         prefer_account=account))
+        if task.action == "forward" and row["relay_msg"] is not None:
+            # The copy in bufferbox has done its work: deleted, after everything else (D-OBX-10).
+            follow.append(OutboundDraft(chat_id=int(row["relay_chat"]), text="", rule="obx.bufferbox.delete",
+                                        kind=task.kind, action="delete", target_msg_id=int(row["relay_msg"]),
+                                        prefer_account=account, priority=cfg.bufferbox_delete_priority))
         follow += self._chain_next(task, row["chain"], account, msg_id)
+        if row["read_after"] and msg_id is not None and chat_id > 0:
+            # The dialog is read up to this message (D-OBX-12): what the other side wrote after it stays unread.
+            follow.append(OutboundDraft(chat_id=chat_id, text="", rule="read", kind=task.kind, via_account=account,
+                                        action="read", target_msg_id=msg_id, priority=10))
         await self._finish(task, "delivered", Status.DELIVERED, None, msg_id,
                            attempt=(task.id, account, result, None), follow=follow)
         self.delivered += 1
+
+    async def _take_copy(self, acc: Account, task: _Task, buffer: int, copy: int, cfg: Any) -> None:
+        """The reaction "taken" of the account on the copy in bufferbox (D-OBX-10), once. A failure does not stop
+        the forward: the reaction is a mark for people, the copy is deleted anyway."""
+        try:
+            await acc.limiter.call(_BUDGET.get(task.kind, NOTIFY), "react", lambda: asyncio.wait_for(
+                acc.client.send_reaction(buffer, copy, cfg.bufferbox_reaction), cfg.confirm_timeout_s))
+            result, code = "reacted", None
+        except FloodWait:
+            raise  # the caller pauses the task as for any FloodWait
+        except TelegramError as exc:
+            result, code = "error", exc.code
+        except (OSError, TimeoutError) as exc:
+            result, code = "error", f"NETWORK:{type(exc).__name__}"
+        cfg_af = self._store.current.config.outbox.antiflood.get(acc.kind)
+        self.antiflood.wrote(cfg_af, acc.account_id, buffer, factor=self.fuse.factor(acc.account_id))
+        await self._write("UPDATE outbound_tasks SET relay_reacted = true WHERE id = $1", task.id,
+                          attempt=(task.id, acc.account_id, result, code))
+        if code is not None:
+            log.warning("outbox: reaction on the copy %s in bufferbox %s by %s failed: %s", copy, buffer,
+                        acc.account_id, code)
 
     @staticmethod
     def _chain_next(task: _Task, chain: Any, account: int, msg_id: int | None) -> list[OutboundDraft]:
@@ -819,13 +973,19 @@ class Outbox:
         self.delivered += 1
 
     async def _pin(self, acc: Account, task: _Task, msg_id: int, attempts: int, cfg: Any,
-                   emoji: str | None = None) -> None:
+                   emoji: str | None = None, invite: bool = False, read: bool = False) -> None:
         """Action "pin": silently, for both sides of a private dialog (D-OBX-5).
-        With `emoji` - action "react" (D-OBX-9): the reaction on the message; done the same way."""
+        With `emoji` - action "react" (D-OBX-9): the reaction on the message; done the same way.
+        With `invite` - action "invite" (D-OBX-11): `msg_id` is the user added to the group; a member already is
+        done too."""
         account, client, chat_id = acc.account_id, acc.client, task.chat_id
-        method = "react" if emoji else "pin"
+        method = "read" if read else "invite" if invite else "react" if emoji else "pin"
 
         def call() -> Any:
+            if read:
+                return client.read_history(chat_id, msg_id)
+            if invite:
+                return client.add_member(chat_id, msg_id)
             if emoji:
                 return client.send_reaction(chat_id, msg_id, emoji)
             return client.pin_message(chat_id, msg_id)
@@ -837,15 +997,17 @@ class Outbox:
             self._release(task)
             return
         except TelegramError as exc:
-            await self._on_error(acc, task, exc.code, attempts, cfg.max_attempts, cfg.retry_base_s)
-            return
+            if not (invite and exc.code == "USER_ALREADY_PARTICIPANT"):
+                await self._on_error(acc, task, exc.code, attempts, cfg.max_attempts, cfg.retry_base_s)
+                return
         except (OSError, TimeoutError) as exc:
             await self._retry(task, account, f"NETWORK:{type(exc).__name__}", attempts, cfg.max_attempts,
                               cfg.retry_base_s)
             return
         self._paced(acc, task)
         await self._finish(task, "delivered", Status.DELIVERED, None, msg_id,
-                           attempt=(task.id, account, "reacted" if emoji else "pinned", None))
+                           attempt=(task.id, account, "read" if read else "invited" if invite
+                                    else "reacted" if emoji else "pinned", None))
         self.delivered += 1
 
     async def _delete(self, acc: Account, task: _Task, msg_id: int, attempts: int, cfg: Any) -> None:

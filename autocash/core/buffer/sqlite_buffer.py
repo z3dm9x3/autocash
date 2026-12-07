@@ -22,6 +22,12 @@ log = logging.getLogger(__name__)
 
 REQUIRED_JOURNAL_MODE = "wal"
 REQUIRED_SYNCHRONOUS = 2  # FULL
+# The level of the buffer (D-OBX-13): a backlog is this many events waiting for the upload (a batch is 500).
+BACKLOG_ENTER = 2000
+BACKLOG_LEAVE = 200
+# At start a file with this share of free pages and at least this size is rebuilt.
+SHRINK_FREE_RATIO = 0.3
+SHRINK_MIN_BYTES = 64 * 1024 * 1024
 _SYNC_NAMES = {"OFF": 0, "NORMAL": 1, "FULL": 2, "EXTRA": 3}
 
 _SCHEMA = """
@@ -84,7 +90,8 @@ class SqliteBuffer:
         self.dropped = 0
         self.pending_event = asyncio.Event()
         self.urgent_event = asyncio.Event()
-        self.on_level: Callable[[str, int], None] | None = None
+        self.on_level: Callable[[str, int, int], None] | None = None  # (level, size of the files, events waiting)
+        self.pending_seen = 0  # events waiting for the upload at the last check of the level
 
     async def start(self) -> None:
         self._loop = asyncio.get_running_loop()
@@ -149,7 +156,25 @@ class SqliteBuffer:
                 f"требуется journal_mode={REQUIRED_JOURNAL_MODE}, synchronous={REQUIRED_SYNCHRONOUS} (FULL)"
             )
         conn.executescript(_SCHEMA)
+        self._shrink(conn)
         return conn
+
+    def _shrink(self, conn: sqlite3.Connection) -> None:
+        """At start: a file that is mostly free pages (the purge frees pages, the file does not shrink) is
+        rebuilt (VACUUM keeps every row, waiting ones too) - nothing else touches the buffer yet."""
+        pages, free, size = (int(conn.execute(f"PRAGMA {p}").fetchone()[0])
+                             for p in ("page_count", "freelist_count", "page_size"))
+        if pages == 0 or free / pages < SHRINK_FREE_RATIO or pages * size < SHRINK_MIN_BYTES:
+            return
+        began = time.monotonic()
+        try:
+            conn.execute("VACUUM")
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error:
+            log.exception("sqlite buffer: the rebuild of the file failed, it stays as it is")
+            return
+        log.info("sqlite buffer: file rebuilt, %d MB -> %d MB in %.0f s", pages * size // 1048576,
+                 int(conn.execute("PRAGMA page_count").fetchone()[0]) * size // 1048576, time.monotonic() - began)
 
     def _resolve(self, fut: asyncio.Future[Any], value: Any = None, exc: BaseException | None = None) -> None:
         def _set() -> None:
@@ -223,15 +248,18 @@ class SqliteBuffer:
         size = self._size()
         pending = 0
         if size >= self._soft:
-            # The file does not shrink on purge: only a real backlog counts against the limit.
+            # The file does not shrink on purge: only a real backlog counts against the limit, and a backlog is more
+            # than the few events that wait for the next batch of the Uploader (D-OBX-13: with a big file every live
+            # message made the level flap, 1400 alerts in an hour).
             pending = int(conn.execute("SELECT count(*) FROM events WHERE uploaded_at IS NULL").fetchone()[0])
-        level = "ok"
-        if pending:
-            level = "hard" if size >= self._hard else "soft"
+        # Hysteresis: enter at BACKLOG_ENTER waiting events, leave when fewer than BACKLOG_LEAVE are left.
+        backlog = pending >= BACKLOG_ENTER or (self.level != "ok" and pending >= BACKLOG_LEAVE)
+        level = ("hard" if size >= self._hard else "soft") if backlog else "ok"
+        self.pending_seen = pending
         if level != self.level:
             self.level = level
             if self.on_level and self._loop:
-                self._loop.call_soon_threadsafe(self.on_level, level, size)
+                self._loop.call_soon_threadsafe(self.on_level, level, size, pending)
 
     def _append(self, conn: sqlite3.Connection, ops: list[_Op]) -> None:
         self._update_level(conn)

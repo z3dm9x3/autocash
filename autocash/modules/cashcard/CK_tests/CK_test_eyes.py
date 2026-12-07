@@ -1,0 +1,80 @@
+"""CK: 👀 of a pool account on a request card -> the group sup; taken back -> deleted (D-CK-6)."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any
+
+from autocash.modules.cashcard.CK_tests.CK_test_cashcard import SUP, card_of, ck_app, deleted
+from tests.conftest import ACCOUNT, AppFactory
+from tests.fake_telegram.server import FakeTelegram
+from tests.helpers import wait_for
+
+DOP = -1001000000601
+WW = -1001000000602
+BOT = 7185799444
+EYES: dict[int, tuple[str, ...]] = {ACCOUNT: ("👀",)}
+NONE: dict[int, tuple[str, ...]] = {ACCOUNT: ()}
+
+
+async def test_eyes_on_a_deposit_make_one_card_and_off_from_all_cards_delete_it(
+        app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any]) -> None:
+    app = await ck_app(app_factory, fake, config)
+    fake.add_chat(DOP, "supergroup", "Kassa DOP", members=(ACCOUNT,))
+    triangle = fake.post(DOP, BOT, "[ДЕПОЗИТ ТРЕУГОЛЬНИК] 1537000")
+    receipt = fake.post(DOP, BOT, "[ДЕПОЗИТ] 1537000 чек")
+    pool = app.db.pool
+    await pool.execute("INSERT INTO orders_deposits (deposit_id, chat_id, status, amount, mel_id, tg_id, method) "
+                       "VALUES (1537000, $1, 'receipt', 2500, '1881400183', 8955323130, 'Pulpy')", DOP)
+    for msg, kind in ((triangle, "request"), (receipt, "receipt")):
+        await pool.execute(
+            "INSERT INTO orders_deposit_messages (chat_id, msg_id, deposit_id, kind, message_date, fields, source) "
+            "VALUES ($1, $2, 1537000, $3, $4, '{}', 'test')", DOP, msg.id_for(ACCOUNT), kind, datetime.now(UTC))
+
+    fake.set_reactions(triangle, 1, EYES)
+    await wait_for(lambda: card_of(fake, SUP, 1537000) is not None, timeout=30, what="the card in sup")
+    card_msg, text = card_of(fake, SUP, 1537000) or (0, "")
+    assert "MelID: 1881400183" in text and "Касса: Pulpy" in text and "Сумма: 2500" in text
+    fake.set_reactions(receipt, 1, EYES)  # the same deposit: no second card
+    fake.set_reactions(triangle, 1, NONE)  # the receipt still has 👀: the card stays
+    await app.idle()
+    assert sum(1 for _, c, t, _ in fake.sent if c == SUP and "Заявка: 1537000" in t) == 1
+    assert not deleted(fake, SUP, card_msg)
+    assert await pool.fetchval("SELECT count(*) FROM ck_eyes_marks") == 1
+
+    fake.set_reactions(receipt, 0, NONE)
+    await wait_for(lambda: deleted(fake, SUP, card_msg), timeout=30, what="the card deleted")
+    row = await pool.fetchrow("SELECT removed_at, closed_at FROM ck_cards WHERE deposit_id = 1537000")
+    assert row["removed_at"] is not None and row["closed_at"] is not None
+
+    fake.set_reactions(receipt, 1, EYES)  # 👀 again: the card comes back as a new message
+    await wait_for(lambda: sum(1 for _, c, t, _ in fake.sent if c == SUP and "Заявка: 1537000" in t) == 2,
+                   timeout=30, what="the card again")
+
+
+async def test_eyes_on_a_withdrawal_forward_it_and_off_delete_the_forward(
+        app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any]) -> None:
+    app = await ck_app(app_factory, fake, config)
+    fake.add_chat(WW, "supergroup", "Kassa WW", members=(ACCOUNT,))
+    card = fake.post(WW, BOT, "[ВЫВОД] Aa11")
+    await app.db.pool.execute(
+        "INSERT INTO orders_withdrawals (chat_id, msg_id, code, message_date, fields, source) "
+        "VALUES ($1, $2, 'Aa11', now(), '{}', 'test')", WW, card.id_for(ACCOUNT))
+    fake.set_reactions(card, 1, EYES)
+    await wait_for(lambda: any(c == SUP and src == WW for _, c, src, _, _ in fake.forwards), timeout=30,
+                   what="the forward into sup")
+    new_id = next(n for _, c, src, _, n in fake.forwards if c == SUP and src == WW)
+    fake.set_reactions(card, 0, NONE)
+    await wait_for(lambda: deleted(fake, SUP, new_id), timeout=30, what="the forward deleted")
+
+
+async def test_other_reactions_and_unknown_messages_do_nothing(
+        app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any]) -> None:
+    app = await ck_app(app_factory, fake, config)
+    fake.add_chat(DOP, "supergroup", "Kassa DOP", members=(ACCOUNT,))
+    msg = fake.post(DOP, BOT, "просто сообщение")
+    fake.set_reactions(msg, 1, EYES)  # not a request card
+    fake.set_reactions(msg, 1, {ACCOUNT: ("👍",)})
+    await app.idle()
+    assert await app.db.pool.fetchval("SELECT count(*) FROM ck_eyes") == 0
+    assert not [t for _, c, t, _ in fake.sent if c == SUP and "Заявка" in t]

@@ -1,7 +1,7 @@
 # OBX — Outbox
 
 Единственный компонент, который пишет в Telegram. Модули создают задачи (`OBX_tasks.py`), Outbox их отправляет по своим правилам.
-Решения: `knowledge/decisions.md`, D-OBX-1…D-OBX-8. Outbox — часть ядра (`autocash/core/outbox/`): от него зависят аварийный канал и гарантии после сбоев.
+Решения: `knowledge/decisions.md`, D-OBX-1…D-OBX-10. Outbox — часть ядра (`autocash/core/outbox/`): от него зависят аварийный канал и гарантии после сбоев.
 
 ## Как модуль отправляет
 
@@ -68,13 +68,23 @@
 | `send` + `pin_after_send` | после отправки создаётся задача `pin` на отправленное сообщение, привязанная к тому же аккаунту |
 | `delete` | удалить `target_msg_id` у всех (D-OBX-8) |
 | `send` + `delete_after_s` | после отправки создаётся задача `delete` отправленного сообщения: не раньше чем через `delete_after_s`, первым пробует отправивший аккаунт |
-| `forward` | переслать `fwd_msg_id` из `fwd_chat_id` в `chat_id`; доставка и подтверждение как у `send` (D-CB-2). С `reply_to` копия — ответ на это сообщение `chat_id` (D-OBX-9) |
+| `forward` | переслать `fwd_msg_id` из `fwd_chat_id` в `chat_id`; доставка и подтверждение как у `send` (D-CB-2). С `reply_to` копия — ответ на это сообщение `chat_id` (D-OBX-9). Аккаунт не в группе сообщения — через bufferbox (ниже, D-OBX-10) |
 | `react` | реакция `text` (одно эмодзи) на сообщение `target_msg_id` в `chat_id`; это запись, идёт в лимит записей аккаунта, как `pin` (D-OBX-9) |
 | `edit` | заменить текст своего сообщения `target_msg_id`; только привязанный аккаунт-отправитель; `MESSAGE_NOT_MODIFIED` — успех; с `delete_after_s` — затем удаление (D-CB-2). С `entities` — форматирование как есть, как у `send` (D-FC-4) |
 | `edit` + `may_resend` | перевыпуск (D-FC-3): если отправитель не может править дольше `outbox.edit_resend_after_s` (120 с; пауза FloodWait, аккаунт потерян или ограничен) или сообщения больше нет, текст уходит **новым сообщением** с другого аккаунта чата, старое удаляется (сначала отправителем). Задача завершается с новым сообщением: `delivered_msg_id` и `account_id`. С `pin_after_send` новое сообщение закрепляется (D-FC-6). Решает Outbox, модуль только читает результат |
 | `send` + `entities` | текст `text` уходит с этим форматированием как есть (entities Telegram), без markdown: кастомные эмодзи и ссылки сохраняются (D-CBC-3) |
 | `send` + `media_chat_id` / `media_msg_id` | картинка или файл сообщения `media_msg_id` чата `media_chat_id` уходит с `text` подписью; аккаунт перечитывает это сообщение и отправляет медиа по свежему file reference, задача привязана к аккаунту, который его видит (D-CBC-5) |
+| приоритет карточек `alert.*` | 8: ниже ответов игрокам (5), выше `read` (10); поток карточек в `logs` не задерживает ответы игрокам (D-OBX-13) |
+| `send` + `file_name` / `file_text` | текстовый документ `file_name` с содержимым `file_text` (UTF-8), `text` — подпись (до 1024 знаков); только простая отправка, без `entities` и медиа. Задача хранит содержимое, поэтому переживает перезапуск; `random_id` остаётся нашим (низкоуровневый `SendMedia`). Миграция `022_outbox_file.sql`, `/history` (D-SS-13) |
 | `send` / `forward` + `chain` | цепочка: после доставки следующий шаг становится задачей того же аккаунта в тот же чат, `reply_prev` — ответом на доставленное; неудача шага обрывает цепочку (D-CB-2, `chain_step` / `next_step`) |
+
+**Пересылка через bufferbox (D-OBX-10, `OBX_bufferbox.py`).** Только когда аккаунт пересылки (аккаунт диалога или названный модулем) не состоит в группе X пересылаемого сообщения, а группа с ролью `bufferbox` есть у него и у другого аккаунта, который состоит в X:
+1. аккаунт 2 (из X и bufferbox, наименее загруженный) пересылает сообщение в bufferbox — задача `obx.bufferbox`; сама задача ждёт со статусом `waiting` / `BUFFER_RELAY`;
+2. копия доставлена — задача берёт её (`fwd_*` указывают на копию в bufferbox, `relay_src_*` хранят исходное сообщение);
+3. аккаунт 1 ставит на копию реакцию 🕊 (`outbox.bufferbox_reaction`; неудача реакции пересылку не останавливает) и пересылает копию получателю — с ответом и цепочкой задачи;
+4. после подтверждения доставки копия удаляется задачей `obx.bufferbox.delete` с самым низким приоритетом `outbox.bufferbox_delete_priority` = 10 (меньше — раньше; первым пробует аккаунт 1, свою копию удалит аккаунт 2).
+
+Копию сделать не удалось — пересылка `not_delivered` с причиной `BUFFER_RELAY_FAILED`. Нет bufferbox или второго аккаунта — пересылка идёт как обычно. Обычная пересылка (аккаунт в группе) через bufferbox не идёт никогда. Модуль заранее проверяет достижимость: `OBX_bufferbox.reachable(аккаунт, группа, services.chats(), directory.group_role)`.
 
 **Удаление (D-OBX-8).**
 - Сначала пробует `prefer_account` (обычно аккаунт, который отправил или принял сообщение), затем каждый другой аккаунт пула в этом чате, наименее загруженный первым.
@@ -126,5 +136,6 @@
 | `OBX_express.py` | экспресс-полоса (D-QK-2) |
 | `OBX_router.py` | OBX_Router (записи и чтения) |
 | `OBX_fuse.py` | предохранитель: FloodWait — лимиты вдвое до ручного сброса |
+| `OBX_bufferbox.py` | пересылка через bufferbox: выбор группы и второго аккаунта, проверка для модулей |
 
-Миграции: `autocash/core/storage/migrations/003_tasks.sql`, `011_outbox.sql`, `013_outbox_delete.sql`, `015_outbox_chain.sql`, `016_outbox_react.sql`, `017_outbox_media.sql`. Тесты: `tests/unit/test_outbox_rules.py`, `tests/acceptance/test_hard_reset.py`, `test_pool_failures.py` и другие.
+Миграции: `autocash/core/storage/migrations/003_tasks.sql`, `011_outbox.sql`, `013_outbox_delete.sql`, `015_outbox_chain.sql`, `016_outbox_react.sql`, `017_outbox_media.sql`, `019_outbox_bufferbox.sql` (`relay_*`). Тест bufferbox — `tests/acceptance/test_outbox_bufferbox.py`. Тесты: `tests/unit/test_outbox_rules.py`, `tests/acceptance/test_hard_reset.py`, `test_pool_failures.py` и другие.

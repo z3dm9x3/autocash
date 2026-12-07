@@ -1,6 +1,6 @@
 """SS: queue a scan from outside Telegram (SS_readme.md).
 
-    python -m autocash.modules.silent_seeker.SS_cli [--env-file F] scan [full]
+    python -m autocash.modules.silent_seeker.SS_cli [--env-file F] scan [full] [role ...]
     python -m autocash.modules.silent_seeker.SS_cli [--env-file F] status
 
 `scan` queues a run; the running Autocash starts it within 15 s exactly as `/ss scan` would (the same chats,
@@ -34,14 +34,24 @@ def _dsn(path: Path | None) -> str:
 async def run(args: argparse.Namespace) -> None:
     conn = await asyncpg.connect(_dsn(args.env_file))
     try:
+        if args.cmd == "get":
+            get_id = await conn.fetchval("INSERT INTO ss_gets (chat_id, ext, dir, days) VALUES ($1, $2, $3, $4) "
+                                         "RETURNING id", args.chat, args.ext, str(args.dir), args.days)
+            print(f"SS: get #{get_id} queued; the running Autocash saves the files within a minute")
+            return
+        if args.cmd == "getstatus":
+            for r in await conn.fetch("SELECT id, chat_id, ext, state, result FROM ss_gets ORDER BY id DESC LIMIT 5"):
+                print(f"#{r['id']} {r['chat_id']} *{r['ext']} {r['state']}: {r['result'] or ''}")
+            return
         if args.cmd == "scan":
             busy = await conn.fetchrow("SELECT run_id, state FROM ss_runs WHERE state IN ('queued', 'running') "
                                        "ORDER BY run_id LIMIT 1")
             if busy is not None:
                 print(f"SS: run #{busy['run_id']} is {busy['state']} already")
                 return
-            run_id = await conn.fetchval("INSERT INTO ss_runs (state, mode) VALUES ('queued', $1) RETURNING run_id",
-                                         "full" if args.full == "full" else "resume")
+            run_id = await conn.fetchval("INSERT INTO ss_runs (state, mode, roles) VALUES ('queued', $1, $2) "
+                                         "RETURNING run_id", "full" if args.full == "full" else "resume",
+                                         args.roles or None)
             print(f"SS: run #{run_id} queued; the running Autocash starts it within 15 s")
             return
         row = await conn.fetchrow("SELECT * FROM ss_runs ORDER BY run_id DESC LIMIT 1")
@@ -64,7 +74,14 @@ def main() -> None:
     sub = parser.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("scan", help="queue a scan (as /ss scan)")
     s.add_argument("full", nargs="?", choices=["full"], help="read the whole history again")
+    s.add_argument("roles", nargs="*", help="only the groups of these roles (dop, ww), as /ss scan dop")
     sub.add_parser("status", help="the last run")
+    g = sub.add_parser("get", help="save the files of a chat (by the end of the name) to a folder (D-SS-12)")
+    g.add_argument("chat", type=int, help="the chat id, e.g. -1004438114716")
+    g.add_argument("ext", help="the end of the file name, e.g. .html")
+    g.add_argument("dir", type=Path, help="the folder to save to")
+    g.add_argument("--days", type=float, default=60.0, help="how far back the history is read")
+    sub.add_parser("getstatus", help="the last gets")
     asyncio.run(run(parser.parse_args()))
 
 

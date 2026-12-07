@@ -189,3 +189,17 @@ async def test_a_database_of_the_first_release_keeps_its_players_under_the_new_n
         assert await pool.fetchval("SELECT count(*) FROM players_links") == 2
     finally:
         await pool.close()
+
+
+async def test_cut_melids_are_disabled_at_once_and_the_glued_player_falls_apart(pool: asyncpg.Pool) -> None:
+    """D-ORDERS-15: the cut MelID «1» glued strangers; disabling its links splits them back, once per player."""
+    for tg, mel in ((1, "1296891213"), (2, "1555000111"), (3, "1777000222"), (2, "155500011")):
+        await players_store.add_link(pool, tg, mel, source="test")
+    for tg in (1, 2, 3):
+        await players_store.add_link(pool, tg, "1", source="test")
+    assert len(await groups(pool)) == 1
+    ids = [r[0] for r in await pool.fetch("SELECT link_id FROM players_links WHERE mel_id = '1'")]
+    assert await players_store.disable_many(pool, ids, author="test", why="cut") == 3
+    assert await groups(pool) == [["mel:1296891213", "tg:1"], ["mel:155500011", "mel:1555000111", "tg:2"],
+                                  ["mel:1777000222", "tg:3"]]
+    assert await players_store.disable_many(pool, ids, author="test", why="cut") == 0

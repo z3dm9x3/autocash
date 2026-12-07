@@ -16,6 +16,7 @@ from typing import Any
 import asyncpg
 
 from autocash.actions.entities import expire_states, shutdown_executor
+from autocash.core import logcard
 from autocash.core.alerts import Alerts
 from autocash.core.backfill import Backfill
 from autocash.core.buffer.sqlite_buffer import BufferPragmaError, SqliteBuffer
@@ -44,6 +45,8 @@ from autocash.modules.api import Module, Services
 from autocash.web.server import WebAdmin
 
 log = logging.getLogger(__name__)
+
+BUFFER_ALERT_EVERY_S = 1800.0  # the warning "the buffer is close to the limit" at most this often (D-OBX-13)
 
 
 async def reextract(db: Database, manifest: CompiledManifest, *, batch: int = 200) -> int:
@@ -142,11 +145,15 @@ class App:
         self.started_at = 0.0
         self.ready_at: float | None = None  # NFT-17: time to full readiness
         self.ready = asyncio.Event()
+        # Set by the runner (cli/run.py): /rac ends the process through it; the watchdog starts it again.
+        self.request_restart: Any = None
 
         self.store.on_error = self.alerts.logs
         self.store.subscribe(self._on_config_change)
         self.db.on_change = self._on_db_change
         self.buffer.on_level = self._on_buffer_level
+        self._buffer_alarm_at = float("-inf")  # monotonic time of the last warning about the buffer
+        self._buffer_alarmed = False
 
     # ---- lifecycle -----------------------------------------------------------------------
     async def start(self) -> None:
@@ -269,8 +276,11 @@ class App:
                              self._dialog_history, self.protocols.wake, self._create_outbound,
                              self._read_dialog,
                              self._express if module.express_path or module.draft_path else None,
-                             read_history=self._read_history, chats=self._chats, resolve=self._resolve,
-                             accounts=self._active_accounts, usernames=self._usernames))
+                             read_history=self._read_history, deliver_history=self._deliver_history,
+                             download=self._download,
+                             chats=self._chats, resolve=self._resolve,
+                             accounts=self._active_accounts, usernames=self._usernames,
+                             read_messages=self._read_messages))
         if module.reaction_path:
             self.gateway.reaction_hooks.append(module.reaction)
         if module.express_path:
@@ -278,7 +288,9 @@ class App:
         if module.draft_path:
             self.gateway.draft_hooks.append(module.draft)
         self.gateway.any_chat_commands.update(module.commands_any_chat)
+        self.gateway.all_commands.update(module.commands)
         self.gateway.logs_chat_commands.update(module.commands_logs_chat)
+        self.gateway.logs_chat_replies = self.gateway.logs_chat_replies or module.logs_chat_replies
         resolver = module.trace_resolver()
         if resolver is not None:
             self.commands.resolvers.append(resolver)
@@ -355,6 +367,30 @@ class App:
         return await acc.limiter.call(BACKFILL, "getHistory", partial(
             acc.client.get_history, chat_id, after_id, datetime(2013, 8, 1, tzinfo=UTC), limit))
 
+    async def _read_messages(self, account_id: int, chat_id: int, ids: list[int]) -> list[RawEvent]:
+        """Messages by number through the limiter of the account, as a read (FC reactions, D-FC-9)."""
+        acc = self.pool.accounts.get(account_id)
+        if acc is None:
+            raise TelegramError("ACCOUNT_GONE", f"account {account_id} is not in the pool")
+        return await acc.limiter.call(READ, "getMessages", partial(acc.client.get_messages, chat_id, ids))
+
+    async def _download(self, account_id: int, chat_id: int, msg_id: int, path: str, *,
+                        urgent: bool = False) -> str | None:
+        """The file of a message saved to `path` through the limiter of the account: background (D-SS-12), or a
+        read for a dialog waiting for the answer (`urgent`: the receipt of a player, D-AS-26)."""
+        acc = self.pool.accounts.get(account_id)
+        if acc is None:
+            raise TelegramError("ACCOUNT_GONE", f"account {account_id} is not in the pool")
+        return await acc.limiter.call(READ if urgent else BACKFILL, "download",
+                                      partial(acc.client.download_media, chat_id, msg_id, path))
+
+    async def _deliver_history(self, account_id: int, events: list[RawEvent]) -> None:
+        """Events of a history page go the way of the live updates, oldest first (source backfill, D-SS-11)."""
+        acc = self.pool.accounts.get(account_id)
+        if acc is None:
+            raise TelegramError("ACCOUNT_GONE", f"account {account_id} is not in the pool")
+        await self.pool.deliver(acc, sorted(events, key=lambda e: e.msg_id))
+
     async def _dialog_history(self, account_id: int, chat_id: int, before_msg_id: int) -> bool | None:
         """Did the private dialog have messages before this one? One getHistory (limit 1, the oldest
         message) through the limiter of the account; None when it can not be told (D-RM-11)."""
@@ -405,7 +441,8 @@ class App:
         self.writer.flush_interval = cfg.writer.flush_interval_ms / 1000
         self.writer.batch_max = cfg.writer.batch_max
         self._record_config(new)
-        self.alerts.logs(f"Конфигурация перезагружена: версия {new.version}")
+        self.alerts.logs(logcard.card("Ядро", "Конфигурация перезагружена", logcard.SUCCESS)
+                         .row("версия", logcard.Code(new.version)))
         if old.manifest.version != new.manifest.version and self.ready.is_set():
             self._spawn(self._reextract(new.manifest), "reextract")
 
@@ -430,18 +467,34 @@ class App:
     def _on_db_change(self, available: bool, detail: str) -> None:
         if available:
             if self.ready.is_set():
-                self.alerts.logs("PostgreSQL снова доступен, выгружаю накопленное")
+                self.alerts.logs(logcard.card("Ядро", "PostgreSQL снова доступен", logcard.SUCCESS)
+                                 .row("", "выгружаю накопленное из SQLite"))
         else:
-            self.alerts.alarm("PostgreSQL недоступен: приём продолжается в SQLite, обработка ждёт (DB_UNAVAILABLE)")
+            self.alerts.alarm(logcard.card("Ядро", "PostgreSQL недоступен", logcard.ERROR)
+                              .row("", "приём продолжается в SQLite, обработка ждёт")
+                              .row("код", logcard.Code("[DB_UNAVAILABLE]")))
 
-    def _on_buffer_level(self, level: str, size: int) -> None:
+    def _on_buffer_level(self, level: str, size: int, pending: int = 0) -> None:
+        """The level of the buffer changed (D-OBX-13): a backlog of the upload, not the size of the file. A warning
+        at most once in BUFFER_ALERT_EVERY_S; "back to normal" only after a warning that was sent."""
         mb = size // (1024 * 1024)
+        now = time.monotonic()
+        if level == "ok":
+            if self._buffer_alarmed:
+                self._buffer_alarmed = False
+                self.alerts.logs(logcard.card("Ядро", "Буфер SQLite вернулся в норму", logcard.SUCCESS)
+                                 .row("файл", f"{mb} МБ").row("ждут выгрузки", str(pending)))
+            return
+        if level == "soft" and now - self._buffer_alarm_at < BUFFER_ALERT_EVERY_S:
+            return
+        self._buffer_alarm_at, self._buffer_alarmed = now, True
         if level == "soft":
-            self.alerts.alarm(f"Буфер SQLite приближается к лимиту: {mb} МБ невыгруженного остатка")
-        elif level == "hard":
-            self.alerts.alarm(f"Буфер SQLite достиг лимита ({mb} МБ): принимаются только источники высшего приоритета")
+            self.alerts.alarm(logcard.card("Ядро", "Буфер SQLite приближается к лимиту", logcard.IMPORTANT)
+                              .row("файл", f"{mb} МБ").row("ждут выгрузки", str(pending)))
         else:
-            self.alerts.logs("Буфер SQLite вернулся в норму")
+            self.alerts.alarm(logcard.card("Ядро", "Буфер SQLite достиг лимита", logcard.ERROR)
+                              .row("файл", f"{mb} МБ").row("ждут выгрузки", str(pending))
+                              .row("", "принимаются только источники высшего приоритета"))
 
     # ---- periodic maintenance ------------------------------------------------------------------
     async def _maintenance(self) -> None:

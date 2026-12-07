@@ -115,7 +115,8 @@ class Services:
 
     db: Database
     reread: Callable[[int, list[int]], Awaitable[bool]]  # chat, message ids -> re-read through the pool
-    notify: Callable[[str], None]  # a message to the staff group `logs`
+    # A card (or a plain text) to the staff group `logs` (autocash.core.logcard, D-LOG-1); dedup_key= - once per key
+    notify: Callable[..., None]
     runtime: Callable[[], Any]  # the current configuration Runtime
     enqueue: Callable[[list[int]], None] = lambda ids: None  # hand outbound tasks written outside an event
     account_state: Callable[[int], str] = lambda account_id: "active"
@@ -135,6 +136,13 @@ class Services:
     # 0: from the very first message), oldest first; one getHistory through the limiter of the account at
     # the backfill priority. Raises FloodWait / TelegramError as is (Silent Seeker, D-SS-2).
     read_history: Callable[[int, int, int, int], Awaitable[list[RawEvent]]] | None = None
+    # (account, events of read_history) -> they go the way of the live updates (Gateway -> ... -> modules), marked
+    # source=backfill: stored in `messages`, external actions of modules are dropped (FT-8.8). /scan (D-SS-11).
+    deliver_history: Callable[[int, list[RawEvent]], Awaitable[None]] | None = None
+    # (account, chat, message, path) -> the file of the message saved there; a read through the limiter of that
+    # account at the background priority (SS get, D-SS-12).
+    # (account, chat, message, path, *, urgent=False) -> the saved path (D-SS-12; urgent - a read, D-AS-26)
+    download: Callable[..., Awaitable[str | None]] | None = None
     # chat -> (accounts of the pool in it, its title from the dialog lists or None): the membership map in memory.
     chats: Callable[[], dict[int, tuple[list[int], str | None]]] = lambda: {}
     # (account, @username) -> the marked id; one read through the limiter of that account, which keeps the
@@ -144,6 +152,9 @@ class Services:
     accounts: Callable[[], dict[int, str]] = lambda: {}
     # Every account of the pool (any state) -> its @username without @, lower case, where it has one (D-FC-1).
     usernames: Callable[[], dict[int, str]] = lambda: {}
+    # (account, chat, message ids) -> those messages (with `reactions` - how many they have now); one getMessages
+    # through the limiter of that account as a read. Raises FloodWait / TelegramError as is (FC, D-FC-9).
+    read_messages: Callable[[int, int, list[int]], Awaitable[list[RawEvent]]] | None = None
 
 
 TraceResolver = Callable[[str], Awaitable[list[str]]]
@@ -158,6 +169,9 @@ class Module(ABC):
     commands_any_chat: ClassVar[list[str]] = []
     # Commands accepted in the staff group `logs`, which is otherwise never read (FT-2.4, D-ORDERS-6).
     commands_logs_chat: ClassVar[list[str]] = []
+    # Replies of people in the group `logs` to its messages (D-ORDERS-13): they come untyped ("unknown"); the module
+    # subscribes to "unknown" and picks them in `wants`.
+    logs_chat_replies: ClassVar[bool] = False
     # Every message of private dialogs, whatever its type (also untyped): Role Manager (D-RM-11).
     private_dialogs: ClassVar[bool] = False
     # Protocols this module takes part in (D-RM-12); it gets them in `on_protocol`.

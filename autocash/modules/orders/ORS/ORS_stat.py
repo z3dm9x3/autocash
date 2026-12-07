@@ -1,0 +1,143 @@
+"""ORS: the statistics of the deposits of a kassa for a period - /ors and /stat (ORS_readme.md, D-ORDERS-18).
+
+One SQL over `orders_deposits` per selection (the kassa; the whole project for `global`), then the card of the
+kassa. The day is the MSK one; the date of a deposit is the time of its first request card (`created_at`), its kassa is
+the last one it was sent to (`chat_id`, after redirects).
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, time, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import asyncpg
+
+from autocash.modules.orders.ORS import ORS_args, ORS_text
+
+__all__ = ["Stats", "run"]
+
+MSK = ZoneInfo("Europe/Moscow")
+SOURCES = ("cashcard", "ts")  # where the appeals come from (`appeals_source` of the module config)
+CANDIDATES = 10  # kassas named in an answer to an ambiguous name
+
+# «has a check»: the check came (status receipt, rejected, success) - the rest has none.
+_FILTER = ("($1::timestamptz IS NULL OR d.created_at >= $1) AND ($2::timestamptz IS NULL OR d.created_at < $2) "
+           "AND ($3::bigint[] IS NULL OR d.chat_id = ANY($3))")
+STATS_SQL = f"""
+WITH d AS (
+    SELECT d.status, coalesce(d.receipt_amount, d.amount) AS amt,
+           (d.status IN ('success', 'rejected', 'receipt') OR d.receipt_at IS NOT NULL) AS has_check,
+           extract(epoch FROM d.final_at - d.receipt_at) AS check_s
+    FROM orders_deposits d WHERE {_FILTER}
+)
+SELECT count(*) AS total,
+       count(*) FILTER (WHERE status = 'success') AS ok,
+       count(*) FILTER (WHERE has_check) AS with_check,
+       count(*) FILTER (WHERE has_check AND status <> 'success') AS bad,
+       count(*) FILTER (WHERE NOT has_check) AS unpaid,
+       coalesce(sum(amt) FILTER (WHERE status = 'success'), 0)::float8 AS turnover,
+       (percentile_cont(0.5) WITHIN GROUP (ORDER BY amt) FILTER (WHERE status = 'success'))::float8 AS median_limit,
+       count(*) FILTER (WHERE status = 'success' AND amt < 2000) AS lt2000,
+       count(*) FILTER (WHERE status = 'success' AND amt < 1000) AS lt1000,
+       (percentile_cont(0.5) WITHIN GROUP (ORDER BY check_s)
+            FILTER (WHERE status = 'success' AND check_s >= 0))::float8 AS median_check_s
+FROM d
+"""
+# The appeals of support: a deposit that has a card in a group `sup` (Cashcard), once however many cards it has.
+APPEALS_CASHCARD_SQL = f"""
+SELECT count(DISTINCT c.deposit_id) FROM ck_cards c JOIN orders_deposits d ON d.deposit_id = c.deposit_id
+WHERE c.role = 'sup' AND {_FILTER}
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class Stats:
+    total: int
+    ok: int
+    with_check: int
+    bad: int
+    unpaid: int
+    turnover: float
+    median_limit: float | None
+    lt2000: int
+    lt1000: int
+    median_check_s: float | None
+    appeals: int | None  # None: the source is not there
+
+
+def _key(s: str) -> str:
+    return re.sub(r"[^0-9a-zа-я]", "", s.lower().replace("ё", "е"))
+
+
+async def find_kassa(db: Any, name: str) -> tuple[str, list[int]]:
+    """The kassa by its name (case, spaces and signs do not matter): its title and the groups (DOP, WW)."""
+    rows = await db.fetch("SELECT kassa, array_agg(chat_id) AS chats FROM orders_kassas "
+                          "WHERE kassa IS NOT NULL GROUP BY kassa ORDER BY kassa")
+    want = _key(name)
+    if not want:
+        raise ValueError("Имя кассы пустое.")
+    exact = [r for r in rows if _key(r["kassa"]) == want]
+    near = exact or [r for r in rows if want in _key(r["kassa"])]
+    if not near:
+        raise ValueError(f"Касса «{name}» не найдена.")
+    if len(near) > 1:
+        names = ", ".join(r["kassa"] for r in near[:CANDIDATES])
+        more = f" и ещё {len(near) - CANDIDATES}" if len(near) > CANDIDATES else ""
+        raise ValueError(f"«{name}» подходит нескольким кассам: {names}{more}. Уточните имя.")
+    return str(near[0]["kassa"]), [int(c) for c in near[0]["chats"]]
+
+
+def period(q: ORS_args.Query) -> tuple[datetime | None, datetime | None]:
+    """The period as moments: the MSK days from the start to the end of the last one."""
+    start = None if q.start is None else datetime.combine(q.start, time(0), MSK).astimezone(UTC)
+    end = None if q.end is None else datetime.combine(q.end + timedelta(days=1), time(0), MSK).astimezone(UTC)
+    return start, end
+
+
+async def appeals_cashcard(db: Any, args: tuple[Any, ...]) -> int | None:
+    if await db.fetchval("SELECT to_regclass('ck_cards') IS NULL"):
+        return None
+    return int(await db.fetchval(APPEALS_CASHCARD_SQL, *args))
+
+
+async def appeals_ts(db: Any, args: tuple[Any, ...]) -> int | None:
+    """Ready for the tickets of TS: the count by the current tickets comes when they work (ORS_readme.md)."""
+    raise ValueError("Источник обращений «ts» ещё не подключён: тикеты не заработали.")
+
+
+APPEALS = {"cashcard": appeals_cashcard, "ts": appeals_ts}
+
+
+async def stats(db: Any, args: tuple[Any, ...], source: str) -> Stats:
+    row = await db.fetchrow(STATS_SQL, *args)
+    appeals = await APPEALS[source](db, args)
+    return Stats(appeals=appeals, **dict(row))
+
+
+async def run(db: Any, words: list[str], today: date, source: str = "cashcard", timeout_ms: int = 30000) -> str:
+    """The card for the arguments of /ors and /stat; ValueError is the text of the answer to the person.
+
+    The reports pool cuts a statement at 1 s; the card reads the whole table of deposits, so its own transaction
+    gets `timeout_ms`.
+    """
+    if source not in APPEALS:
+        raise ValueError(f"appeals_source: «{source}» неизвестен ({', '.join(SOURCES)}).")
+    q = ORS_args.parse(words, today)
+    try:
+        async with db.acquire() as con, con.transaction(readonly=True):
+            await con.execute(f"SET LOCAL statement_timeout = {int(timeout_ms)}")
+            title, chats = (None, None) if q.kassa is None else await find_kassa(con, q.kassa)
+            start, end = period(q)
+            own = await stats(con, (start, end, chats), source)
+            world = await stats(con, (start, end, None), source) if q.world and chats is not None else None
+    except asyncpg.QueryCanceledError:
+        raise ValueError(f"Отчёт не уложился в {timeout_ms // 1000} с. Сузьте период.") from None
+    note = ""
+    if q.world and chats is None:
+        note = "global без кассы не нужен: это уже весь проект."
+    if q.start is not None and q.start > today:
+        note = (note + "\n" if note else "") + "Период ещё не наступил."
+    return ORS_text.card(title, q.start, q.end, own, world, note)

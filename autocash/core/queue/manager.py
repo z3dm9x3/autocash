@@ -20,7 +20,7 @@ from typing import Any
 
 import asyncpg
 
-from autocash.core import crashpoints
+from autocash.core import crashpoints, logcard
 from autocash.core.config.loader import ConfigStore
 from autocash.core.outbox.OBX_tasks import OutboundDraft, insert_outbound
 from autocash.core.record import MessageRecord
@@ -244,7 +244,7 @@ class QueueManager:
         db: Database,
         writer: BatchWriter,
         on_outbound: Callable[[list[int]], None],
-        notify_logs: Callable[[str], None],
+        notify_logs: Callable[..., None],
     ) -> None:
         self._store = store
         self._db = db
@@ -598,10 +598,9 @@ class QueueManager:
                 age = runner.mq.oldest_age()
                 if (runner.mq.size > cfg.warn_len or age > cfg.warn_lag_s) and time.monotonic() - runner.warned_at > 60:
                     runner.warned_at = time.monotonic()
-                    self._notify_logs(
-                        f"Модуль {name}: очередь {runner.mq.size}, задержка {age:.1f} с "
-                        f"(пороги {cfg.warn_len} / {cfg.warn_lag_s} с)"
-                    )
+                    self._notify_logs(logcard.card("Ядро", f"Очередь модуля растёт — {name}", logcard.NOTICE)
+                                      .row("очередь", f"{runner.mq.size} (порог {cfg.warn_len})")
+                                      .row("задержка", f"{age:.1f} с (порог {cfg.warn_lag_s} с)"))
 
     def _save_mark(self, name: str, mark: int) -> None:
         async def write(conn: asyncpg.Connection) -> None:

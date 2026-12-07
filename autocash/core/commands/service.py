@@ -21,8 +21,10 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 import asyncpg
 
+from autocash.core import logcard
 from autocash.core.commands import render
 from autocash.core.commands.rights import can_run, deny
+from autocash.core.directory import COMMAND_ROLE
 from autocash.core.outbox.OBX_tasks import OutboundDraft, insert_outbound
 from autocash.core.trace.codes import Reason, Status
 from autocash.core.trace.monitor import STAGE_TITLES
@@ -34,8 +36,10 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 COMMANDS = ("trace", "stuck", "retry", "cancel", "queue", "accounts", "coverage", "status", "reload", "metrics",
-            "backfill", "obx")
+            "backfill", "obx", "rac")
 TECH_ONLY = {"obx": "tech"}  # commands that work only in a group with this role (D-OBX-7)
+RAC_DENIED_ROLES = {"dop", "polygon", "ww"}  # /rac: any group but these; not in private chats (bots included)
+RAC_DELAY_S = 5.0  # time for the reply to go out before the process ends
 EMERGENCY = ("status", "accounts")  # served without PostgreSQL (NFT-18)
 _LINK = re.compile(r"(?:https?://)?t\.me/c/(\d+)/(\d+)")
 _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -53,6 +57,8 @@ class SystemCommands(Module):
     name: ClassVar[str] = "system"
     subscriptions: ClassVar[list[str]] = ["command.*"]
     commands: ClassVar[list[str]] = list(COMMANDS)
+    commands_any_chat: ClassVar[list[str]] = ["rac"]  # also in groups that are not read
+    commands_logs_chat: ClassVar[list[str]] = ["rac"]
     concurrency: ClassVar[int] = 4
     timeout_s: ClassVar[float] = 10.0
 
@@ -66,7 +72,7 @@ class SystemCommands(Module):
     async def handle(self, event: Event, ctx: Context) -> None:
         rec = event.record
         name = str(rec.fields.get("command") or (rec.msg_type or "").removeprefix("command."))
-        if name not in COMMANDS or not event.external:
+        if name not in COMMANDS or rec.origin == "system":
             return  # another module's command, or our own message (rules fire for external senders only)
         args = [str(a) for a in rec.fields.get("args") or []]
         rt = self.app.store.current
@@ -77,9 +83,15 @@ class SystemCommands(Module):
         if self._emergency_answered.pop((rec.chat_id, rec.msg_id), None) is not None:
             return  # already answered through the emergency channel while PostgreSQL was down
         role = TECH_ONLY.get(name)
-        if role is not None and rt.group_role(rec.chat_id) != role:
+        if role is not None and rt.group_role(rec.chat_id) not in (role, COMMAND_ROLE):
             ctx.reply(f"Команда /{name} работает только в группе с ролью {role}.", rule=f"command.{name}",
                       kind="command_reply")
+            return
+        if name == "rac":
+            if rec.chat_id > 0 or rt.group_role(rec.chat_id) in RAC_DENIED_ROLES:
+                return  # not here: silently ignored
+            ctx.reply("Перезапуск Autocash…", rule="command.rac", kind="command_reply")
+            self._spawn(self._restart(f"пользователь {rec.sender_id}, чат {rec.chat_id}"))
             return
         if name in rt.config.commands.heavy:
             # A heavy report: confirm at once, deliver the result when it is ready (FT-12.6).
@@ -110,6 +122,15 @@ class SystemCommands(Module):
     async def _emergency_reply(self, chat_id: int, name: str) -> None:
         text = await self.status() if name == "status" else self.accounts()
         await self.app.outbox.direct_send(chat_id, render.clip(text + "\n(аварийный канал: PostgreSQL недоступен)"))
+
+    async def _restart(self, who: str) -> None:
+        await asyncio.sleep(RAC_DELAY_S)
+        if self.app.request_restart is None:
+            self.app.alerts.logs(logcard.card("Ядро", "Перезапуск не выполнен", logcard.FAIL)
+                                 .row("команда", logcard.Code("/rac"))
+                                 .row("причина", "процесс запущен не через cli.run"))
+            return
+        self.app.request_restart(who)
 
     def _spawn(self, coro: Any) -> None:
         task = asyncio.create_task(coro)
@@ -178,7 +199,9 @@ class SystemCommands(Module):
             if not accounts:
                 return "Сниженных лимитов нет: сбрасывать нечего."
             text = f"Лимиты восстановлены: {', '.join(str(a) for a in accounts)}; автор {author}"
-            self.app.alerts.logs(f"Outbox: {text}")
+            self.app.alerts.logs(logcard.card("Outbox", "Лимиты восстановлены", logcard.SUCCESS)
+                                 .row("аккаунты", ", ".join(str(a) for a in accounts))
+                                 .row("автор", logcard.User(author or 0)))
             return text
         cfg = self.app.store.current.config.outbox.antiflood
         lines = ["Лимиты аккаунтов (в минуту; после FloodWait — вдвое до /obx reset):"]

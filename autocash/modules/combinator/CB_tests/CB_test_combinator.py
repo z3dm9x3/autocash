@@ -110,7 +110,7 @@ async def test_mistakes_rights_and_the_db_stub(app_factory: AppFactory, fake: Fa
     assert first.startswith("CB: fwd без ссылки") and "«!answer»" in second
     assert third == "CB: fwd:db:42 — источник «база данных» пока не подключён"
     fake.post(TECH, PLAYER, CMD)  # not staff: nothing in the chat, the refusal goes to logs
-    await wait_for(lambda: any("команда /cb" in t for _, t in sent_by(fake, LOGS)), what="the refusal in logs")
+    await wait_for(lambda: any("команда: /cb" in t for _, t in sent_by(fake, LOGS)), what="the refusal in logs")
     await app.idle()
     assert len(status_texts(fake)) == 3 and await runs(app) == [] and bot_messages(fake) == []
     await wait_for(lambda: sum(m.deleted for m in fake.chats[TECH].messages if m.sender_id == ACCOUNT) == 3,

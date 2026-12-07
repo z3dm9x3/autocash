@@ -176,7 +176,7 @@ async def test_mistakes_rights_and_the_wrong_group(app_factory: AppFactory, fake
     await wait_for(lambda: any("только в группе с ролью cbc" in t for _, t in sent_by(fake, KASSA2)),
                    what="the wrong group")
     fake.post(GROUP, PLAYER, "/cbc addtext")  # not staff: nothing in the chat, the refusal goes to logs
-    await wait_for(lambda: any("команда /cbc" in t for _, t in sent_by(fake, LOGS)), what="the refusal in logs")
+    await wait_for(lambda: any("команда: /cbc" in t for _, t in sent_by(fake, LOGS)), what="the refusal in logs")
     await add_template(fake)
     other = -1002000000999
     fake.post(GROUP, ADMIN, f"/cbc {when()} 1")
@@ -257,7 +257,7 @@ async def test_templates_are_listed_shown_deleted_and_their_number_is_used_again
     fake.post(GROUP, ADMIN, "/cbc deltext 1")
     await wait_for(lambda: answer(fake, "CBC ✅ шаблон №1 удалён") is not None, what="deleted")
     assert await app.db.pool.fetchval("SELECT text_id FROM cbc.texts_deleted") == 1
-    assert any("шаблон №1 удалён" in t for _, t in sent_by(fake, LOGS))
+    assert any("Шаблон №1 удалён" in t for _, t in sent_by(fake, LOGS))
     await add_numbered(fake, "Новый первый nullink", 1)  # the free number 1 is used again
     await add_numbered(fake, "Третий nullink", 3)
     assert [r["id"] for r in await app.db.pool.fetch("SELECT id FROM cbc.texts ORDER BY id")] == [1, 2, 3]
@@ -591,3 +591,30 @@ async def test_a_run_waiting_for_the_answer_is_listed_and_can_be_taken_out(
     await wait_for(lambda: preview.deleted, what="the preview deleted")
     await wait_for(lambda: any("🚫 снято: /cbc del" in e[3] for e in fake.edits), what="the question edited")
     assert fake.chats[BOT].messages == []
+
+
+async def test_a_picture_that_a_watcher_needs_is_not_deleted(app_factory: AppFactory, fake: FakeTelegram,
+                                                             cfg: dict[str, Any]) -> None:
+    """D-CBC-14: a watcher reads the card of its picture at every post it takes; /cbc delpic keeps it until the
+    watcher is taken off."""
+    fake.add_chat(WATCHED, "channel", "watched", members=(ACCOUNT,))
+    fake.usernames["watchedch"] = WATCHED
+    app = await cbc_app(app_factory, fake, cfg, db=True)
+    await add_template(fake)
+    fake.post(GROUP, ADMIN, "/cbc addpic")
+    fake.post(GROUP, ADMIN, "", media_type="photo")
+    await wait_for(lambda: any("✅ изображение №1 сохранено" in t for t in reports(fake)), what="the picture")
+    fake.post(GROUP, ADMIN, '/cbc w @watchedch 1 1 now trg="x"')
+    await approve(fake)
+    await wait_for(lambda: app.db.pool.fetchval(
+        "SELECT count(*) = 1 FROM cbc.runs WHERE kind = 'watch' AND state = 'queued'"), what="watching")
+    [watcher] = await app.db.pool.fetch("SELECT id FROM cbc.runs WHERE kind = 'watch'")
+    fake.post(GROUP, ADMIN, "/cbc delpic 1")
+    await wait_for(lambda: answer(fake, f"CBC: изображение №1 нужно слежению #{watcher['id']}") is not None,
+                   what="the picture kept")
+    assert await app.db.pool.fetchval("SELECT count(*) = 1 FROM cbc.pics")
+    fake.post(GROUP, ADMIN, f"/cbc del {watcher['id']}")
+    await wait_for(lambda: answer(fake, f"CBC ✅ #{watcher['id']} снят") is not None, what="the watcher off")
+    fake.post(GROUP, ADMIN, "/cbc delpic 1")
+    await wait_for(lambda: answer(fake, "CBC ✅ изображение №1 удалено") is not None, what="the picture deleted")
+    assert await app.db.pool.fetchval("SELECT count(*) = 0 FROM cbc.pics")

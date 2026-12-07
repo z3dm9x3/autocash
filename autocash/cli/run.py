@@ -20,8 +20,11 @@ import contextlib
 import logging
 import os
 import signal
+import subprocess
+from functools import partial
 from pathlib import Path
 
+from autocash.core import logcard
 from autocash.core.app import App
 from autocash.core.config.loader import ConfigError
 from autocash.core.pool.sessions import SessionData
@@ -30,11 +33,16 @@ from autocash.core.telegram.api import TelegramClient
 from autocash.core.telegram.telethon_client import TelethonClient
 from autocash.modules.api import Module
 from autocash.modules.autosup.AS_module import AutosupModule
+from autocash.modules.autosup.AW.AW_module import AwayModule
+from autocash.modules.autosup.EW.EW_module import EndworkModule
+from autocash.modules.autosup_1_0.AS_module import Autosup10Module
+from autocash.modules.cashcard.CK_module import CashcardModule
 from autocash.modules.combinator.CB_module import CombinatorModule
 from autocash.modules.combinator.CBC.CBC_module import CBContentModule
 from autocash.modules.demo.module import DemoModule
 from autocash.modules.deposits.module import DepositsModule
 from autocash.modules.focus.FC_module import FocusModule
+from autocash.modules.index.IX_module import IndexModule
 from autocash.modules.orders.orders_module import OrdersModule
 from autocash.modules.players.players_module import PlayersModule
 from autocash.modules.quickcast2.QK2_module import QuickCast2Module
@@ -54,7 +62,9 @@ AVAILABLE: dict[str, type[Module]] = {"role_manager": RoleManagerModule, "autosu
                                       "reactions": ReactionsModule, "orders": OrdersModule,
                                       "quickkast": QuickKastModule, "quickcast2": QuickCast2Module,
                                       "silent_seeker": SilentSeekerModule, "combinator": CombinatorModule,
-                                      "cbc": CBContentModule, "focus": FocusModule}
+                                      "cbc": CBContentModule, "focus": FocusModule,
+                                      "index": IndexModule, "cashcard": CashcardModule, "away": AwayModule,
+                                      "endwork": EndworkModule, "autosup_1_0": Autosup10Module}
 
 
 def build_modules(app_config_modules: dict[str, object]) -> list[Module]:
@@ -64,6 +74,23 @@ def build_modules(app_config_modules: dict[str, object]) -> list[Module]:
 
 def client_from_session(data: SessionData) -> TelegramClient:
     return TelethonClient.from_string(data.session, data.api_id, data.api_hash, data.bot_token)
+
+
+RAC_MARK = "rac.mark"
+WATCH = ROOT / "deploy" / "windows" / "autocash-watch.ps1"
+
+
+def restart(stop: asyncio.Event, data: Path, who: str) -> None:
+    """/rac: a detached PowerShell waits for this process to end and runs the watchdog, which starts Autocash."""
+    (data / RAC_MARK).write_text(who, encoding="utf-8")
+    script = (f"Wait-Process -Id {os.getpid()},{os.getppid()} -Timeout 120 -ErrorAction SilentlyContinue; "
+              f"& '{WATCH}'")
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    subprocess.Popen(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                      "-WindowStyle", "Hidden", "-Command", script], cwd=ROOT, creationflags=flags,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    log.warning("/rac: restarting (%s)", who)
+    stop.set()
 
 
 async def run(config: Path, data: Path) -> int:
@@ -89,7 +116,16 @@ async def run(config: Path, data: Path) -> int:
         with contextlib.suppress(NotImplementedError):  # Windows has no loop signal handlers
             loop.add_signal_handler(sig, stop.set)
 
+    app.request_restart = partial(restart, stop, data)
     await app.start()
+    restarted = data / RAC_MARK
+    if restarted.exists():
+        with contextlib.suppress(OSError):
+            who = restarted.read_text(encoding="utf-8").strip()
+            restarted.unlink()
+            app.alerts.logs(logcard.card("Ядро", "Autocash перезапущен", logcard.RESTART)
+                            .row("команда", logcard.Code("/rac")).row("автор", who)
+                            .row("аккаунты", ", ".join(a.name for a in app.pool.live()) or "—"))
     log.info("intake is running, accounts in the pool: %d", len(app.pool.live()))
     try:
         await stop.wait()

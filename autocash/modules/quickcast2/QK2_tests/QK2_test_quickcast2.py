@@ -128,7 +128,7 @@ async def test_paused_account_leaves_the_draft(app_factory: AppFactory, fake: Fa
     [ev] = await events(app)
     assert (ev["status"], ev["reason"]) == ("refused", "FLOOD_WAIT")
     assert texts(fake, CLIENT) == [] and fake.drafts[(ACCOUNT, CLIENT)] == "зд\\"
-    assert any("[logs] QK2: черновик «зд\\»" in r.getMessage() for r in caplog.records)
+    assert any("[logs] [QK2] ❌ Черновик «зд\\»" in r.getMessage() for r in caplog.records)
 
 
 async def test_qk2_goes_first_through_a_slow_antiflood(app_factory: AppFactory, fake: FakeTelegram,

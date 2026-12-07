@@ -170,6 +170,44 @@ async def staff_links(pool: asyncpg.Pool, tg_ids: list[int], *, author: str) -> 
     return n
 
 
+async def unstaff_links(pool: asyncpg.Pool, tg_ids: list[int], *, author: str) -> int:
+    """Staff links of these TGIDs (cashiers of Polygon, D-RM-22) become active again and join their players.
+    A link made staff by hand (changed_by is a person) stays. Returns how many links changed."""
+    if not tg_ids:
+        return 0
+    rows = await pool.fetch(
+        "SELECT tg_id, mel_id FROM players_links WHERE state = 'staff' AND tg_id = ANY($1::bigint[]) "
+        "AND (changed_by IS NULL OR changed_by = $2)", tg_ids, author)
+    n = 0
+    for r in rows:
+        if await set_state(pool, int(r["tg_id"]), str(r["mel_id"]), "active", author=author) == "done":
+            n += 1
+    return n
+
+
+async def disable_many(pool: asyncpg.Pool, link_ids: list[int], *, author: str, why: str) -> int:
+    """Cut many active links at once (e.g. cut MelIDs, D-ORDERS-15): one journal row per link, then each player
+    that lost links is recomputed once. Returns how many links changed."""
+    async with pool.acquire() as conn, conn.transaction():
+        await _lock(conn)
+        rows = await conn.fetch(
+            "UPDATE players_links SET state = 'disabled', changed_by = $2 "
+            "WHERE link_id = ANY($1::bigint[]) AND state = 'active' RETURNING link_id, tg_id, mel_id", link_ids, author)
+        if not rows:
+            return 0
+        await conn.executemany(
+            "INSERT INTO players_journal (kind, link_id, data, author) VALUES ('state', $1, $2::jsonb, $3)",
+            [(int(r["link_id"]), json.dumps({"tg_id": int(r["tg_id"]), "mel_id": str(r["mel_id"]), "before": "active",
+                                             "after": "disabled", "why": why}), author) for r in rows])
+        players = await conn.fetch(
+            "SELECT DISTINCT n.player_id, min(r.link_id) AS link_id FROM players_nodes n "
+            "JOIN unnest($1::bigint[], $2::text[]) AS r(link_id, tg) ON n.kind = 'tg' AND n.value = r.tg "
+            "GROUP BY n.player_id", [int(r["link_id"]) for r in rows], [str(r["tg_id"]) for r in rows])
+        for p in players:
+            await _recompute(conn, int(p["player_id"]), int(p["link_id"]), author)
+        return len(rows)
+
+
 async def _recompute(conn: asyncpg.Connection, player_id: int, link_id: int, author: str | None) -> None:
     """Rebuild a player from its active links: parts that lost their connection become new players."""
     nodes = await conn.fetch("SELECT kind, value FROM players_nodes WHERE player_id = $1", player_id)

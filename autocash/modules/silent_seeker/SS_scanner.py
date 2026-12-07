@@ -20,10 +20,14 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
+from datetime import time as day_time
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
+from autocash.core import logcard
+from autocash.core.alerts import as_card
 from autocash.core.config.loader import bare_group_id
+from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.core.pool.state import CHAT_GONE
 from autocash.core.telegram.api import FloodWait, RawEvent, TelegramError
 from autocash.modules.orders.orders_live import media_name
@@ -37,6 +41,7 @@ log = logging.getLogger(__name__)
 MSK = ZoneInfo("Europe/Moscow")  # business time of the project
 
 SUPERGROUP_FLOOR = -1_000_000_000_000  # -100<id>: message ids are shared by every member account
+KASSA = ("dop", "ww")  # the roles whose cards go into orders; a chat of any other role is read as messages (D-SS-11)
 CARD_HEADS = ("[ДЕПОЗИТ", "[ВЫВОД]", "❌ Заявка #", "✅ Депозит принят")  # as orders_parse knows them
 MEMBERS_REFRESH_S = 300.0
 QUEUE_CHECK_S = 15.0  # a run queued by SS_cli is looked for this often (one light query)
@@ -57,6 +62,9 @@ class Job:
     # later, often on the next page (pages go from old to new). Kept in a file after every page and read back
     # after a restart (SS_memory, D-SS-8).
     recent: dict[int, tuple[int, int | None]] = field(default_factory=dict)
+    # Reading back (D-SS-10): the older stretch the check found; read until the date `stop_at` (the old border).
+    back: bool = False
+    stop_at: datetime | None = None
 
     @property
     def basic(self) -> bool:
@@ -64,9 +72,20 @@ class Job:
         return self.chat_id > SUPERGROUP_FLOOR
 
 
-def classify(title: str | None, role: str | None, cfg: SSConfig) -> str | None:
+def hhmm(text: str) -> day_time:
+    """"07:00" -> time(7, 0)."""
+    hours, minutes = text.split(":")
+    return day_time(int(hours), int(minutes))
+
+
+def classify(title: str | None, role: str | None, cfg: SSConfig, any_role: bool = False) -> str | None:
     """'dop' / 'ww' by the role of the group (Role Manager); a group with no role or the default "other" by its
-    title; any other role (tech, ...) is not a kassa. None: not scanned."""
+    title; any other role (tech, ...) is not a kassa: with `any_role` (/scan, D-SS-11) it is read as messages
+    under its own role, else not scanned. None: not scanned."""
+    if any_role and role not in (None, "other", "polygon", *KASSA):
+        return role
+    if role == "polygon":  # the groups of Polygon are dop groups (D-RM-22)
+        role = "dop"
     if role in ("dop", "ww"):
         return role if role in cfg.roles else None
     if role not in (None, "other"):
@@ -155,8 +174,18 @@ class Scanner:
         self.flood_at: dict[int, float] = {}
         self.started = 0.0
         self.queue_at = float("-inf")
+        self.kind = "scan"  # of the run: scan (forward) or back (the older stretches, D-SS-10)
+        self.roles: list[str] | None = None  # the run is limited to these roles (None: all)
 
     # ---- tempo -------------------------------------------------------------------------------------
+    def share(self, cfg: SSConfig, now: datetime | None = None) -> float:
+        """The part of the read limit this run takes: `share`; a reading back (started by the nightly check) takes it
+        until `back_night_until` (MSK) and `back_day_share` after it (customer, 2026-11-28)."""
+        if self.kind != "back":
+            return cfg.share
+        local = (now or datetime.now(MSK)).astimezone(MSK)
+        return cfg.share if local.time() < hhmm(cfg.back_night_until) else cfg.back_day_share
+
     def base_interval(self, cfg: SSConfig) -> float:
         """Seconds between two pages of one account: `share` of its standard read limit."""
         conf = self.module.svc.runtime().config
@@ -169,7 +198,7 @@ class Scanner:
             limits.append(af.reads_per_minute / 60.0)
         if not limits:
             return cfg.min_interval_s
-        return max(cfg.min_interval_s, 1.0 / (min(limits) * cfg.share))
+        return max(cfg.min_interval_s, 1.0 / (min(limits) * self.share(cfg)))
 
     def interval(self, account: int, cfg: SSConfig) -> float:
         now = time.monotonic()
@@ -180,17 +209,23 @@ class Scanner:
     # ---- the run -------------------------------------------------------------------------------------
     async def restore(self) -> None:
         """At start: a run that was going on before a restart goes on."""
-        self.run_id = await self.module.svc.db.pool.fetchval("SELECT run_id FROM ss_runs WHERE state = 'running'")
+        row = await self.module.svc.db.pool.fetchrow("SELECT run_id, kind, roles FROM ss_runs WHERE state = 'running'")
+        self.run_id = int(row["run_id"]) if row is not None else None
+        self.kind = row["kind"] if row is not None else "scan"
+        self.roles = list(row["roles"]) if row is not None and row["roles"] else None
         self.loaded = False
         if self.run_id is not None:
-            log.info("SS: run %s continues after the start", self.run_id)
+            log.info("SS: run %s (%s) continues after the start", self.run_id, self.kind)
 
-    async def discover(self, cfg: SSConfig) -> list[dict[str, Any]]:
-        """DOP and WW chats the pool is a member of: by the role of the group, else by the title."""
+    async def discover(self, cfg: SSConfig, any_role: bool = False,
+                       account: int | None = None) -> list[dict[str, Any]]:
+        """DOP and WW chats the pool is a member of: by the role of the group, else by the title; with `any_role` also
+        the chats of every other role but `other` (D-SS-11). `account`: only the chats this account is in.
+        `role` - how the chat is read (dop / ww: cards; else its group role: messages), `group_role` - of RM."""
         svc = self.module.svc
         pool = svc.db.pool
         directory = svc.runtime().directory
-        chats = {c: v for c, v in svc.chats().items() if c < 0 and v[0]}
+        chats = {c: v for c, v in svc.chats().items() if c < 0 and v[0] and (account is None or account in v[0])}
         # Titles the dialog lists did not give: as the intake saw them (sources), as Role Manager knows them.
         known = {int(r["chat_id"]): r["title"] for r in await pool.fetch(
             "SELECT chat_id, title FROM sources WHERE chat_id = ANY($1::bigint[]) AND title IS NOT NULL", list(chats))}
@@ -202,21 +237,33 @@ class Scanner:
         for chat_id in sorted(chats):
             bare = bare_group_id(chat_id)
             title = chats[chat_id][1] or known.get(chat_id) or groups.get(bare)
-            role = classify(title, directory.group_role(bare), cfg)
+            group_role = directory.group_role(bare)
+            role = classify(title, group_role, cfg, any_role)
             if role is not None:
-                out.append({"chat_id": chat_id, "title": title or "", "role": role})
+                out.append({"chat_id": chat_id, "title": title or "", "role": role, "group_role": group_role})
         return out
 
-    async def begin(self, cfg: SSConfig, author: int | None, full: bool,
-                    queued: int | None = None) -> tuple[int, list[dict[str, Any]]]:
-        """A new run over every DOP / WW chat (`queued`: the run queued by SS_cli becomes it); raises ValueError
-        when one is running already."""
+    async def begin(self, cfg: SSConfig, author: int | None, full: bool, queued: int | None = None,
+                    roles: list[str] | None = None, any_role: bool = False, chat: int | None = None,
+                    account: int | None = None) -> tuple[int, list[dict[str, Any]]]:
+        """A new run over every DOP / WW chat, or only over the chats of `roles` (`/ss scan dop`); `any_role`: the
+        chats of every role but `other` (/scan, D-SS-11); `chat`: this chat only; `account`: only the chats this
+        account is in. `queued`: the run queued by SS_cli becomes it. Raises ValueError when one is running already."""
         if self.run_id is not None:
             raise ValueError("SS: сканирование уже идёт. /ss — состояние, /ss stop — остановить.")
-        chats = await self.discover(cfg)
+        chats = await self.discover(cfg, any_role or chat is not None, account)
+        if roles:
+            chats = [c for c in chats if c["role"] in roles or c["group_role"] in roles]
+        if chat is not None:
+            chats = [c for c in chats if c["chat_id"] == chat]
+            if not chats:
+                raise ValueError("SS: эта группа не сканируется: у неё роль other (или нет роли), либо аккаунт "
+                                 "пула в ней не состоит.")
         if not chats:
-            raise ValueError("SS: не найдено ни одной группы DOP или WW, где состоят аккаунты пула "
-                             "(роль группы dop/ww или название по ss.dop_titles / ss.ww_titles).")
+            raise ValueError("SS: не найдено ни одной группы " + ("роли " + ", ".join(roles) if roles else
+                                                                  "с ролью (кроме other)" if any_role else "DOP или WW")
+                             + ", где состоят аккаунты пула (роль группы Role Manager или название по "
+                             "ss.dop_titles / ss.ww_titles).")
         ids = [c["chat_id"] for c in chats]
         pool = self.module.svc.db.pool
         async with pool.acquire() as conn, conn.transaction():
@@ -228,8 +275,8 @@ class Scanner:
                     raise ValueError(f"SS: запуск #{queued} больше не в очереди")
             else:
                 run_id = await conn.fetchval(
-                    "INSERT INTO ss_runs (mode, started_by, chats) VALUES ($1, $2, $3) RETURNING run_id",
-                    "full" if full else "resume", author, len(chats))
+                    "INSERT INTO ss_runs (mode, started_by, chats, roles) VALUES ($1, $2, $3, $4) RETURNING run_id",
+                    "full" if full else "resume", author, len(chats), roles or None)
             await conn.executemany(
                 "INSERT INTO ss_chats AS s (chat_id, title, role, run_id, state, started_at) "
                 "VALUES ($1, $2, $3, $4, 'wait', now()) "
@@ -237,7 +284,10 @@ class Scanner:
                 "role = EXCLUDED.role, run_id = EXCLUDED.run_id, state = 'wait', errors = 0, last_error = NULL, "
                 "done_at = NULL, started_at = now(), updated_at = now(), "
                 "last_msg_id = CASE WHEN $5 THEN 0 ELSE s.last_msg_id END, "
-                "account_id = CASE WHEN $5 THEN NULL ELSE s.account_id END",
+                "account_id = CASE WHEN $5 THEN NULL ELSE s.account_id END, "
+                "covered_from = CASE WHEN $5 THEN NULL ELSE s.covered_from END, "
+                "covered_to = CASE WHEN $5 THEN NULL ELSE s.covered_to END, "
+                "older_from = CASE WHEN $5 THEN NULL ELSE s.older_from END, back_msg_id = 0",
                 [(c["chat_id"], c["title"], c["role"], run_id, full) for c in chats])
             if not full:
                 # The final of a card comes by an edit later: cards still open of the last days are read again.
@@ -254,15 +304,54 @@ class Scanner:
         if full:
             SS_memory.drop(SS_memory.folder(cfg.memory_dir))  # the history is read anew: so is the memory
         self.run_id = run_id
+        self.kind = "scan"
+        self.roles = roles or None
         self.loaded = False
         self.started = time.monotonic()
         return run_id, chats
+
+    async def begin_back(self, cfg: SSConfig,
+                         author: int | None = None) -> tuple[int, list[dict[str, Any]], list[str]]:
+        """A run that reads the older stretches the check found (older_from): from the oldest message an account sees
+        up to the old border covered_from (D-SS-10). Returns the run, its chats and the titles of the chats left out:
+        in a BASIC group the message ids are the account's own, so what another account sees can not be written next
+        to what the first one read (the same id may be another message): those stay marked. Raises ValueError: a
+        run is going, or there is nothing to read."""
+        if self.run_id is not None:
+            raise ValueError("SS: сканирование уже идёт. /ss — состояние, /ss stop — остановить.")
+        pool = self.module.svc.db.pool
+        async with pool.acquire() as conn, conn.transaction():
+            chats, unsafe = [], []
+            for r in await conn.fetch("SELECT chat_id, title, role, account_id, older_account FROM ss_chats "
+                                      "WHERE older_from IS NOT NULL AND covered_from IS NOT NULL "
+                                      "ORDER BY role, chat_id"):
+                same = r["older_account"] == r["account_id"]
+                if int(r["chat_id"]) > SUPERGROUP_FLOOR and not same:
+                    unsafe.append(r["title"] or str(r["chat_id"]))
+                else:
+                    chats.append({"chat_id": int(r["chat_id"]), "title": r["title"] or "", "role": r["role"]})
+            if not chats:
+                raise ValueError("SS: нечего дочитывать: проверка границ не нашла сообщений старше прочитанного"
+                                 + (f"; в обычных группах ({', '.join(unsafe[:5])}) их видит другой аккаунт, а номера "
+                                    "сообщений там у каждого аккаунта свои — дочитывать небезопасно" if unsafe else ""))
+            run_id = await conn.fetchval("INSERT INTO ss_runs (kind, started_by, chats) VALUES ('back', $1, $2) "
+                                         "RETURNING run_id", author, len(chats))
+            await conn.execute("UPDATE ss_chats SET run_id = $1, state = 'wait', back_msg_id = 0, back_from = NULL, "
+                               "errors = 0, last_error = NULL, started_at = now(), updated_at = now() "
+                               "WHERE chat_id = ANY($2::bigint[])", run_id, [c["chat_id"] for c in chats])
+        self.run_id = run_id
+        self.kind = "back"
+        self.roles = None
+        self.loaded = False
+        self.started = time.monotonic()
+        return run_id, chats, unsafe
 
     async def stop(self) -> int | None:
         run_id = self.run_id
         await self.module.svc.db.pool.execute(
             "UPDATE ss_runs SET state = 'stopped', finished_at = now(), updated_at = now() WHERE state = 'running'")
         self.run_id = None
+        self.kind = "scan"
         self.jobs = {}
         self.loaded = False
         return run_id
@@ -272,14 +361,16 @@ class Scanner:
         rows = await pool.fetch("SELECT * FROM ss_chats WHERE run_id = $1 AND state IN ('wait', 'scan') "
                                 "ORDER BY role, chat_id", self.run_id)
         members = await self._members([int(r["chat_id"]) for r in rows])
-        self.jobs = {int(r["chat_id"]): Job(int(r["chat_id"]), r["title"] or "", r["role"], int(r["last_msg_id"]),
-                                            r["account_id"], members.get(int(r["chat_id"]), []))
-                     for r in rows}
-        # The memory of the DOP chats from before the restart (D-SS-8).
+        back = self.kind == "back"
+        self.jobs = {int(r["chat_id"]): Job(
+            int(r["chat_id"]), r["title"] or "", r["role"], int(r["back_msg_id"] if back else r["last_msg_id"]),
+            (r["older_account"] or r["account_id"]) if back else r["account_id"], members.get(int(r["chat_id"]), []),
+            back=back, stop_at=r["covered_from"] if back else None) for r in rows}
+        # The memory of the DOP chats from before the restart (D-SS-8); a reading back starts without it.
         base = SS_memory.folder(cfg.memory_dir)
         restored = 0
         for job in self.jobs.values():
-            if job.role == "dop" and job.last_msg_id > 0:
+            if job.role == "dop" and job.last_msg_id > 0 and not job.back:
                 job.recent = await asyncio.to_thread(SS_memory.load, base, job.chat_id, job.account_id, job.basic)
                 restored += bool(job.recent)
         if restored:
@@ -309,12 +400,13 @@ class Scanner:
             return
         self.queue_at = now
         pool = self.module.svc.db.pool
-        row = await pool.fetchrow("SELECT run_id, mode, started_by FROM ss_runs WHERE state = 'queued' "
+        row = await pool.fetchrow("SELECT run_id, mode, started_by, roles FROM ss_runs WHERE state = 'queued' "
                                   "ORDER BY run_id LIMIT 1")
         if row is None:
             return
         try:
-            run_id, chats = await self.begin(cfg, row["started_by"], row["mode"] == "full", queued=row["run_id"])
+            run_id, chats = await self.begin(cfg, row["started_by"], row["mode"] == "full", queued=row["run_id"],
+                                             roles=list(row["roles"]) if row["roles"] else None)
         except ValueError as exc:
             await pool.execute("UPDATE ss_runs SET state = 'stopped', last_error = $2, finished_at = now(), "
                                "updated_at = now() WHERE run_id = $1 AND state = 'queued'", row["run_id"], str(exc))
@@ -344,6 +436,12 @@ class Scanner:
             if job.retry_at > now:
                 continue
             reader = self._reader(job)
+            if reader is None and job.back:
+                # No account of the pool can read this older stretch now (the one that saw it is gone): it stays
+                # marked (older_from) for the next check or `/ss scan back`.
+                self.jobs.pop(job.chat_id, None)
+                log.warning("SS: no account to read back %s: left marked", job.title or job.chat_id)
+                break
             if reader is None or reader in picked or self.next_at.get(reader, 0.0) > now:
                 continue
             picked[reader] = job
@@ -370,17 +468,27 @@ class Scanner:
         finally:
             self.next_at[account] = max(self.next_at.get(account, 0.0), begun + self.interval(account, cfg))
         bots = set(cfg.bots)
-        cards = [card_row(e) for e in events if is_card(e, bots)]
+        dates = [e.date for e in events if e.date is not None]
+        d_from, d_to = (min(dates), max(dates)) if dates else (None, None)
+        kassa = job.role in KASSA
+        if not kassa and events:
+            # Not a kassa: every message goes the way of the live ones, as history (D-SS-11). Before the progress is
+            # stored: a restart reads the page again, the pipeline takes a repeat as a duplicate.
+            assert svc.deliver_history is not None, "the core does not give deliver_history"
+            await svc.deliver_history(account, events)
+        cards = [card_row(e) for e in events if is_card(e, bots)] if kassa else []
         issued = (issues(job, events, bots, tuple(cfg.requisite_heads), tuple(cfg.integration_heads))
                   if job.role == "dop" else [])
         last = max((e.msg_id for e in events), default=job.last_msg_id)
         done = not events  # an empty page: the newest message is behind (service messages are not returned)
+        if job.back and job.stop_at is not None and d_to is not None and d_to >= job.stop_at:
+            done = True  # the older stretch is read up to the old border (the page may reach over it: no harm)
         async with svc.db.pool.acquire() as conn, conn.transaction():
             await conn.execute(f"SET LOCAL statement_timeout = {int(cfg.statement_timeout_ms)}")
-            raw = await conn.fetchval("SELECT ss_apply_page($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9::jsonb)",
-                                      run_id, job.chat_id, account, last, len(events), done,
-                                      json.dumps(cards, ensure_ascii=False), json.dumps(senders(events, bots)),
-                                      json.dumps(issued))
+            raw = await conn.fetchval(
+                "SELECT ss_apply_page($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9::jsonb, $10, $11, $12)",
+                run_id, job.chat_id, account, last, len(events), done, json.dumps(cards, ensure_ascii=False),
+                json.dumps(senders(events, bots) if kassa else []), json.dumps(issued), d_from, d_to, job.back)
         res = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
         job.last_msg_id, job.account_id, job.errors = last, account, 0
         if res.get("cards"):
@@ -388,9 +496,11 @@ class Scanner:
         base = SS_memory.folder(cfg.memory_dir)
         if done:
             self.jobs.pop(job.chat_id, None)
-            log.info("SS: %s (%s) is read to the end", job.title or job.chat_id, job.role)
-            await asyncio.to_thread(SS_memory.drop, base, job.chat_id)
-        elif job.role == "dop" and events:
+            log.info("SS: %s (%s) is read %s", job.title or job.chat_id, job.role,
+                     "back to the old border" if job.back else "to the end")
+            if not job.back:
+                await asyncio.to_thread(SS_memory.drop, base, job.chat_id)
+        elif job.role == "dop" and events and not job.back:
             # After the page is committed: the memory never runs ahead of the stored progress (D-SS-8).
             try:
                 await asyncio.to_thread(SS_memory.save, base, job.chat_id, account, last, dict(job.recent))
@@ -423,6 +533,7 @@ class Scanner:
         svc = self.module.svc
         run_id = self.run_id
         self.run_id = None
+        self.kind = "scan"
         self.loaded = False
         row = await svc.db.pool.fetchrow(
             "UPDATE ss_runs SET state = 'done', finished_at = now(), updated_at = now() "
@@ -445,9 +556,17 @@ class Scanner:
                 log.exception("SS: the settle of the cards failed")
                 settled = f"; роли и пары не разнесены: {type(exc).__name__}"
         took = _duration(row["finished_at"] - row["started_at"]) if row["finished_at"] else "?"
-        svc.notify(f"SS: сканирование #{run_id} завершено за {took} — чатов {stats['done']}"
+        title = "дочитывание назад (старше прежней границы)" if row["kind"] == "back" else "сканирование"
+        if row["reply_chat"] is not None and svc.outbox is not None:
+            # /scan: the end is told to the command itself, by the account that got it (D-SS-11).
+            await svc.outbox(OutboundDraft(
+                chat_id=int(row["reply_chat"]), text=f"Сканирование завершено ({took})", rule="ss.scan.done",
+                kind="command_reply", reply_to=row["reply_msg"], via_account=row["reply_account"],
+                dedup_key=f"ss:scan-done:{run_id}"), "silent_seeker")
+        svc.notify(as_card(f"SS: {title} #{run_id} завершено за {took} — чатов {stats['done']}"
                    + (f" (с ошибкой {stats['failed']}: /ss)" if stats["failed"] else "")
-                   + f", сообщений {row['messages']}, карточек {row['cards']}, FloodWait {row['floods']}{settled}")
+                   + f", сообщений {row['messages']}, карточек {row['cards']}, FloodWait {row['floods']}{settled}",
+                           logcard.SUCCESS))
 
 
 def _duration(delta: Any) -> str:

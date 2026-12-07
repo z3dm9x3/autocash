@@ -102,12 +102,14 @@ class Runtime:
         return SourceRuntime(SourceCfg(chat_id=chat_id), directory.policy(OTHER), frozenset({OTHER}),
                              [], known=False)
 
-    def sender_role(self, src: SourceRuntime, sender_id: int | None, anonymous: bool) -> str:
+    def sender_role(self, src: SourceRuntime, sender_id: int | None, anonymous: bool, bot: bool = False) -> str:
         if anonymous or sender_id is None:
             return "chat"
         role = src.cfg.senders.get(sender_id) or self.config.defaults.senders.get(sender_id)
         if role:
             return role
+        if bot:
+            return "bot"  # Telegram says it is a bot (D-AS-12): never a person, whatever role it was given
         role = self.directory.users.get(sender_id)
         return role if role is not None else "user"
 

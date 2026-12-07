@@ -19,6 +19,7 @@ from typing import Any
 
 import asyncpg
 
+from autocash.core import logcard
 from autocash.core.storage.pg import Database
 from autocash.modules.api import Module
 
@@ -38,7 +39,7 @@ async def emit(conn: asyncpg.Connection, protocol: str, subject: int, data: dict
 
 
 class Protocols:
-    def __init__(self, db: Database, modules: Callable[[], Sequence[Module]], notify: Callable[[str], None],
+    def __init__(self, db: Database, modules: Callable[[], Sequence[Module]], notify: Callable[..., None],
                  enabled: Callable[[str], bool] = lambda name: True) -> None:
         self._db = db
         self._modules = modules
@@ -108,8 +109,9 @@ class Protocols:
                 log.exception("protocol %s for %s: module %s failed", protocol, subject, module.name)
                 if failed:
                     self.failed += 1
-                    self._notify(f"Протокол {protocol} для {subject}: модуль {module.name} не выполнил его "
-                                 f"за {attempts} попыток ({exc!r})")
+                    self._notify(logcard.card("Ядро", f"Протокол не выполнен — {protocol}", logcard.ERROR)
+                                 .row("модуль", module.name).row("объект", logcard.Code(subject))
+                                 .row("попыток", str(attempts)).row("ошибка", logcard.Code(repr(exc)[:300])))
                 return
             done.append(module.name)
         await self._db.pool.execute(

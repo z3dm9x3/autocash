@@ -21,8 +21,10 @@ import logging
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from autocash.core import logcard
+from autocash.core.alerts import as_card
 from autocash.core.config.loader import bare_group_id
-from autocash.core.directory import STAFF, USER
+from autocash.core.directory import CASHER_POLYGON, NOT_PLAYERS, POLYGON, USER, USERS
 from autocash.modules.players import players_store
 
 if TYPE_CHECKING:
@@ -98,10 +100,10 @@ async def _person(svc: Services, f: dict[str, Any], rec: MessageRecord, date: da
     if added is not None:
         directory.set_user(tg_id, USER)
     mel = str(f.get("mel_id") or "").strip()
-    if mel:
+    if mel and mel.strip("0"):  # «ID: 0» of a card made by the personnel is no account (D-ORDERS-15)
         kind = "ww" if f.get("kind") == "withdrawal" else "dep"
         await players_store.add_link(pool, tg_id, mel, source=f"cards:{kind}", ref=f"{rec.chat_id}:{rec.msg_id}",
-                                     staff=directory.user_role(tg_id) in STAFF, at=date)
+                                     staff=directory.user_role(tg_id) in NOT_PLAYERS, at=date)
 
 
 async def take_requisite(svc: Services, rec: MessageRecord, bots: set[int], integration: tuple[str, ...]) -> int:
@@ -131,19 +133,25 @@ async def take_requisite(svc: Services, rec: MessageRecord, bots: set[int], inte
 
 
 async def _cashier(svc: Services, tg_id: int, chat_id: int) -> None:
-    """casher for a person with no role or `user` and no PlayerID; a user with a PlayerID - only by hand."""
+    """casher for a person with no role or `user` and no PlayerID; a user with a PlayerID - only by hand.
+    In a group of Polygon: casher_polygon for a person who is not personnel, PlayerID or not (D-RM-22)."""
     pool = svc.db.pool
+    polygon = svc.runtime().group_role(chat_id) == POLYGON
+    role = CASHER_POLYGON if polygon else "casher"
     async with pool.acquire() as conn, conn.transaction():
         before = await conn.fetchval("SELECT role FROM rm_users WHERE tg_id = $1 FOR UPDATE", tg_id)
-        if before not in (None, USER):
+        if before is not None and before not in USERS:  # user_vip is the same as user (D-RM-20)
             return
-        if await conn.fetchval("SELECT 1 FROM players_links WHERE tg_id = $1 AND state = 'active' LIMIT 1", tg_id):
+        if not polygon and await conn.fetchval(
+                "SELECT 1 FROM players_links WHERE tg_id = $1 AND state = 'active' LIMIT 1", tg_id):
             return
         await conn.execute(
-            "INSERT INTO rm_users (tg_id, role, source) VALUES ($1, 'casher', 'requisites') "
-            "ON CONFLICT (tg_id) DO UPDATE SET role = 'casher', updated_at = now()", tg_id)
+            "INSERT INTO rm_users (tg_id, role, source) VALUES ($1, $2, 'requisites') "
+            "ON CONFLICT (tg_id) DO UPDATE SET role = $2, updated_at = now()", tg_id, role)
         await conn.execute("INSERT INTO rm_history (author, entity, tg_id, before, after) "
-                           "VALUES (NULL, 'user', $1, $2, 'casher')", tg_id, before)
+                           "VALUES (NULL, 'user', $1, $2, $3)", tg_id, before, role)
         kassa = await conn.fetchval("SELECT coalesce(kassa, title) FROM orders_kassas WHERE chat_id = $1", chat_id)
-    svc.runtime().directory.set_user(tg_id, "casher")
-    svc.notify(f"orders: кассир {tg_id} — выдал реквизит в кассе {kassa or chat_id}; роль {before or 'нет'} → casher")
+    svc.runtime().directory.set_user(tg_id, role)
+    svc.notify(as_card(
+        f"orders: кассир {tg_id} — выдал реквизит в кассе {kassa or chat_id}; роль {before or 'нет'} → {role}",
+                       logcard.INFO))

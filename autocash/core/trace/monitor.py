@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from autocash.core import logcard
 from autocash.core.config.loader import ConfigStore
 from autocash.core.storage.pg import Database, is_connection_error
 
@@ -178,7 +179,7 @@ class TraceMonitor:
         store: ConfigStore,
         db: Database,
         buffer_backlog: Callable[[], Awaitable[tuple[int, float, str | None]]],
-        alarm: Callable[[str], None],
+        alarm: Callable[..., None],
     ) -> None:
         self._store = store
         self._db = db
@@ -273,11 +274,15 @@ class TraceMonitor:
         for stage, count in counts.items():
             if count >= threshold and stage not in self._alarmed:
                 self._alarmed.add(stage)
-                reasons = ", ".join(f"{r or 'в работе'}: {n}" for r, n in snap.by_stage()[stage].items())
-                self._alarm(
-                    f"Массовое зависание на этапе «{stage}» ({STAGE_TITLES.get(stage, stage)}): "
-                    f"{count} задач дольше норматива {self.norm(stage):g} с ({reasons})"
-                )
+                reasons: list[logcard.Part] = []
+                for r, n in snap.by_stage()[stage].items():
+                    reasons += [", "] if reasons else []
+                    reasons += [logcard.Code(f"[{r}]") if r else "в работе", f" ×{n}"]
+                self._alarm(logcard.card("Ядро", f"Массовое зависание — {STAGE_TITLES.get(stage, stage)}",
+                                         logcard.ERROR)
+                            .row("этап", logcard.Code(stage))
+                            .row("задач", f"{count} (дольше {self.norm(stage):g} с)")
+                            .row("причины", *reasons))
         # The alarm repeats only after the stage has recovered (below half of the threshold).
         self._alarmed = {s for s in self._alarmed if counts.get(s, 0) >= max(threshold // 2, 1)}
 

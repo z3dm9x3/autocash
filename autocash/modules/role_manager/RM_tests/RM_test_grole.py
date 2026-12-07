@@ -54,8 +54,11 @@ async def test_tables_roles_and_the_seed(app_factory: AppFactory, fake: FakeTele
     app = await rm_app(app_factory, fake, cfg)
     roles = {(r["code"], r["scope"]) for r in await app.db.pool.fetch("SELECT code, scope FROM rm_roles")}
     # A player is no role: it is the PlayerID of the module players (D-RM-18).
-    assert {c for c, s in roles if s == "user"} == {"user", "casher", "support", "manager", "admin", "dev"}
-    assert {c for c, s in roles if s == "group"} == {"other", "tech", "dop", "ww", "cbc", "cbcdb", "focus"}
+    assert {c for c, s in roles if s == "user"} == {"user", "user_vip", "casher", "casher_polygon", "support",
+                                                       "manager", "admin", "dev"}
+    assert {c for c, s in roles if s == "group"} == {"other", "tech", "dop", "ww", "cbc", "cbcdb", "focus", "ts",
+                                                           "bufferbox", "index", "polygon", "sup",
+                                                           "failcheck", "wwlogs", "command", "asdebug"}
     users = {r["tg_id"]: r["role"] for r in await app.db.pool.fetch("SELECT tg_id, role FROM rm_users")}
     assert users == {ADMIN: "admin", DEV: "dev", MANAGER: "manager"}
     rights = await app.db.pool.fetch("SELECT role, command FROM rm_permissions")
@@ -87,7 +90,8 @@ async def test_grole_sets_the_role_logs_it_and_tells_nothing_to_the_group(
     assert (row["role"], row["updated_by"]) == ("tech", ADMIN)
     history = await app.db.pool.fetchrow("SELECT author, before, after FROM rm_history WHERE entity = 'group'")
     assert (history["author"], history["before"], history["after"]) == (ADMIN, None, "tech")
-    await wait_for(lambda: any(t.startswith("RM: группа") for t in logs(fake)), what="the change in logs")
+    await wait_for(lambda: any(t.startswith("[RM] ✅ Роль группы") for t in logs(fake)),
+                   what="the change in logs")
     assert sent_by(fake, GROUP) == []  # the group itself is told nothing
     fake.post(GROUP, PLAYER, "note: now read")  # tech is read (policy full)
     await app.idle()
@@ -128,10 +132,10 @@ async def test_without_rights_nothing_in_the_chat_a_notice_in_logs(
     fake.post(GROUP, PLAYER, "/rm ?")
     fake.post(KASSA, PLAYER, "/start")  # not our command: no reaction at all
     await app.idle()
-    await wait_for(lambda: len([t for t in logs(fake) if t.startswith("Отказ в правах")]) == 2, what="notices")
-    notices = [t for t in logs(fake) if t.startswith("Отказ в правах")]
-    assert any(f"пользователь {MANAGER} (роль manager), команда /grole" in t for t in notices)
-    assert any(f"пользователь {PLAYER} (роль user), команда /rm" in t for t in notices)  # once: 1 per 10 min
+    await wait_for(lambda: len([t for t in logs(fake) if "Отказ в правах" in t]) == 2, what="notices")
+    notices = [t for t in logs(fake) if "Отказ в правах" in t]
+    assert any(f"кто: {MANAGER} (manager)\n├ команда: /grole" in t for t in notices)
+    assert any(f"кто: {PLAYER} (user)\n├ команда: /rm" in t for t in notices)  # once: 1 per 10 min
     assert sent_by(fake, KASSA) == [] and sent_by(fake, GROUP) == []
     assert app.store.directory.groups == {}
     denied = await app.db.pool.fetchval("SELECT count(*) FROM trace_module WHERE reason_code = 'ACCESS_DENIED'")
@@ -164,7 +168,7 @@ async def test_rm_id_shows_the_tgid_of_the_chat(app_factory: AppFactory, fake: F
     fake.add_chat(ADMIN, "private", members=(ACCOUNT,))
     assert await ask(fake, ADMIN, "/rm id") == f"Личный диалог: TGID {ADMIN}"
     fake.post(GROUP, PLAYER, "/rm id")  # no rights: nothing in the chat
-    await wait_for(lambda: any("команда /rm" in t for t in logs(fake)), what="the refusal in logs")
+    await wait_for(lambda: any("команда: /rm" in t for t in logs(fake)), what="the refusal in logs")
     assert sum("TGID" in t for _, t in sent_by(fake, GROUP)) == 1
 
 
@@ -177,3 +181,39 @@ async def test_roles_survive_a_restart_without_postgres(app_factory: AppFactory,
     assert snapshot.load(tmp_path / "directory.json")
     assert snapshot.groups == {BARE: "tech"} and snapshot.user_role(ADMIN) == "admin"
     assert snapshot.policy("tech") == "full" and snapshot.allowed(DEV) == {"*"}
+
+
+def test_a_title_of_a_new_role_is_made_of_its_code() -> None:
+    from autocash.modules.role_manager.RM_module import role_title
+    assert role_title("newgrop") == "Newgrop"
+    assert role_title("new_grop") == "New Grop"
+    assert role_title("casher_of_polygon") == "Casher of Polygon"
+    assert role_title("the_big_one") == "The Big One"
+
+
+async def test_roles_are_added_from_the_bot(app_factory: AppFactory, fake: FakeTelegram,
+                                            cfg: dict[str, Any]) -> None:
+    """D-RM-24: /urole add <code>, /grole add <code> [policy]; admin and dev only; no deletion."""
+    app = await rm_app(app_factory, fake, cfg)
+    directory = app.store.directory
+    assert "добавлена: New Grop" in await ask(fake, GROUP, "/grole add new_grop")
+    assert directory.roles["new_grop"].scope == "group" and directory.policy("new_grop") == "full"
+    assert "политика presence" in await ask(fake, GROUP, "/grole add quiet presence")
+    assert directory.policy("quiet") == "presence"
+    assert "(было: full)" in await ask(fake, GROUP, "/grole add new_grop meta")  # the policy after the creation
+    assert await app.db.pool.fetchval("SELECT policy FROM rm_roles WHERE code = 'new_grop'") == "meta"
+    assert "добавлена: Casher X" in await ask(fake, GROUP, "/urole add casher_x")
+    assert directory.permissions.get("casher_x", set()) == directory.permissions.get("user", set())  # as `user`
+    assert "политика presence" in await ask(fake, GROUP, "/grole add only_write write")  # write = presence
+    row = await app.db.pool.fetchrow("SELECT scope, policy FROM rm_roles WHERE code = 'casher_x'")
+    assert tuple(row) == ("user", None)
+    assert "уже есть" in await ask(fake, GROUP, "/urole add casher_x")
+    assert "уже есть" in await ask(fake, GROUP, "/grole add casher_x")  # one code is one role in any scope
+    assert "политика 'wide' неизвестна" in await ask(fake, GROUP, "/grole add other_one wide")
+    assert "латиница" in await ask(fake, GROUP, "/urole add Bad-Code")
+    assert any("овая роль группы new_grop" in t for t in logs(fake))
+    assert "роль new_grop" in await ask(fake, GROUP, f"/grole {GROUP} new_grop")  # the new role is given as any
+    before = len(sent_by(fake, GROUP))
+    fake.post(GROUP, MANAGER, "/urole add sneaky")  # a manager has no right: nothing in the chat
+    await wait_for(lambda: any("Отказ в правах" in t for t in logs(fake)), what="the refusal")
+    assert len(sent_by(fake, GROUP)) == before and "sneaky" not in directory.roles

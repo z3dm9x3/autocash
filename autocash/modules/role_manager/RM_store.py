@@ -26,6 +26,24 @@ async def load(pool: asyncpg.Pool) -> tuple[list[RoleDef], dict[str, set[str]], 
     return roles, permissions, users, groups
 
 
+async def add_role(pool: asyncpg.Pool, code: str, scope: str, title: str, policy: str | None) -> bool:
+    """A new role (D-RM-24); False when the code is taken (one code is one role in any scope)."""
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.execute("LOCK TABLE rm_roles IN SHARE ROW EXCLUSIVE MODE")
+        sort = await conn.fetchval("SELECT coalesce(max(sort), 0) + 1 FROM rm_roles WHERE scope = $1", scope)
+        added = bool(await conn.fetchval(
+            "INSERT INTO rm_roles (code, scope, title, policy, sort) VALUES ($1, $2, $3, $4, $5) "
+            "ON CONFLICT (code) DO NOTHING RETURNING true", code, scope, title, policy, sort))
+        if added and scope == "user":  # the rights of `user`
+            await conn.execute("INSERT INTO rm_permissions (role, command) SELECT $1, command FROM rm_permissions "
+                               "WHERE role = 'user'", code)
+        return added
+
+
+async def set_role_policy(pool: asyncpg.Pool, code: str, policy: str) -> None:
+    await pool.execute("UPDATE rm_roles SET policy = $2 WHERE code = $1 AND scope = 'group'", code, policy)
+
+
 async def add_users(pool: asyncpg.Pool, users: dict[int, str], *, source: str) -> list[int]:
     """Users that rm_users does not have yet; the role of a user who is there is not changed."""
     added: list[int] = []
@@ -64,7 +82,7 @@ async def dialog_seen(pool: asyncpg.Pool, chat_id: int, before_ingest_id: int) -
 
 
 async def user(pool: asyncpg.Pool, tg_id: int) -> Any:
-    return await pool.fetchrow("SELECT user_id, tg_id, username, role FROM rm_users WHERE tg_id = $1", tg_id)
+    return await pool.fetchrow("SELECT user_id, tg_id, username, role, scamer FROM rm_users WHERE tg_id = $1", tg_id)
 
 
 async def set_user_role(pool: asyncpg.Pool, tg_id: int, role: str, author: int) -> str | None:
@@ -77,6 +95,26 @@ async def set_user_role(pool: asyncpg.Pool, tg_id: int, role: str, author: int) 
                            tg_id, role, author)
         await conn.execute(_HISTORY, author, "user", tg_id, before, role)
         return str(before)
+
+
+async def set_scamer(pool: asyncpg.Pool, tg_id: int, on: bool, author: int) -> list[int]:
+    """The mark scamer (D-RM-21). On: this user only. Off: every user of his player (the TGIDs of his PlayerID),
+    so the player is no longer a scamer. Returns the TGIDs whose mark changed."""
+    async with pool.acquire() as conn, conn.transaction():
+        if on or await conn.fetchval("SELECT to_regclass('players_nodes')") is None:
+            targets = [tg_id]
+        else:
+            rows = await conn.fetch(
+                "SELECT value::bigint AS tg FROM players_nodes WHERE kind = 'tg' AND player_id = "
+                "(SELECT player_id FROM players_nodes WHERE kind = 'tg' AND value = $1::text)", str(tg_id))
+            targets = sorted({tg_id, *(int(r["tg"]) for r in rows)})
+        changed = [int(r["tg_id"]) for r in await conn.fetch(
+            "UPDATE rm_users SET scamer = $2, updated_at = now(), updated_by = $3 "
+            "WHERE tg_id = ANY($1::bigint[]) AND scamer <> $2 RETURNING tg_id", targets, on, author)]
+        mark = "scamer" if on else "-scamer"
+        for tg in changed:
+            await conn.execute(_HISTORY, author, "user", tg, None, mark)
+        return sorted(changed)
 
 
 async def set_group_role(pool: asyncpg.Pool, group_tg_id: int, role: str, author: int) -> str | None:

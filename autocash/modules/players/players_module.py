@@ -18,8 +18,10 @@ from typing import Any, ClassVar
 from pydantic import BaseModel
 
 from autocash.actions.entities import report
+from autocash.core import logcard
+from autocash.core.alerts import as_card
 from autocash.core.commands.rights import can_run, deny
-from autocash.core.directory import STAFF
+from autocash.core.directory import CASHER_POLYGON, NOT_PLAYERS
 from autocash.core.reactions.engine import register_action
 from autocash.core.trace.codes import Reason, Status
 from autocash.modules.api import Context, EntityDecl, Event, Module, Services
@@ -68,10 +70,16 @@ class PlayersModule(Module):
         """A user given a staff role (by hand, D-RM-18): his active links become staff links. His player is not
         deleted: it keeps its number and journal, and loses only this TGID (and MelIDs reached only through it)."""
         assert self.services is not None
-        staff = [tg for tg, role in self.services.runtime().directory.users.items() if role in STAFF]
+        users = list(self.services.runtime().directory.users.items())
+        staff = [tg for tg, role in users if role in NOT_PLAYERS]
         turned = await players_store.staff_links(self.services.db.pool, staff, author=STAFF_AUTHOR)
         if turned:
             log.info("%s: %d links of staff users are staff links now", PREFIX, turned)
+        # A cashier of Polygon is counted in the players (D-RM-22): his links turned staff join again.
+        polygon = [tg for tg, role in users if role == CASHER_POLYGON]
+        back = await players_store.unstaff_links(self.services.db.pool, polygon, author=STAFF_AUTHOR)
+        if back:
+            log.info("%s: %d links of Polygon cashiers are active again", PREFIX, back)
 
     def cfg(self, ctx: Context) -> PlayersConfig:
         return PlayersConfig.model_validate(ctx.config)
@@ -114,7 +122,7 @@ class PlayersModule(Module):
         if not (tgid.isdigit() and mel_id):
             return
         # Staff by the role in Autocash only: «Тип пользователя» of a card is a status of another system (D-ORDERS-10).
-        staff = self.services.runtime().directory.user_role(int(tgid)) in STAFF
+        staff = self.services.runtime().directory.user_role(int(tgid)) in NOT_PLAYERS
         await players_store.add_link(pool, int(tgid), mel_id, source=f"msg:{event.msg_type}", ref=event.trace_id,
                                 staff=staff, at=datetime.fromtimestamp(event.record.msg_date, UTC))
 
@@ -122,7 +130,7 @@ class PlayersModule(Module):
     async def _command(self, event: Event, ctx: Context) -> None:
         rec = event.record
         name = event.msg_type.removeprefix("command.")
-        if name not in COMMANDS or not event.external:
+        if name not in COMMANDS or rec.origin == "system":
             return
         assert self.services is not None
         if not can_run(self.services.runtime(), rec.sender_id, rec.chat_id, name):
@@ -180,7 +188,8 @@ class PlayersModule(Module):
         where = (f"игрок #{pt}" if pt == pm else
                  f"TGID — игрок #{pt or '—'}, MelID — игрок #{pm or '—'}")
         verb = "разорвана" if state == "disabled" else "восстановлена"
-        self.services.notify(f"{PREFIX}: связь TGID {tg_id} — MelID {mel_id} {verb}; {where}; автор {author}")
+        self.services.notify(as_card(f"{PREFIX}: связь TGID {tg_id} — MelID {mel_id} {verb}; {where}; автор {author}",
+                                     logcard.SUCCESS))
         return f"Связь TGID {tg_id} — MelID {mel_id} {verb}: {where}."
 
     async def _card(self, player_id: int, ids: dict[str, list[str]], cfg: PlayersConfig) -> str:

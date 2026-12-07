@@ -57,7 +57,7 @@ async def test_command_without_rights_is_refused_with_access_denied(
     assert (mod["status"], mod["reason_code"]) == ("cancelled", "ACCESS_DENIED")
     # D-RM-8: the chat gets nothing; the refusal goes to the group logs.
     assert sent_by(fake, KASSA) == []
-    await wait_for(lambda: any(f"Отказ в правах: пользователь {PLAYER}" in t for _, t in sent_by(fake, LOGS)),
+    await wait_for(lambda: any("Отказ в правах" in t and str(PLAYER) in t for _, t in sent_by(fake, LOGS)),
                    what="the refusal in logs")
 
     # A casher bound to this kassa has no rights either (rights belong to the user's role only);
@@ -202,7 +202,7 @@ async def test_status_and_accounts_answer_while_postgres_is_stopped(
     got = replies(fake, KASSA, before)
     assert sum(t.startswith("Autocash") for t in got) == 1 and sum(t.startswith("Аккаунты") for t in got) == 1
     assert len(got) == 2
-    await wait_for(lambda: any(f"Отказ в правах: пользователь {PLAYER}" in t for _, t in sent_by(fake, LOGS)),
+    await wait_for(lambda: any("Отказ в правах" in t and str(PLAYER) in t for _, t in sent_by(fake, LOGS)),
                    what="the refusal in logs")
     rows = await app.db.pool.fetch("SELECT t.status FROM trace_inbound t JOIN messages m USING (trace_id) "
                                    "WHERE m.sender_id = $1", ADMIN)
@@ -234,7 +234,7 @@ async def test_stuck_tasks_are_marked_listed_and_raise_a_mass_alarm(
     await wait_for(lambda: any("module_done" in t and "Массовое зависание" in t for _, t in sent_by(fake, LOGS)),
                    timeout=10, what="mass stuck alarm")
     alarm = next(t for _, t in sent_by(fake, LOGS) if "Массовое зависание" in t)
-    count = re.search(r": (\d+) задач", alarm)
+    count = re.search(r"задач: (\d+)", alarm)
     assert "обработка модулем" in alarm and count is not None and 4 <= int(count.group(1)) <= 6
     text = await ask(app, fake, "/stuck")
     assert "module_done" in text and "в работе: 6" in text

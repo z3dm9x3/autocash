@@ -222,3 +222,15 @@ async def test_a_deposit_is_computed_from_its_cards_in_any_order(db: asyncpg.Poo
                      "NULL)", T0 - timedelta(days=1), with_id(receipt_wait, 1))
     await db.execute("SELECT orders_deposit_recompute(1)")
     assert (await deposit(db, 1))["status"] == "success"
+
+
+async def test_a_melid_with_spaces_between_the_thousands_is_one_number(db: asyncpg.Pool) -> None:
+    """D-ORDERS-15: 2025-08…2026-02 the bot wrote «Номер счёта: 1 296 891 213»; it is 1296891213, not «1»."""
+    base = ("[ДЕПОЗИТ ТРЕУГОЛЬНИК]\nDeposit ID: 323142\nПользователь: @p ID: 1624721369\nТип пользователя: USER\n"
+            "Успешных депозитов: 🟢 0 (всего: 3)\nНомер счёта: {mel}\nСумма пополнения: 1000.00\n"
+            "Метод оплаты: Моментальная выдача | СБП 1 000 - 99 999\nОператор, выдайте реквизиты!")
+    for written, mel in (("1 296 891 213", "1296891213"), ("599 619 781", "599619781"), ("89 123 456", "89123456"),
+                         ("1 296 891 213", "1296891213"), ("352533335", "352533335"), ("0", "0")):
+        f = await parse(db, base.format(mel=written))
+        assert f is not None and f["mel_id"] == mel, written
+        assert f["tg_id"] == "1624721369" and f["amount"] == 1000.0

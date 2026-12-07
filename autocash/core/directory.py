@@ -26,7 +26,17 @@ ANY = "*"
 USER = "user"  # every person the system sees, until a staff role is given (D-RM-18); a player is no role
 DEV = "dev"  # may run every command, always: a rule of the code, not a row of a table
 OTHER = "other"
-STAFF = frozenset({"casher", "support", "manager", "admin", "dev"})  # roles of the personnel
+CASHER_POLYGON = "casher_polygon"  # a cashier of Polygon: personnel, but his links join the players (D-RM-22)
+STAFF = frozenset({"casher", CASHER_POLYGON, "support", "manager", "admin", "dev"})  # roles of the personnel
+CASHERS = frozenset({"casher", CASHER_POLYGON})
+# Roles whose TGID - MelID pairs are staff links and join no player: the personnel but the cashiers of Polygon.
+NOT_PLAYERS = STAFF - {CASHER_POLYGON}
+POLYGON = "polygon"  # the group role of Polygon: read as dop (D-RM-22)
+# The group role where every command of every module works, whatever its own group (customer, 2026-12-02, D-RM-24).
+COMMAND_ROLE = "command"
+USER_VIP = "user_vip"  # for now exactly the same as `user` (D-RM-20)
+USERS = frozenset({USER, USER_VIP})  # roles of people who are not personnel
+MANAGERS = frozenset({"manager", "admin", "dev"})  # staff of the level manager and higher (D-IX-1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,7 +49,9 @@ class RoleDef:
 
 BUILTIN_ROLES: tuple[RoleDef, ...] = (
     RoleDef("user", "user", "User"),
+    RoleDef("user_vip", "user", "User VIP"),
     RoleDef("casher", "user", "Casher"),
+    RoleDef("casher_polygon", "user", "Casher Polygon"),
     RoleDef("support", "user", "Support"),
     RoleDef("manager", "user", "Manager"),
     RoleDef("admin", "user", "Admin"),
@@ -47,6 +59,8 @@ BUILTIN_ROLES: tuple[RoleDef, ...] = (
     RoleDef("other", "group", "Other", "presence"),
     RoleDef("tech", "group", "Tech", "full"),
     RoleDef("dop", "group", "Dop", "full"),
+    RoleDef("polygon", "group", "Polygon", "full"),
+    RoleDef("command", "group", "Command", "presence"),
     RoleDef("ww", "group", "WW", "full"),
     # The work group of the submodule CB Content (D-CBC-1): not read; /cbc and the messages it waits for are
     # taken by that submodule itself.
@@ -63,6 +77,7 @@ class Directory:
         self.permissions: dict[str, set[str]] = {k: set(v) for k, v in BUILTIN_PERMISSIONS.items()}
         self.users: dict[int, str] = {}  # tg_id -> role
         self.groups: dict[int, str] = {}  # bare group id (no minus, no "100") -> role
+        self.bots: set[int] = set()  # users Telegram calls bots (RM, rm_users.is_bot; D-AS-12)
         self.version = 0  # grows on every change: caches of group sources are dropped
         self.snapshot_path: Path | None = None
         self.loaded_from_db = False
