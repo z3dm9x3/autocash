@@ -21,7 +21,7 @@ import asyncpg
 from autocash.modules.autosup_1_0.AS_cli import DEFAULT_ENV, dsn
 
 PLAYER, TESTED = 8052249908, 8201927395  # Alex Support (the test player) -> Dmitry (the account under test)
-PAUSE_S = 8.0  # between the steps: the tested account is a working one, its sends stay far below FloodWait
+PAUSE_S = 15.0  # between the steps: the tested account is a working one, its sends stay far below FloodWait
 LOG = Path(__file__).resolve().parents[3] / "knowledge" / "acceptance" / "as1_live_log.md"
 
 
