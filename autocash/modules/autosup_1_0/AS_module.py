@@ -58,6 +58,7 @@ class AS10Config(BaseModel):
     # `start_hours`) become the appeal; an appeal at the operator is closed and taken again. No second greeting.
     reply_ttl_s: float = 300.0  # a reply not sent this long is dropped, the appeal goes to the operator (D-AS-39)
     start_texts: list[str] = ["Добрый день"]
+    operator_pause_min: float = 30.0  # the operator wrote to the player this recently - no new appeal (D-AS-40)
     start_hours: float = 24.0
     # The test drive (AS_drive, D-AS-34): accounts that may write to each other through as1_drive (AS_cli say);
     # the first is the test player: its side of these dialogs is never led by Autosup.
@@ -213,6 +214,17 @@ class Autosup10Module(Module):
             "WHERE a.tg_id = $2 AND a.account_id = $1 AND x.msg_id = m.msg_id) ORDER BY m.msg_id, m.version DESC",
             acc, chat, before, last, self.cfg().start_hours * 3600))
 
+    async def operator_busy(self, chat: int, acc: int, before: int) -> bool:
+        """The account wrote to the player by hand (origin human, not «Добрый день») within operator_pause_min."""
+        mins = self.cfg().operator_pause_min
+        if mins <= 0:
+            return False
+        return bool(await self.svc.db.pool.fetchval(
+            "SELECT 1 FROM messages WHERE chat_id = $1 AND account_id = $2 AND sender_id = $2 AND origin = 'human' "
+            "AND event = 'new' AND msg_id < $3 AND NOT (coalesce(text, '') = ANY($4::text[])) "
+            "AND msg_date > now() - make_interval(secs => $5::float8) LIMIT 1",
+            chat, acc, before, self.cfg().start_texts, mins * 60))
+
     def _card(self, text: str) -> None:
         self.svc.notify(logcard.card("AS1", text, logcard.NOTICE))
 
@@ -258,6 +270,8 @@ class Autosup10Module(Module):
         async with self._lock:
             appeal_id = await pool.fetchval("SELECT id FROM as1_appeals WHERE tg_id = $1 AND account_id = $2 "
                                             "AND status <> 'closed'", rec.chat_id, rec.account_id)
+            if appeal_id is None and not debug and await self.operator_busy(rec.chat_id, rec.account_id, rec.msg_id):
+                return  # the operator leads this dialog himself (D-AS-40); «Добрый день» hands it to Autosup
             if appeal_id is None:
                 # Back within 24 h after an appeal with an order closed by his silence: «по этой заявке?» (D-AS-31).
                 back = await self.engine.returning(rec.chat_id, rec.account_id, debug=debug)
@@ -296,7 +310,8 @@ class Autosup10Module(Module):
                         log.exception("AS1: %s", job.__name__)
             idle = now - timedelta(hours=self.cfg().operator_idle_hours)
             for r in await self.svc.db.pool.fetch(
-                    "SELECT id FROM as1_appeals WHERE status = 'operator' AND coalesce(last_msg_at, stage_at) < $1",
+                    "SELECT id FROM as1_appeals WHERE status = 'operator' AND origin = 'pool' "
+                    "AND coalesce(last_msg_at, stage_at) < $1",
                     idle):
                 await self.engine.close(int(r["id"]), "ignored", silent=True)
             await self.debug.flush()

@@ -4,6 +4,7 @@ in the group kpi. Fake Telegram, real PostgreSQL."""
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import pytest
@@ -162,7 +163,7 @@ async def test_money_not_came_asks_deposit_or_withdrawal(app_factory: AppFactory
 
 async def test_money_with_the_withdrawal_named_is_the_withdrawal(app_factory: AppFactory, fake: FakeTelegram,
                                                                  cfg: dict[str, Any]) -> None:
-    app, _ = await as1_app(app_factory, fake, cfg)
+    await as1_app(app_factory, fake, cfg)
     fake.post(PLAYER, PLAYER, "одобрили вывод, но деньги до сих пор так и не пришли")
     await wait_for(lambda: said(fake, CODE), timeout=30, what="the withdrawal flow at once")
     assert not said(fake, DOPWW)
@@ -172,10 +173,27 @@ async def test_earlier_unanswered_messages_go_into_the_new_appeal(app_factory: A
                                                                   cfg: dict[str, Any]) -> None:
     """D-AS-39: the question written before the appeal opened (here: before Autosup was on) is read too."""
     cfg["modules"]["autosup_1_0"]["config"]["accounts"] = []
-    app, mod = await as1_app(app_factory, fake, cfg)
+    app, _ = await as1_app(app_factory, fake, cfg)
     fake.post(PLAYER, PLAYER, "3-е сутки как одобрили вывод")
     await wait_for(lambda: app.db.pool.fetchval("SELECT count(*) FROM messages WHERE chat_id = $1", PLAYER),
                    timeout=30, what="stored")
     app.store.current.config.modules["autosup_1_0"].config["accounts"] = [ACCOUNT]
     fake.post(PLAYER, PLAYER, "Где деньги")
     await wait_for(lambda: said(fake, CODE), timeout=30, what="the withdrawal by the earlier message")
+
+
+async def test_no_appeal_while_the_operator_leads_the_dialog(app_factory: AppFactory, fake: FakeTelegram,
+                                                             cfg: dict[str, Any]) -> None:
+    """D-AS-40: the operator wrote to the player by hand within 30 min - Autosup does not cut in; «Добрый день»
+    still hands the dialog to it."""
+    app, _ = await as1_app(app_factory, fake, cfg)
+    fake.post(PLAYER, ACCOUNT, "сейчас проверю")
+    await wait_for(lambda: app.db.pool.fetchval("SELECT count(*) FROM messages WHERE chat_id = $1", PLAYER),
+                   timeout=30, what="stored")
+    fake.post(PLAYER, PLAYER, "как пополнить?")
+    await wait_for(lambda: app.db.pool.fetchval("SELECT count(*) FROM messages WHERE chat_id = $1 AND text = $2",
+                                                PLAYER, "как пополнить?"), timeout=30, what="stored")
+    await asyncio.sleep(1.5)
+    assert await last(app) is None and to(fake) == []
+    fake.post(PLAYER, ACCOUNT, "Добрый день")
+    await wait_for(lambda: said(fake, MORE), timeout=30, what="the instruction after «Добрый день»")

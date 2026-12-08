@@ -1,0 +1,72 @@
+"""AS 1.0 for other modules: appeals of the Telegram bot of Autosup (D-BOT-2).
+
+The bot opens an appeal by a button, keeps the messages of the player in it and closes it by «Закрыть обращение».
+Such an appeal is `origin = 'bot'`, its account is the bot, the status `operator` from the start: the engine of
+AS 1.0 never leads it (the bot is not in `accounts`) and its idle sweep passes it by.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from typing import Any
+
+STAGE = "HANDOVER"  # «передано оператору»: the appeal waits for a person
+
+
+class AppealOpen(Exception):
+    """The player already has an open appeal in the bot."""
+
+    def __init__(self, appeal_id: int) -> None:
+        super().__init__(f"appeal {appeal_id} is open")
+        self.appeal_id = appeal_id
+
+
+async def _journal(conn: Any, appeal_id: int, field: str, before: str | None, after: str | None, note: str) -> None:
+    await conn.execute("INSERT INTO as1_journal (appeal_id, field, before, after, note) VALUES ($1, $2, $3, $4, $5)",
+                       appeal_id, field, before, after, note)
+
+
+async def open_bot(pool: Any, tg_id: int, bot_id: int, *, category: str, case_type: str = "N/A",
+                   reason: str) -> int:
+    """A new appeal of the bot; raises AppealOpen when the player has one open there (one per player and bot)."""
+    async with pool.acquire() as conn, conn.transaction():
+        found = await conn.fetchval("SELECT id FROM as1_appeals WHERE tg_id = $1 AND account_id = $2 "
+                                    "AND status <> 'closed' FOR UPDATE", tg_id, bot_id)
+        if found is not None:
+            raise AppealOpen(int(found))
+        appeal_id: int = await conn.fetchval(
+            "INSERT INTO as1_appeals (tg_id, account_id, category, case_type, stage, status, origin, fields) "
+            "VALUES ($1, $2, $3, $4, $5, 'operator', 'bot', $6::jsonb) RETURNING id",
+            tg_id, bot_id, category, case_type, STAGE, json.dumps({"bot_reason": reason}, ensure_ascii=False))
+        await _journal(conn, appeal_id, "status", None, "operator", f"бот: {reason}")
+    return appeal_id
+
+
+async def active_bot(pool: Any, tg_id: int, bot_id: int) -> Any:
+    """The open appeal of the player in the bot, or None."""
+    return await pool.fetchrow("SELECT * FROM as1_appeals WHERE tg_id = $1 AND account_id = $2 AND origin = 'bot' "
+                               "AND status <> 'closed'", tg_id, bot_id)
+
+
+async def take_bot(pool: Any, appeal_id: int, msg_id: int, at: datetime, text: str, media: str | None = None,
+                   file_name: str | None = None) -> None:
+    """A message of the player kept in the appeal."""
+    await pool.execute("INSERT INTO as1_messages (appeal_id, msg_id, msg_date, text, media_type, file_name) "
+                       "VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+                       appeal_id, msg_id, at, text, media, file_name)
+    await pool.execute("UPDATE as1_appeals SET last_msg_at = greatest(coalesce(last_msg_at, $2), $2), "
+                       "updated_at = now() WHERE id = $1", appeal_id, at)
+
+
+async def close_bot(pool: Any, appeal_id: int, reason: str) -> bool:
+    """Close the appeal; False when it was closed already."""
+    async with pool.acquire() as conn, conn.transaction():
+        before = await conn.fetchval("UPDATE as1_appeals a SET status = 'closed', close_reason = $2, "
+                                     "closed_at = now(), updated_at = now() FROM as1_appeals old "
+                                     "WHERE a.id = $1 AND old.id = a.id AND a.status <> 'closed' "
+                                     "RETURNING old.status", appeal_id, reason)
+        if before is None:
+            return False
+        await _journal(conn, appeal_id, "status", before, "closed", reason)
+    return True
