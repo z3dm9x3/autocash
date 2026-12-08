@@ -44,8 +44,8 @@ async def as1_app(app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, An
     app = await started(app_factory(cfg=cfg, modules=[RoleManagerModule({PLAYER: "user", DEV: "dev"}),
                                                       PlayersModule(), OrdersModule(), mod]))
     if kpi:
-        fake.post(KPI, DEV, f"/grole {str(KPI)[4:]} kpi")
-        await wait_for(lambda: app.store.current.group_role(KPI) == "kpi", timeout=30, what="the role kpi")
+        fake.post(KPI, DEV, f"/grole {str(KPI)[4:]} focus")
+        await wait_for(lambda: app.store.current.group_role(KPI) == "focus", timeout=30, what="the role kpi")
     return app, mod
 
 
@@ -122,3 +122,24 @@ async def test_thanks_alone_after_the_close_is_closed_silently(app_factory: AppF
     fake.post(PLAYER, PLAYER, "ок спасибо")
     await wait_for(lambda: status_is(app, "closed"), timeout=30, what="closed at once")
     assert (await last(app))["close_reason"] == "done" and to(fake) == []
+
+
+async def test_good_day_of_the_operator_starts_autosup(app_factory: AppFactory, fake: FakeTelegram,
+                                                      cfg: dict[str, Any]) -> None:
+    """D-AS-38: «Добрый день» of the operator closes the appeal at the operator and takes the player's messages
+    after the last message of the account; no second greeting."""
+    app, _ = await as1_app(app_factory, fake, cfg)
+    fake.post(PLAYER, PLAYER, "здравствуйте, пополнить или вывести?? и бонус")
+    await wait_for(lambda: status_is(app, "operator"), timeout=30, what="mixed -> the operator")
+    first = (await last(app))["id"]
+    fake.post(PLAYER, ACCOUNT, "минуту")
+    fake.post(PLAYER, PLAYER, "как пополнить?")
+    await wait_for(lambda: app.db.pool.fetchval("SELECT count(*) FROM messages WHERE chat_id = $1 AND text = $2",
+                                                PLAYER, "как пополнить?"), timeout=30, what="stored")
+    fake.post(PLAYER, ACCOUNT, "Добрый день")
+    await wait_for(lambda: said(fake, MORE), timeout=30, what="the instruction after «Добрый день»")
+    row = await last(app)
+    assert row["id"] != first and row["case_type"] == "HOW2DOP"
+    old = await app.db.pool.fetchrow("SELECT status, close_reason FROM as1_appeals WHERE id = $1", first)
+    assert (old["status"], old["close_reason"]) == ("closed", "operator_start")
+    assert not any(t.startswith("Здравствуйте!") for t in to(fake) if INSTR in t)

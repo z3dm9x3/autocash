@@ -14,10 +14,11 @@ import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from pydantic import BaseModel
 
+from autocash.core import logcard
 from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.modules.api import Context, Event, Module, Services
 from autocash.modules.autosup import AS_accounts
@@ -52,6 +53,11 @@ class AS10Config(BaseModel):
     # One-shot catch-up at start (customer 2026-12-08): the dialogs of `accounts` where the player wrote since this UTC
     # moment and the account has not answered after him are taken as if the messages came now. None - off.
     catchup_since: datetime | None = None
+    # «Добрый день» of the operator (D-AS-38, as D-AS-21 of 0.5): exactly this text from the account in a private
+    # dialog - Autosup takes the dialog: the player's messages since the last message of the account (at most
+    # `start_hours`) become the appeal; an appeal at the operator is closed and taken again. No second greeting.
+    start_texts: list[str] = ["Добрый день"]
+    start_hours: float = 24.0
     # The test drive (AS_drive, D-AS-34): accounts that may write to each other through as1_drive (AS_cli say);
     # the first is the test player: its side of these dialogs is never led by Autosup.
     drive_accounts: list[int] = []  # the folders of the accounts with account.yaml: the working hours (D-AS-32)
@@ -118,19 +124,7 @@ class Autosup10Module(Module):
                 if self.debug.state(chat, acc) is not None:
                     continue
                 log.warning("AS1: catch-up of %s on %s: %s messages", chat, acc, len(msgs))
-                now = datetime.now(UTC)
-                async with self._lock:
-                    try:
-                        back = await self.engine.returning(chat, acc, debug=False)
-                        appeal_id = await self.engine.open(chat, acc, "RETURN" if back else "GREET", debug=False,
-                                                           fields=back)
-                        for m in msgs:
-                            await self.engine.take(int(appeal_id), int(m["msg_id"]), now, m["text"] or "",
-                                                   m["media_type"], m["file_name"])
-                        taken += 1
-                    except Exception:
-                        log.exception("AS1: catch-up of %s", chat)
-                    await self.debug.flush()
+                taken += await self._take_backlog(chat, acc, msgs)
         log.warning("AS1: catch-up since %s: %s dialogs taken", since, taken)
 
     async def reload(self) -> None:
@@ -160,6 +154,53 @@ class Autosup10Module(Module):
             return False
         return sender_role not in BOT_ROLES and rt.directory.user_role(tg_id) in PLAYER_ROLES
 
+    async def _take_backlog(self, chat: int, acc: int, msgs: list[Any]) -> int:
+        """The messages of the player (rows of `messages`) open a new appeal, taken as if they came now."""
+        now = datetime.now(UTC)
+        async with self._lock:
+            try:
+                back = await self.engine.returning(chat, acc, debug=False)
+                appeal_id = await self.engine.open(chat, acc, "RETURN" if back else "GREET", debug=False, fields=back)
+                for m in msgs:
+                    await self.engine.take(int(appeal_id), int(m["msg_id"]), now, m["text"] or "", m["media_type"],
+                                           m["file_name"])
+                return 1
+            except Exception:
+                log.exception("AS1: the backlog of %s", chat)
+                return 0
+            finally:
+                await self.debug.flush()
+
+    async def operator_start(self, chat: int, acc: int, msg_id: int, at: datetime) -> None:
+        """«Добрый день» of the operator (D-AS-38): the appeal at work stays; one at the operator is closed; the
+        player's messages after the last message of the account before `at` (at most `start_hours`) are taken."""
+        pool = self.svc.db.pool
+        row = await pool.fetchrow("SELECT id, status FROM as1_appeals WHERE tg_id = $1 AND account_id = $2 "
+                                  "AND status <> 'closed'", chat, acc)
+        if row is not None and row["status"] != "operator":
+            self._card(f"«Добрый день» в диалоге {chat}: обращение #{row['id']} уже в работе автосапа")
+            return
+        if row is not None:
+            async with self._lock:
+                await self.engine.close(int(row["id"]), "operator_start")
+        # By the number of the message: the numbers of a private dialog go in order, the seconds may be equal.
+        last = await pool.fetchval("SELECT max(msg_id) FROM messages WHERE chat_id = $1 AND account_id = $2 "
+                                   "AND sender_id = $2 AND event = 'new' AND msg_id < $3", chat, acc, msg_id)
+        since = at - timedelta(hours=self.cfg().start_hours)
+        msgs = await pool.fetch(
+            "SELECT DISTINCT ON (msg_id) msg_id, msg_date, text, media_type, file_name FROM messages "
+            "WHERE account_id = $1 AND chat_id = $2 AND sender_id = $2 AND event = 'new' AND msg_id < $3 "
+            "AND msg_id > coalesce($4::bigint, 0) AND msg_date > $5 ORDER BY msg_id, version DESC",
+            acc, chat, msg_id, last, since)
+        if not msgs:
+            self._card(f"«Добрый день» в диалоге {chat}: сообщений игрока без ответа нет — автосап ждёт его вопроса")
+            return
+        self._card(f"«Добрый день»: оператор запустил автосап в диалоге {chat} ({len(msgs)} сообщ.)")
+        await self._take_backlog(chat, acc, list(msgs))
+
+    def _card(self, text: str) -> None:
+        self.svc.notify(logcard.card("AS1", text, logcard.NOTICE))
+
     # ---- intake -------------------------------------------------------------------------------------------------
     async def handle(self, event: Event, ctx: Context) -> None:
         rec = event.record
@@ -180,6 +221,10 @@ class Autosup10Module(Module):
             async with self._lock:
                 await self.debug.command(rec, ctx, own=own)
                 await self.debug.flush()
+            return
+        if own and rec.account_id in self.cfg().accounts and (rec.text or "").strip() in self.cfg().start_texts:
+            at = datetime.fromtimestamp(rec.msg_date, UTC)
+            await self.operator_start(rec.chat_id, rec.account_id, rec.msg_id, at)
             return
         if rec.sender_id != rec.chat_id or not external:
             return
