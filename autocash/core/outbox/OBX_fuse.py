@@ -47,7 +47,7 @@ class Fuse:
         self._notify(logcard.card("Outbox", f"FloodWait {seconds:.0f} с — лимиты аккаунта снижены вдвое",
                                   logcard.NOTICE)
                      .row("аккаунт", logcard.User(account_id)).row("метод", logcard.Code(method))
-                     .row("сброс", logcard.Code(f"/obx reset {account_id}")))
+                     .row("вернуть лимиты", logcard.Code(f"/obx reset {account_id}")), pin=True)
         task = asyncio.get_running_loop().create_task(self._store(account_id, method, seconds))
         self._bg.add(task)
         task.add_done_callback(self._bg.discard)

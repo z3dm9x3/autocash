@@ -177,7 +177,7 @@ class Outbox:
         # The express lane (D-QK-2): writes that skip the queue and the pacing, e.g. QuickKast.
         self.express = Express(self)
         # The fuse (D-OBX-7): a FloodWait halves the limits of the account once, until a reset by hand.
-        self.fuse = Fuse(db, lambda text: self.on_failure(text) if self.on_failure is not None else None)
+        self.fuse = Fuse(db, lambda text, **kw: self.on_failure(text, **kw) if self.on_failure is not None else None)
         self._started = False
         # Final failures go to the group logs (set by the App), throttled; never about the logs themselves.
         self.on_failure: Callable[..., None] | None = None

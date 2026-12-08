@@ -65,9 +65,10 @@ class Alerts:
         self.history: deque[tuple[float, str, str]] = deque(maxlen=200)
         self._tasks: set[asyncio.Task[bool]] = set()
 
-    def logs(self, text: str | Card, *, dedup_key: str | None = None) -> None:
-        """A card to `logs` (a plain text becomes a card, D-LOG-1); `dedup_key` - once per key."""
-        self._send("logs", as_card(text), emergency=False, dedup_key=dedup_key)
+    def logs(self, text: str | Card, *, dedup_key: str | None = None, pin: bool = False) -> None:
+        """A card to `logs` (a plain text becomes a card, D-LOG-1); `dedup_key` - once per key; `pin` - pinned
+        after it is sent (D-OBX-14: the FloodWait of an account)."""
+        self._send("logs", as_card(text), emergency=False, dedup_key=dedup_key, pin=pin)
 
     def debug(self, text: str | Card) -> None:
         self._send("debug", as_card(text), emergency=False)
@@ -77,7 +78,7 @@ class Alerts:
         self._send("logs", as_card(text, logcard.IMPORTANT), emergency=True, exclude=exclude)
 
     def _send(self, channel: str, c: Card, *, emergency: bool, exclude: int | None = None,
-              dedup_key: str | None = None) -> None:
+              dedup_key: str | None = None, pin: bool = False) -> None:
         plain = c.plain()
         self.history.append((time.time(), channel, plain))
         log.warning("[%s] %s", channel, plain.replace("\n", " | "))
@@ -97,7 +98,8 @@ class Alerts:
             text, entities = c.with_names(await usernames(conn, c.users())).render()
             # Below the answers to players (priority 5): a flood of cards in `logs` must not hold them up (D-OBX-13).
             draft = OutboundDraft(chat_id=chat_id, text=text, rule=f"alert.{channel}", kind="notify",
-                                  dedup_key=key, entities=entities or None, priority=ALERT_PRIORITY)
+                                  dedup_key=key, entities=entities or None, priority=ALERT_PRIORITY,
+                                  pin_after_send=pin)
             return await insert_outbound(conn, draft, parent_trace_id=None, module=None, ttl_s=ttl,
                                          config_version=rt.version)
 

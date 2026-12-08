@@ -180,7 +180,12 @@ class Debug:
             "SELECT * FROM (SELECT DISTINCT ON (chat_id, msg_id) chat_id, msg_id, msg_date, file_name, deleted_at, "
             "orders_parse(text, media_type) AS f FROM messages WHERE chat_id = ANY($1::bigint[]) AND msg_date >= $2 "
             "AND text IS NOT NULL ORDER BY chat_id, msg_id, version DESC) x "
-            "WHERE deleted_at IS NULL AND f ? 'deposit_id' ORDER BY msg_date, msg_id",
+            "WHERE deleted_at IS NULL AND f ? 'deposit_id' "
+            # The cards the test drive posted there (D-AS-34): own messages of the pool are not stored in messages.
+            "UNION ALL SELECT chat_id, delivered_msg_id, coalesce(confirmed_at, created_at), NULL, NULL, "
+            "orders_parse(text, NULL) FROM outbound_tasks WHERE rule = 'as1.drive' AND chat_id = ANY($1::bigint[]) "
+            "AND delivered_msg_id IS NOT NULL AND created_at >= $2 AND orders_parse(text, NULL) ? 'deposit_id' "
+            "ORDER BY 3, 2",
             chats, datetime.now(UTC) - timedelta(days=days))
         found: dict[int, dict[str, Any]] = {}
         for r in rows:
