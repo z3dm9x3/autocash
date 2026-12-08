@@ -45,10 +45,13 @@ class AS10Config(BaseModel):
     operator_idle_hours: float = 24.0  # an appeal handed to the operator closes after this silence of the player
     debug_users: list[int] = []  # /asd: testers besides the staff of the level support and higher (D-AS-30)
     operator_tags: list[str] = []  # @usernames called in the logs card «требуется помощь оператора» (D-AS-33)
-    kpi_roles: list[str] = ["focus", "kpi"]  # the groups of the KPI line (customer 2026-12-08: the group focus)
+    kpi_roles: list[str] = ["focus"]  # the groups of the KPI line (customer 2026-12-08: the group focus)
     kpi_text: str = "игроку {user} ({tg}) нужна помощь в обращении #{appeal} с кейсом {case}"
     kpi_unknown_text: str = "игроку {user} ({tg}) нужна помощь в обращении #{appeal} с неизвестным кейсом"
     accounts_dir: str = "accounts"
+    # One-shot catch-up at start (customer 2026-12-08): the dialogs of `accounts` where the player wrote since this UTC
+    # moment and the account has not answered after him are taken as if the messages came now. None - off.
+    catchup_since: datetime | None = None
     # The test drive (AS_drive, D-AS-34): accounts that may write to each other through as1_drive (AS_cli say);
     # the first is the test player: its side of these dialogs is never led by Autosup.
     drive_accounts: list[int] = []  # the folders of the accounts with account.yaml: the working hours (D-AS-32)
@@ -81,6 +84,54 @@ class Autosup10Module(Module):
     async def start(self) -> None:
         await self.reload()
         await self.debug.load()
+        if self.cfg().catchup_since is not None and self.cfg().accounts:
+            since = self.cfg().catchup_since
+            assert since is not None
+            self._catchup_task = asyncio.create_task(self.catchup(since))
+
+    async def catchup(self, since: datetime) -> None:
+        """Take the unanswered messages of players since `since` (D-AS-37): per dialog, the messages after the last
+        message of the account; a dialog with an open appeal or answered by the account is skipped."""
+        await asyncio.sleep(20)  # the roles and the directory of the App are loaded
+        pool = self.svc.db.pool
+        taken = 0
+        for acc in self.cfg().accounts:
+            chats = await pool.fetch(
+                "SELECT chat_id, max(received_at) FILTER (WHERE sender_id = chat_id) AS p, "
+                "max(received_at) FILTER (WHERE sender_id = account_id) AS a FROM messages "
+                "WHERE account_id = $1 AND chat_id > 0 AND received_at >= $2 AND event = 'new' GROUP BY chat_id",
+                acc, since)
+            for c in chats:
+                chat = int(c["chat_id"])
+                if c["p"] is None or (c["a"] is not None and c["a"] > c["p"]):
+                    continue
+                if await pool.fetchval("SELECT 1 FROM as1_appeals WHERE tg_id = $1 AND account_id = $2 "
+                                       "AND status <> 'closed'", chat, acc):
+                    continue
+                msgs = await pool.fetch(
+                    "SELECT DISTINCT ON (msg_id) msg_id, msg_date, text, media_type, file_name, sender_role, origin "
+                    "FROM messages WHERE account_id = $1 AND chat_id = $2 AND sender_id = chat_id AND event = 'new' "
+                    "AND received_at >= $3 AND received_at > coalesce($4, $3) ORDER BY msg_id, version DESC",
+                    acc, chat, since, c["a"])
+                if not msgs or msgs[0]["origin"] != "external" or not self.person(chat, msgs[0]["sender_role"]):
+                    continue
+                if self.debug.state(chat, acc) is not None:
+                    continue
+                log.warning("AS1: catch-up of %s on %s: %s messages", chat, acc, len(msgs))
+                now = datetime.now(UTC)
+                async with self._lock:
+                    try:
+                        back = await self.engine.returning(chat, acc, debug=False)
+                        appeal_id = await self.engine.open(chat, acc, "RETURN" if back else "GREET", debug=False,
+                                                           fields=back)
+                        for m in msgs:
+                            await self.engine.take(int(appeal_id), int(m["msg_id"]), now, m["text"] or "",
+                                                   m["media_type"], m["file_name"])
+                        taken += 1
+                    except Exception:
+                        log.exception("AS1: catch-up of %s", chat)
+                    await self.debug.flush()
+        log.warning("AS1: catch-up since %s: %s dialogs taken", since, taken)
 
     async def reload(self) -> None:
         """Read the directories of the manifest again (after a change in the database)."""
