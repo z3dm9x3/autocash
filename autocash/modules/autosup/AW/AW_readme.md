@@ -22,3 +22,5 @@
 
 ## Файлы
 `AW_module.py`, `AW_tests/AW_test_away.py`.
+
+**`skip_accounts`** (D-AW-2, 2026-12-08): аккаунты, которые away не отправляют никогда — тестовый игрок Autosup 1.0 в пуле (Alex Support). По умолчанию пусто.

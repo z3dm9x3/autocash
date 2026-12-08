@@ -31,7 +31,7 @@
 | Логи Autocash | `data\run.log` (stderr, основной), `data\run.out.log`, старые — `data\run.<время>.log` |
 | Сторож | задача планировщика **`Autocash watchdog`**: раз в 10 мин и при входе — `deploy/windows/autocash-watch.ps1`. Нет базы → запускает; нет процесса `autocash.cli.run` → запускает Autocash. Журнал `data\watch.log`. `-Install` / `-Uninstall` |
 | Время | Autocash работает только по **МСК (UTC+3)**; часы машины — Калининград (UTC+2), на час меньше МСК. В БД — UTC |
-| Пул | один активный аккаунт **Dmitry** (TGID 8201927395, user), часы работы — `accounts\acc_8201927395 Dmitry RUCASH\account.yaml`. **Alex Support (8052249908) выведен 2026-12-07**: файл `acc_8052249908 Alex Support.session.enc` лежит в `secrets\AutoCash Secrets\sessions_disabled\` (Telegram-сессия цела). Вернуть — перенести файл в `sessions\`, аккаунт войдёт в пул сам (после D-POOL-1 список диалогов читается без бесконечного FloodWait; на живом Telegram не проверено) |
+| Пул | один активный аккаунт **Dmitry** (TGID 8201927395, user), часы работы — `accounts\acc_8201927395 Dmitry RUCASH\account.yaml`. **Alex Support (8052249908) снова в пуле с 2026-12-08 01:38 как тестовый игрок AS 1.0** (`drive_accounts`, away для него выключен — `away.skip_accounts`, D-AS-34); до этого выведен 2026-12-07: файл `acc_8052249908 Alex Support.session.enc` лежит в `secrets\AutoCash Secrets\sessions_disabled\` (Telegram-сессия цела). Вернуть — перенести файл в `sessions\`, аккаунт войдёт в пул сам (после D-POOL-1 список диалогов читается без бесконечного FloodWait; на живом Telegram не проверено) |
 | Бот платформы касс | 7185799444; координатор Полигона — 7973286850 (`defaults.senders` → `kassa_bot`) |
 | Группа `logs` | `service_chats.logs` в `config/autocash.yaml` |
 
@@ -177,7 +177,7 @@ Telegram (Telethon, пул 1–10 аккаунтов)
 
 ## 6. Миграции
 
-Ядро — `autocash/core/storage/migrations/` (последняя `022_outbox_file.sql`). Модули — `<модуль>/<ПРЕФИКС>_migrations/` (orders — до `012_appeal_flag.sql`, SS — `008_scan_reply.sql`, AS — `010_as_operator_start.sql`, TS — `016_ts_order_marks.sql`, RM — `020_rm_asdebug.sql`, AS 1.0 — `004_as1_dop30plus.sql`, FC — `003_fc_mute.sql`, CK — `002_ck_eyes.sql`). Применяются при старте Autocash; новая миграция — только новым файлом, старые не правятся.
+Ядро — `autocash/core/storage/migrations/` (последняя `022_outbox_file.sql`). Модули — `<модуль>/<ПРЕФИКС>_migrations/` (orders — до `012_appeal_flag.sql`, SS — `008_scan_reply.sql`, AS — `010_as_operator_start.sql`, TS — `016_ts_order_marks.sql`, RM — `021_rm_kpi.sql`, AS 1.0 — `007_as1_ww.sql`, FC — `003_fc_mute.sql`, CK — `002_ck_eyes.sql`). Применяются при старте Autocash; новая миграция — только новым файлом, старые не правятся.
 
 ## 7. Состояние и открытые задачи (2026-12-01)
 
