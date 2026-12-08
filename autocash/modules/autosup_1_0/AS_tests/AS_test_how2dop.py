@@ -143,3 +143,39 @@ async def test_good_day_of_the_operator_starts_autosup(app_factory: AppFactory, 
     old = await app.db.pool.fetchrow("SELECT status, close_reason FROM as1_appeals WHERE id = $1", first)
     assert (old["status"], old["close_reason"]) == ("closed", "operator_start")
     assert not any(t.startswith("Здравствуйте!") for t in to(fake) if INSTR in t)
+
+
+DOPWW = "Подскажите, речь о депозите или о выводе?"
+CODE = "Пришлите ваш четырехзначный код вывода"
+
+
+async def test_money_not_came_asks_deposit_or_withdrawal(app_factory: AppFactory, fake: FakeTelegram,
+                                                         cfg: dict[str, Any]) -> None:
+    """D-AS-39: «средства не поступили» with no deposit or withdrawal named - «депозит или вывод?»."""
+    app, _ = await as1_app(app_factory, fake, cfg)
+    fake.post(PLAYER, PLAYER, "Здравствуйте! Результата ноль, средства так и не поступили")
+    await wait_for(lambda: said(fake, DOPWW), timeout=30, what="«депозит или вывод?»")
+    fake.post(PLAYER, PLAYER, "вывод")
+    await wait_for(lambda: said(fake, CODE), timeout=30, what="the withdrawal flow")
+    assert (await last(app))["category"] == "WW"
+
+
+async def test_money_with_the_withdrawal_named_is_the_withdrawal(app_factory: AppFactory, fake: FakeTelegram,
+                                                                 cfg: dict[str, Any]) -> None:
+    app, _ = await as1_app(app_factory, fake, cfg)
+    fake.post(PLAYER, PLAYER, "одобрили вывод, но деньги до сих пор так и не пришли")
+    await wait_for(lambda: said(fake, CODE), timeout=30, what="the withdrawal flow at once")
+    assert not said(fake, DOPWW)
+
+
+async def test_earlier_unanswered_messages_go_into_the_new_appeal(app_factory: AppFactory, fake: FakeTelegram,
+                                                                  cfg: dict[str, Any]) -> None:
+    """D-AS-39: the question written before the appeal opened (here: before Autosup was on) is read too."""
+    cfg["modules"]["autosup_1_0"]["config"]["accounts"] = []
+    app, mod = await as1_app(app_factory, fake, cfg)
+    fake.post(PLAYER, PLAYER, "3-е сутки как одобрили вывод")
+    await wait_for(lambda: app.db.pool.fetchval("SELECT count(*) FROM messages WHERE chat_id = $1", PLAYER),
+                   timeout=30, what="stored")
+    app.store.current.config.modules["autosup_1_0"].config["accounts"] = [ACCOUNT]
+    fake.post(PLAYER, PLAYER, "Где деньги")
+    await wait_for(lambda: said(fake, CODE), timeout=30, what="the withdrawal by the earlier message")

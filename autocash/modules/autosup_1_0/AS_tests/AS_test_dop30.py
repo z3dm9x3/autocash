@@ -183,4 +183,4 @@ async def test_the_directory_is_whole(app_factory: AppFactory, fake: FakeTelegra
             assert any(s == code for s, _ in d.transitions), f"no transition out of {code}"
     general = {cat for cat, level, _ in d.case_types.values() if level == "general"}
     assert general == {"DOP", "WW", "PROMO", "BLOCK"}
-    assert set(d.categories) == {"N/A", "DOP", "WW", "PROMO", "BLOCK", "OTHER"}
+    assert set(d.categories) == {"N/A", "DOP", "WW", "PROMO", "BLOCK", "OTHER", "MONEY"}

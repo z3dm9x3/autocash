@@ -55,6 +55,8 @@ ON CONFLICT (chat_id) DO UPDATE SET pts = EXCLUDED.pts, updated_at = now() WHERE
 """
 
 
+PEER_FLOOD_RETRY_S = 1200  # D-POOL-2: a PEER_FLOOD account tries to send again after 20 min
+
 @dataclass(eq=False)
 class Account:
     client: TelegramClient
@@ -356,6 +358,11 @@ class AccountPool:
             acc.restricted = restricted
             self.refresh(acc, reason)
 
+    def _retry_restricted(self, acc: Account) -> None:
+        if acc.restricted:
+            acc.restricted = False
+            self.refresh(acc, f"PEER_FLOOD: повтор отправки через {PEER_FLOOD_RETRY_S // 60} мин")
+
     def _on_pause(self, acc: Account, method: str, until: float) -> None:
         if not acc.account_id:
             return
@@ -367,8 +374,17 @@ class AccountPool:
     def apply_error(self, acc: Account, code: str, chat_id: int | None = None) -> bool:
         """A Telegram error updates the pool and the membership map (FT-10.5). True if it did."""
         if code in RESTRICTING:
+            # PEER_FLOOD (D-POOL-2): the account rests and tries again by itself after PEER_FLOOD_RETRY_S; another
+            # PEER_FLOOD restricts it again. The card in logs is pinned.
+            first = not acc.restricted
             acc.restricted = True
             self.refresh(acc, code)
+            if first and acc.account_id:
+                self._notify(logcard.card("Пул", f"PEER_FLOOD — {acc.name}: отправка остановлена", logcard.IMPORTANT)
+                             .row("аккаунт", logcard.Code(acc.account_id))
+                             .row("повтор", f"автоматически через {PEER_FLOOD_RETRY_S // 60} мин")
+                             .row("", "приём продолжается"), pin=True)
+                self._later(PEER_FLOOD_RETRY_S, partial(self._retry_restricted, acc))
         elif code in LOSING:
             self._lose(acc, code)
         elif code in CHAT_GONE and chat_id is not None:

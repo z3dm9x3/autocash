@@ -56,6 +56,7 @@ class AS10Config(BaseModel):
     # «Добрый день» of the operator (D-AS-38, as D-AS-21 of 0.5): exactly this text from the account in a private
     # dialog - Autosup takes the dialog: the player's messages since the last message of the account (at most
     # `start_hours`) become the appeal; an appeal at the operator is closed and taken again. No second greeting.
+    reply_ttl_s: float = 300.0  # a reply not sent this long is dropped, the appeal goes to the operator (D-AS-39)
     start_texts: list[str] = ["Добрый день"]
     start_hours: float = 24.0
     # The test drive (AS_drive, D-AS-34): accounts that may write to each other through as1_drive (AS_cli say);
@@ -198,6 +199,20 @@ class Autosup10Module(Module):
         self._card(f"«Добрый день»: оператор запустил автосап в диалоге {chat} ({len(msgs)} сообщ.)")
         await self._take_backlog(chat, acc, list(msgs))
 
+    async def unanswered(self, chat: int, acc: int, before: int) -> list[Any]:
+        """The player's messages before the message `before`, after the last message of the account, at most
+        `start_hours` old and in no appeal yet."""
+        pool = self.svc.db.pool
+        last = await pool.fetchval("SELECT max(msg_id) FROM messages WHERE chat_id = $1 AND account_id = $2 "
+                                   "AND sender_id = $2 AND event = 'new' AND msg_id < $3", chat, acc, before)
+        return list(await pool.fetch(
+            "SELECT DISTINCT ON (m.msg_id) m.msg_id, m.text, m.media_type, m.file_name FROM messages m "
+            "WHERE m.account_id = $1 AND m.chat_id = $2 AND m.sender_id = $2 AND m.event = 'new' AND m.msg_id < $3 "
+            "AND m.msg_id > coalesce($4::bigint, 0) AND m.msg_date > now() - make_interval(secs => $5::float8) "
+            "AND NOT EXISTS (SELECT 1 FROM as1_messages x JOIN as1_appeals a ON a.id = x.appeal_id "
+            "WHERE a.tg_id = $2 AND a.account_id = $1 AND x.msg_id = m.msg_id) ORDER BY m.msg_id, m.version DESC",
+            acc, chat, before, last, self.cfg().start_hours * 3600))
+
     def _card(self, text: str) -> None:
         self.svc.notify(logcard.card("AS1", text, logcard.NOTICE))
 
@@ -248,6 +263,11 @@ class Autosup10Module(Module):
                 back = await self.engine.returning(rec.chat_id, rec.account_id, debug=debug)
                 appeal_id = await self.engine.open(rec.chat_id, rec.account_id, "RETURN" if back else "GREET",
                                                    debug=debug, fields=back)
+                if not back and not debug:
+                    # The player's earlier messages with no answer of the account (D-AS-39): the question may be there.
+                    for m in await self.unanswered(rec.chat_id, rec.account_id, rec.msg_id):
+                        await self.engine.take(int(appeal_id), int(m["msg_id"]), at, m["text"] or "",
+                                               m["media_type"], m["file_name"])
             await self.engine.take(int(appeal_id), rec.msg_id, at, rec.text or "",
                                    row["media_type"] if row else None, row["file_name"] if row else None)
             await self.debug.flush()
@@ -269,7 +289,7 @@ class Autosup10Module(Module):
                         await AS_drive.drive(self)
                     except Exception:
                         log.exception("AS1: the drive")
-                for job in (self.engine.watch, self.engine.stuck):
+                for job in (self.engine.watch, self.engine.stuck, self.engine.stale):
                     try:
                         await job()
                     except Exception:

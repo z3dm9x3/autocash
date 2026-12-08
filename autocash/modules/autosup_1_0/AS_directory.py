@@ -15,6 +15,8 @@ from typing import Any
 NA = "N/A"  # the category and the case type before they are known
 ANY = "*"  # a transition for any other result
 
+MONEY = "MONEY"  # the pseudo-category «деньги не пришли»: deposit or withdrawal is asked (D-AS-39)
+
 
 @dataclass(frozen=True, slots=True)
 class Stage:
@@ -81,6 +83,8 @@ class Directory:
             case = next(iter(cases))
             if cats <= {self.case_types[case][0]}:
                 return case
+        if len(cats) > 1:
+            cats.discard(MONEY)  # «деньги не пришли» with a deposit or a withdrawal named: that one (D-AS-39)
         if cats:
             return next(iter(cats)) if len(cats) == 1 else "mixed"
         # Nothing but «спасибо / ок / понял» (D-AS-36): the player thanks, there is no question.

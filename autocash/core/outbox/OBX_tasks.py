@@ -87,6 +87,7 @@ class OutboundDraft:
     # D-OBX-12: a send / forward to a private dialog that, delivered, marks the dialog read up to itself (the
     # messages of the other side written after it stay unread) - a task of its own, the lowest priority.
     read_after: bool = False
+    ttl_s: float | None = None  # shorter life than the kind's TTL (D-AS-39: a stale reply is not sent)
     # send (D-SS-13): the message is a text document `file_name` with the content `file_text` (UTF-8), `text` is
     # its caption (up to 1024 characters). Only a text file; a chain step does not carry it.
     file_name: str | None = None
@@ -170,6 +171,8 @@ async def insert_outbound(
         raise ValueError("a chain needs a send or a forward bound to an account")
     dedup = draft.dedup_key or f"{parent_trace_id}:{module}:{draft.rule}"
     # A task that waits for its time lives that much longer (its TTL counts from not_before).
+    if draft.ttl_s is not None:
+        ttl_s = min(ttl_s, draft.ttl_s)
     ttl_s += draft.not_before_s or 0.0
     task_id: int | None = await conn.fetchval(
         _INSERT, draft.trace_id, parent_trace_id, dedup, module, draft.rule, draft.rule_version, draft.kind,

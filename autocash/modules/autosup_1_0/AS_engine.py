@@ -422,6 +422,20 @@ class Engine:
         return {"return_of": int(row["id"]),
                 "return_order": str(f["deposit_id"] if f.get("deposit_id") is not None else f["ww_code"])}
 
+    async def stale(self) -> None:
+        """A reply of Autosup the Outbox could not send within `reply_ttl_s` (the account restricted, FloodWait)
+        expired unsent (D-AS-39): the appeal goes to the operator - a late answer is worse than none."""
+        for row in await self.pool.fetch(
+                "SELECT DISTINCT a.id, t.rule FROM as1_appeals a JOIN outbound_tasks t ON t.chat_id = a.tg_id "
+                "AND t.dialog_account_id = a.account_id AND t.module = 'autosup_1_0' AND t.status = 'expired' "
+                "AND t.created_at >= a.opened_at AND t.rule LIKE 'as1.%' "
+                "WHERE a.status = 'open' AND NOT a.debug AND NOT (a.fields ? 'stale')"):
+            appeal_id = int(row["id"])
+            await self.pool.execute("UPDATE as1_appeals SET fields = fields || '{\"stale\": true}' WHERE id = $1",
+                                    appeal_id)
+            await self.enter(appeal_id, "HANDOVER",
+                             note=f"ответ {row['rule']} не ушёл за {_span(self.mod.cfg().reply_ttl_s)} — устарел")
+
     async def stuck(self) -> None:
         """An open appeal waiting for nothing (no reply, timer or timeout ahead) longer than STUCK_S hangs: a card
         in logs and the work goes on - a stage that reads replies reads them again, any other is entered again;
@@ -565,7 +579,8 @@ class Engine:
         if AS_greet.needed(last, datetime.now(UTC), cfg.greeting_idle_hours):
             text = f"{AS_greet.pick(datetime.now(UTC), cfg.greetings)}\n{text}"
         await self.mod.outbox(OutboundDraft(chat_id=tg_id, text=text, rule=f"as1.{stage.code}", kind="client_reply",
-                                            via_account=account_id, read_after=True, dedup_key=key))
+                                            via_account=account_id, read_after=True, dedup_key=key,
+                                            ttl_s=None if row["debug"] else cfg.reply_ttl_s))
 
     async def order_mark(self, row: Any, *, on: bool) -> None:
         """The order of the appeal is the target of its ticket (on) or no more (off): the flag «appeal» of the order
