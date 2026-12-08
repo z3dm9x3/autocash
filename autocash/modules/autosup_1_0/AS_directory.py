@@ -44,6 +44,7 @@ class Trigger:
     pattern: re.Pattern[str] | None
     media: str | None
     unless: re.Pattern[str] | None
+    case_type: str | None = None  # the trigger names the exact case type (HOW2DOP), not only the category
 
     def hit(self, text: str, media: str | None) -> bool:
         if self.media is not None:
@@ -68,9 +69,23 @@ class Directory:
     def transition(self, stage: str, result: str) -> Transition | None:
         return self.transitions.get((stage, result)) or self.transitions.get((stage, ANY))
 
+    def topic(self, messages: list[tuple[str, str | None]]) -> str:
+        """The result of the sorting of messages (text, media): an exact case type named by its triggers when no
+        other category is there (HOW2DOP); else the only category; else mixed / none."""
+        cats: set[str] = set()
+        cases: set[str] = set()
+        for text, media in messages:
+            cats |= self.categories_of(text, media)
+            cases |= {t.case_type for t in self.triggers if t.case_type and t.hit(text, media)}
+        if len(cases) == 1:
+            case = next(iter(cases))
+            if cats <= {self.case_types[case][0]}:
+                return case
+        return next(iter(cats)) if len(cats) == 1 else "mixed" if cats else "none"
+
     def categories_of(self, text: str, media: str | None) -> set[str]:
         """The categories in a message: the triggers, and the aliases of categories in the dictionary."""
-        found = {t.category for t in self.triggers if t.hit(text, media)}
+        found = {t.category for t in self.triggers if not t.case_type and t.hit(text, media)}
         padded = f" {normal(text)} "
         found |= {norm for word, norm in self.words.items()
                   if norm in self.categories and f" {word} " in padded}
@@ -104,7 +119,7 @@ async def load(db: Any) -> Directory:
     for r in await db.fetch("SELECT * FROM as1_transitions"):
         d.transitions[(r["stage"], r["result"])] = Transition(r["next_stage"], r["close"], r["set_category"],
                                                               r["set_case_type"])
-    d.triggers = [Trigger(r["category"], r["name"], _rx(r["pattern"]), r["media"], _rx(r["unless"]))
+    d.triggers = [Trigger(r["category"], r["name"], _rx(r["pattern"]), r["media"], _rx(r["unless"]), r["case_type"])
                   for r in await db.fetch("SELECT * FROM as1_triggers ORDER BY id")]
     for r in await db.fetch("SELECT kind, text FROM as1_answers"):
         d.answers.setdefault(r["kind"], set()).add(normal(r["text"]))

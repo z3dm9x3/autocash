@@ -127,10 +127,10 @@ async def test_a_player_may_not_and_restart_stage_set_manifest(
     assert to(fake, PLAYER) == [] and await app.db.pool.fetchval("SELECT count(*) FROM as1_debug") == 0
 
     fake.post(TESTER, TESTER, "/asd")
-    fake.post(TESTER, TESTER, "где мой вывод")
+    fake.post(TESTER, TESTER, "вопрос по бонусу")
     await wait_for(lambda: said(fake, TESTER, "передано оператору"), timeout=30, what="the debug handover")
     (row,) = await appeals(app)
-    assert (row["status"], row["case_type"]) == ("operator", "WW-GEN")
+    assert (row["status"], row["case_type"]) == ("operator", "PROMO-GEN")
 
     fake.post(TESTER, TESTER, "/asd restart")
     await wait_for(lambda: said(fake, TESTER, f"обращение #{row['id']} удалено"), timeout=30, what="restart")

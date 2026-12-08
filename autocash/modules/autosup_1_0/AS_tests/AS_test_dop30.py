@@ -138,9 +138,9 @@ async def test_no_topic_asks_the_question_and_a_late_deposit_is_dop30plus(
 async def test_other_categories_get_their_general_type_and_go_to_the_operator(
         app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any]) -> None:
     app, _ = await as1_app(app_factory, fake, cfg)
-    fake.post(PLAYER, PLAYER, "где мой вывод?")
+    fake.post(PLAYER, PLAYER, "у меня вопрос по бонусу")
     await wait_for(lambda: is_(app, status="operator"), timeout=30, what="handed to the operator")
-    assert await is_(app, category="WW", case_type="WW-GEN")
+    assert await is_(app, category="PROMO", case_type="PROMO-GEN")
     assert to(fake, PLAYER) == []  # the operator answers
 
 
@@ -152,17 +152,17 @@ async def test_a_new_question_after_the_extra_question_opens_a_new_appeal(
     fake.post(PLAYER, PLAYER, "депозит", )
     fake.post(PLAYER, PLAYER, "", media_type="pdf", file_name="a.pdf")
     await wait_for(lambda: said(fake, PLAYER, MORE), timeout=30, what="the extra question")
-    fake.post(PLAYER, PLAYER, "а как вывести?")
+    fake.post(PLAYER, PLAYER, "а где мой вывод?")
     await wait_for(lambda: appeals(app), what="appeals")
     await wait_for(lambda: _two(app), timeout=30, what="the new appeal")
     first, second = await appeals(app)
     assert (first["status"], first["close_reason"]) == ("closed", "new_question")
-    assert (second["category"], second["status"]) == ("WW", "operator")
+    assert (second["category"], second["stage"]) == ("WW", "WW-ASK-CODE")
 
 
 async def _two(app: App) -> bool:
     rows = await appeals(app)
-    return len(rows) == 2 and rows[1]["status"] == "operator"
+    return len(rows) == 2 and rows[1]["stage"] == "WW-ASK-CODE"
 
 
 async def test_only_players_on_the_accounts_of_the_config(app_factory: AppFactory, fake: FakeTelegram,

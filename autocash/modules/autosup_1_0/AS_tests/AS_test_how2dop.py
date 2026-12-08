@@ -1,0 +1,116 @@
+"""AS 1.0: the case HOW2DOP «как пополнить» (D-AS-33) - the instruction at once, no search of an order, then the
+extra question: «нет, спасибо» closes; «не получается» / «да» - «Сейчас помогу разобраться», the operator, the line
+in the group kpi. Fake Telegram, real PostgreSQL."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from autocash.core.app import App
+from autocash.modules.autosup_1_0.AS_module import Autosup10Module
+from autocash.modules.orders.orders_module import OrdersModule
+from autocash.modules.players.players_module import PlayersModule
+from autocash.modules.role_manager.RM_module import RoleManagerModule
+from tests.conftest import ACCOUNT, AppFactory
+from tests.fake_telegram.server import FakeTelegram
+from tests.helpers import started, wait_for
+
+PLAYER = 9632
+DEV = 9633
+KPI = -1001000009632
+INSTR = "Затем нажмите кнопку ПОПОЛНЕНИЕ."
+MORE = "Могу ещё чем-нибудь помочь?"
+HELP = "Сейчас помогу разобраться"
+RECEIPT = "Пришлите чек об оплате в формате PDF"
+FAREWELLS = ("Всегда рад помочь", "Если будут вопросы — обращайтесь, всегда рад помочь",
+             "Обращайтесь при необходимости, на связи")
+
+
+@pytest.fixture
+def cfg(config: dict[str, Any]) -> dict[str, Any]:
+    config["modules"] = {"role_manager": {}, "players": {}, "orders": {},
+                         "autosup_1_0": {"config": {"accounts": [ACCOUNT], "open_wait_s": 0.3, "reply_wait_s": 0.3,
+                                                    "greetings": ["Здравствуйте!"]}}}
+    return config
+
+
+async def as1_app(app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any], *,
+                  kpi: bool = False) -> tuple[App, Autosup10Module]:
+    fake.add_chat(PLAYER, "private", f"user {PLAYER}", members=(ACCOUNT,))
+    fake.add_chat(KPI, "supergroup", "KPI", members=(ACCOUNT,))
+    mod = Autosup10Module()
+    app = await started(app_factory(cfg=cfg, modules=[RoleManagerModule({PLAYER: "user", DEV: "dev"}),
+                                                      PlayersModule(), OrdersModule(), mod]))
+    if kpi:
+        fake.post(KPI, DEV, f"/grole {str(KPI)[4:]} kpi")
+        await wait_for(lambda: app.store.current.group_role(KPI) == "kpi", timeout=30, what="the role kpi")
+    return app, mod
+
+
+def to(fake: FakeTelegram, chat: int = PLAYER) -> list[str]:
+    return [text for _, c, text, _ in fake.sent if c == chat]
+
+
+def said(fake: FakeTelegram, text: str, chat: int = PLAYER) -> bool:
+    return any(text in t for t in to(fake, chat))
+
+
+async def last(app: App) -> Any:
+    return await app.db.pool.fetchrow("SELECT * FROM as1_appeals WHERE tg_id = $1 ORDER BY id DESC LIMIT 1", PLAYER)
+
+
+async def status_is(app: App, status: str) -> bool:
+    row = await last(app)
+    return row is not None and row["status"] == status
+
+
+@pytest.mark.parametrize("question", ["Здравствуйте, как пополнить?", "Можно через вас пополнить депозит",
+                                      "хочу сделать депозит", "Расскажите как мне пополнять"])
+async def test_how2dop_gives_the_instruction_then_the_extra_question(app_factory: AppFactory, fake: FakeTelegram,
+                                                                     cfg: dict[str, Any], question: str) -> None:
+    app, _ = await as1_app(app_factory, fake, cfg)
+    fake.post(PLAYER, PLAYER, question)
+    await wait_for(lambda: said(fake, MORE), timeout=30, what="the extra question after the instruction")
+    assert said(fake, INSTR) and not said(fake, RECEIPT)  # no search of an order
+    row = await last(app)
+    assert (row["category"], row["case_type"], row["stage"]) == ("DOP", "HOW2DOP", "MORE")
+    fake.post(PLAYER, PLAYER, "нет, спасибо")
+    await wait_for(lambda: status_is(app, "closed"), timeout=30, what="closed")
+    assert (await last(app))["close_reason"] == "done"
+    assert any(t.endswith(FAREWELLS) for t in to(fake))
+
+
+@pytest.mark.parametrize("answer", ["не получается", "Не выходит(", "да"])
+async def test_trouble_or_yes_on_the_extra_question_goes_to_the_operator(
+        app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any], answer: str) -> None:
+    app, _ = await as1_app(app_factory, fake, cfg, kpi=True)
+    await app.db.pool.execute("UPDATE rm_users SET username = 'player9632' WHERE tg_id = $1", PLAYER)
+    fake.post(PLAYER, PLAYER, "как пополнить?")
+    await wait_for(lambda: said(fake, MORE), timeout=30, what="the extra question")
+    fake.post(PLAYER, PLAYER, answer)
+    await wait_for(lambda: said(fake, HELP), timeout=30, what="«Сейчас помогу разобраться»")
+    await wait_for(lambda: status_is(app, "operator"), timeout=30, what="the operator")
+    row = await last(app)
+    await wait_for(lambda: said(fake, f"нужна помощь в обращении #{row['id']} с кейсом Как пополнить", KPI),
+                   timeout=30, what="the line in kpi")
+    assert said(fake, f"игроку @player9632 ({PLAYER})", KPI)
+
+
+async def test_a_deposit_problem_is_not_how2dop(app_factory: AppFactory, fake: FakeTelegram,
+                                                cfg: dict[str, Any]) -> None:
+    app, _ = await as1_app(app_factory, fake, cfg)
+    fake.post(PLAYER, PLAYER, "Как долго пополнение? Депозит не пришёл")
+    await wait_for(lambda: said(fake, RECEIPT), timeout=30, what="the usual deposit flow")
+    assert not said(fake, INSTR)
+    assert (await last(app))["case_type"] == "DOP-GEN"
+
+
+async def test_the_unknown_case_goes_to_kpi_as_unknown(app_factory: AppFactory, fake: FakeTelegram,
+                                                       cfg: dict[str, Any]) -> None:
+    app, _ = await as1_app(app_factory, fake, cfg, kpi=True)
+    fake.post(PLAYER, PLAYER, "здравствуйте, пополнить или вывести?? и бонус")
+    await wait_for(lambda: status_is(app, "operator"), timeout=30, what="mixed -> the operator")
+    await wait_for(lambda: said(fake, "с неизвестным кейсом", KPI), timeout=30, what="unknown case in kpi")
+    assert said(fake, "без username", KPI)

@@ -38,6 +38,8 @@ class AWConfig(BaseModel):
     away_text: str = "Здравствуйте! Сейчас нерабочее время. Мы ответим вам в рабочие часы."
     # The folders of the accounts with account.yaml; None: the one of Autosup (`modules.autosup.config`).
     accounts_dir: str | None = None
+    # Accounts that never send the away reply (a test account brought into the pool, D-AW-2, 2026-12-08).
+    skip_accounts: list[int] = []
 
 
 class AwayModule(Module):
@@ -111,6 +113,8 @@ class AwayModule(Module):
         if (rec.chat_id <= 0 or rec.sender_id != rec.chat_id or rec.origin != "external" or rec.event != "new"
                 or rec.source == "backfill" or event.msg_type in DEBUG_COMMANDS
                 or not self.person(tg_id, rec.sender_role)):
+            return
+        if rec.account_id in self.cfg().skip_accounts:
             return
         schedule = self.schedule(rec.account_id)
         at = datetime.fromtimestamp(rec.msg_date, UTC)

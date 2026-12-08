@@ -21,7 +21,8 @@ from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.modules.autosup_1_0 import AS_debug, AS_greet, AS_receipt, AS_search
 from autocash.modules.autosup_1_0.AS_directory import Stage, normal
 from autocash.modules.orders import orders_match
-from autocash.modules.ticket_system import TS_flags
+from autocash.modules.ticket_system import TS_codes, TS_flags
+from autocash.modules.ticket_system.TS_rules import code_candidates
 
 if TYPE_CHECKING:
     from autocash.modules.autosup_1_0.AS_module import Autosup10Module
@@ -188,7 +189,11 @@ class Engine:
                 "AND (fields->>'watch_at')::timestamptz <= now() "
                 "AND (status <> 'closed' OR closed_at > now() - interval '24 hours') ORDER BY id"):
             appeal_id = int(row["id"])
-            deposit = fields_of(row).get("deposit_id")
+            f = fields_of(row)
+            if f.get("ww_chat") is not None:
+                await self._watch_withdrawal(row, f)
+                continue
+            deposit = f.get("deposit_id")
             d = await self.deposit_by_id(row, int(deposit)) if deposit is not None else None
             state = "gone" if d is None else "success" if d.status == "success" else d.status
             await self.pool.execute("UPDATE as1_appeals SET fields = fields || jsonb_build_object('watch_done', "
@@ -213,40 +218,59 @@ class Engine:
         holds = [code for code, st in self.mod.directory.stages.items() if st.action == HOLD]
         for row in await self.pool.fetch("SELECT * FROM as1_appeals WHERE status = 'open' AND stage = ANY($1)",
                                          holds):
-            deposit = fields_of(row).get("deposit_id")
-            d = await self.deposit_by_id(row, int(deposit)) if deposit is not None else None
-            if d is None or d.status not in ("success", "rejected", "cancelled"):
+            f = fields_of(row)
+            if f.get("ww_chat") is not None:
+                state, _ = await self.withdrawal_state(f)
+                result = {"paid": "success", "rejected": "rejected", "gone": "cancelled"}.get(state)
+            else:
+                deposit = f.get("deposit_id")
+                d = await self.deposit_by_id(row, int(deposit)) if deposit is not None else None
+                result = d.status if d is not None and d.status in ("success", "rejected", "cancelled") else None
+            if result is None:
                 continue
             appeal_id = int(row["id"])
             await self.pool.execute("UPDATE as1_appeals SET reply_at = NULL, timer_at = NULL, timeout_at = NULL, "
                                     "fields = fields - 'hold_pending' WHERE id = $1", appeal_id)
             try:
-                await self.result(appeal_id, d.status)
+                await self.result(appeal_id, result)
             except Exception as exc:
                 await self.failed(appeal_id, exc, "enter")
 
+    async def _watch_withdrawal(self, row: Any, f: dict[str, Any]) -> None:
+        """WW<48 at the end of its 48 h from ✅: paid - the watching ends; else the case WW>48 (D-AS-35)."""
+        appeal_id = int(row["id"])
+        state, _ = await self.withdrawal_state(f)
+        await self.pool.execute("UPDATE as1_appeals SET fields = fields || jsonb_build_object('watch_done', "
+                                "$2::text) WHERE id = $1", appeal_id, state)
+        await self.journal(appeal_id, "watch", None, state)
+        if state in ("paid", "gone"):
+            return
+        await self.to_hold(row, "WW>48-START", "WW", "WW>48", "слежение WW<48: 48 ч от ✅ истекли, выплаты нет")
+
     async def to_dop30plus(self, row: Any) -> None:
-        """The deposit of the appeal is still not credited 30 min after its receipt: the case DOP>30. An appeal led by
+        await self.to_hold(row, "DOP>30-START", "DOP", "DOP>30", "слежение DOP<30: регламент 30 мин от чека истёк, "
+                                                                 "✅ нет")
+
+    async def to_hold(self, row: Any, start: str, category: str, case_type: str, why: str) -> None:
+        """The order of the appeal is still not done at the end of its regulation: the hold case. An appeal led by
         Autosup goes on there; a closed one - a new appeal about the same order (when the pair has none open); an
         appeal with the operator - a card only."""
         appeal_id = int(row["id"])
-        why = "регламент 30 мин от чека истёк, ✅ нет"
         if row["status"] == "open":
-            await self.jump(appeal_id, "DOP>30-START", "DOP", "DOP>30", f"слежение DOP<30: {why}")
+            await self.jump(appeal_id, start, category, case_type, why)
             return
         busy = await self.pool.fetchval("SELECT id FROM as1_appeals WHERE tg_id = $1 AND account_id = $2 "
                                         "AND status <> 'closed'", row["tg_id"], row["account_id"])
         if row["status"] == "operator" or busy is not None:
             other = f"; у игрока открыто обращение #{busy}" if busy and busy != appeal_id else ""
-            await self.notify(appeal_id, "требуется помощь оператора", logcard.IMPORTANT,
-                              reason=f"слежение DOP<30: {why}{other}")
+            await self.notify(appeal_id, "требуется помощь оператора", logcard.IMPORTANT, reason=f"{why}{other}")
             return
         f = fields_of(row)
+        keep: dict[str, Any] = {k: f[k] for k in ("deposit_id", "found_by", "ww_chat", "ww_msg", "ww_code") if k in f}
         new_id = await self.open(int(row["tg_id"]), int(row["account_id"]), debug=bool(row["debug"]),
-                                 fields={"deposit_id": f["deposit_id"], "found_by": f.get("found_by"),
-                                         "return_of": appeal_id})
+                                 fields={**keep, "return_of": appeal_id})
         await self.order_mark(await self.appeal(new_id), on=True)
-        await self.jump(new_id, "DOP>30-START", "DOP", "DOP>30", f"слежение DOP<30 по обращению #{appeal_id}: {why}")
+        await self.jump(new_id, start, category, case_type, f"{why} (по обращению #{appeal_id})")
 
     async def jump(self, appeal_id: int, code: str, category: str, case_type: str, note: str) -> None:
         """Move the appeal into a stage from outside its transitions (a watcher): the category and the case type set,
@@ -309,32 +333,78 @@ class Engine:
             await self.notify(appeal_id, "обращение повисло", logcard.NOTICE,
                               reason=f"{n} фразы ожидания игроку, ✅ по заявке нет")
 
+    async def order_card(self, row: Any) -> dict[str, Any] | None:
+        """The card of the order of the appeal for the pushes: chat, msg, kassa, number, MelID; None - no order.
+        A withdrawal (fields ww_chat / ww_msg / ww_code) - its card in the WW group; a deposit - its receipt card."""
+        f = fields_of(row)
+        if f.get("ww_chat") is not None:
+            w = await self.pool.fetchrow(
+                "SELECT w.mel_id, k.kassa FROM orders_withdrawals w LEFT JOIN orders_kassas k ON k.chat_id = w.chat_id "
+                "WHERE w.chat_id = $1 AND w.msg_id = $2", int(f["ww_chat"]), int(f["ww_msg"]))
+            return {"chat": int(f["ww_chat"]), "msg": int(f["ww_msg"]), "kassa": w["kassa"] if w else None,
+                    "number": f.get("ww_code"), "mel": (w["mel_id"] if w else None) or await self._mel(row),
+                    "what": f"вывод {f.get('ww_code')}"}
+        deposit = f.get("deposit_id")
+        d = await self.deposit_by_id(row, int(deposit)) if deposit is not None else None
+        if d is None:
+            return None
+        mel = await self.pool.fetchval("SELECT mel_id FROM orders_deposits WHERE deposit_id = $1", d.deposit_id)
+        return {"chat": d.chat_id, "msg": d.msg_id, "kassa": d.kassa, "number": d.deposit_id,
+                "mel": mel or await self._mel(row), "what": f"заявка {d.deposit_id}"}
+
+    async def _mel(self, row: Any) -> str:
+        mel = await self.pool.fetchval("SELECT mel_id FROM players_links WHERE tg_id = $1 AND state = 'active' "
+                                       "ORDER BY mel_id LIMIT 1", row["tg_id"])
+        return str(mel or "")
+
     async def kassa_push(self, row: Any, stage: Stage, k: int) -> None:
-        """Push k to the kassa: an answer to the receipt card of the deposit with the cashiers tagged; the text -
-        `params.kassa[k-1]` (the last for every further push)."""
+        """Push k to the kassa: an answer to the card of the order (the receipt card of a deposit, the card of a
+        withdrawal) with the cashiers tagged; the text - `params.kassa[k-1]` (the last for every further push);
+        {deposit} / {code} - the number of the order, {mel} - the MelID."""
         appeal_id = int(row["id"])
         texts = list(stage.params.get("kassa", []))
-        deposit = fields_of(row).get("deposit_id")
-        d = await self.deposit_by_id(row, int(deposit)) if deposit is not None else None
-        if not texts or d is None:
+        card = await self.order_card(row)
+        if not texts or card is None:
             return
-        if d.chat_id is None or d.msg_id is None:
+        if card["chat"] is None or card["msg"] is None:
             await self.notify(appeal_id, "кассе не написали", logcard.NOTICE,
-                              reason=f"у заявки {d.deposit_id} нет карточки с чеком")
+                              reason=f"{card['what']}: нет карточки в группе кассы")
             return
-        if int(d.chat_id) not in self.mod.svc.chats():
+        if row["debug"] and self.mod.svc.runtime().group_role(int(card["chat"])) != AS_debug.GROUP_ROLE:
+            # The debug mode never writes to a real kassa: only to a card of a group asdebug (D-AS-33).
+            await self.mod.debug.say(int(row["tg_id"]), int(row["account_id"]),
+                                     f"{AS_debug.MARK} пуш {k} кассе не отправлен: {card['what']} не из группы "
+                                     "asdebug (отладка не пишет в настоящие кассы)", key=f"kassa:{appeal_id}:{k}")
+            await self.journal(appeal_id, "kassa", None, k, "debug: не отправлен")
+            return
+        if int(card["chat"]) not in self.mod.svc.chats():
             await self.notify(appeal_id, "кассе не написали", logcard.NOTICE,
-                              reason=f"ни один аккаунт не состоит в группе {d.chat_id}")
+                              reason=f"ни один аккаунт не состоит в группе {card['chat']}")
             return
-        mel = await self.pool.fetchval("SELECT mel_id FROM orders_deposits WHERE deposit_id = $1", d.deposit_id) \
-            or await self.pool.fetchval("SELECT mel_id FROM players_links WHERE tg_id = $1 AND state = 'active' "
-                                        "ORDER BY mel_id LIMIT 1", row["tg_id"]) or ""
-        text = texts[min(k, len(texts)) - 1].format(deposit=d.deposit_id, mel=mel)
-        tags = " ".join(f"@{u}" for u in await orders_match.cashiers(self.pool, d.kassa))
+        text = texts[min(k, len(texts)) - 1].format(deposit=card["number"], code=card["number"], mel=card["mel"])
+        tags = " ".join(f"@{u}" for u in await orders_match.cashiers(self.pool, card["kassa"]))
         await self.mod.outbox(OutboundDraft(
-            chat_id=int(d.chat_id), text=f"{tags}\n{text}" if tags else text, rule="as1.kassa", kind="notify",
-            reply_to=int(d.msg_id), dedup_key=f"as1:{appeal_id}:kassa:{k}"))
+            chat_id=int(card["chat"]), text=f"{tags}\n{text}" if tags else text, rule="as1.kassa", kind="notify",
+            reply_to=int(card["msg"]), dedup_key=f"as1:{appeal_id}:kassa:{k}"))
         await self.journal(appeal_id, "kassa", None, k, text.replace("\n", " "))
+
+    # ---- withdrawals -------------------------------------------------------------------------------------------------
+    async def withdrawal_state(self, f: dict[str, Any]) -> tuple[str, datetime | None]:
+        """The state of the withdrawal of the appeal: paid (orders_paid: the requisites were paid in full) / success
+        (✅, with the moment of ✅) / rejected (❌) / open (no result yet) / gone."""
+        w = await self.pool.fetchrow(
+            "SELECT result, coalesce(edit_date, message_date) AS at, "
+            "EXISTS (SELECT 1 FROM orders_paid p WHERE p.chat_id = w.chat_id AND p.msg_id = w.msg_id) AS paid "
+            "FROM orders_withdrawals w WHERE chat_id = $1 AND msg_id = $2", int(f["ww_chat"]), int(f["ww_msg"]))
+        if w is None:
+            return "gone", None
+        if w["paid"]:
+            return "paid", w["at"]
+        if w["result"] in ("success", "bare_ok"):
+            return "success", w["at"]
+        if w["result"] in ("fail", "bare_fail"):
+            return "rejected", w["at"]
+        return "open", None
 
     async def returning(self, tg_id: int, account_id: int, *, debug: bool) -> dict[str, Any] | None:
         """The fields of a RETURN appeal when the last appeal of the pair was closed by the silence of the player
@@ -345,11 +415,12 @@ class Engine:
         if row is None or row["status"] != "closed" or row["closed_at"] is None:
             return None
         f = fields_of(row)
-        if not f.get("silent") or f.get("deposit_id") is None:
+        if not f.get("silent") or (f.get("deposit_id") is None and f.get("ww_code") is None):
             return None
         if datetime.now(UTC) - row["closed_at"] > timedelta(hours=RETURN_HOURS):
             return None
-        return {"return_of": int(row["id"]), "return_order": str(f["deposit_id"])}
+        return {"return_of": int(row["id"]),
+                "return_order": str(f["deposit_id"] if f.get("deposit_id") is not None else f["ww_code"])}
 
     async def stuck(self) -> None:
         """An open appeal waiting for nothing (no reply, timer or timeout ahead) longer than STUCK_S hangs: a card
@@ -382,10 +453,18 @@ class Engine:
             "SELECT text, media_type FROM as1_messages WHERE appeal_id = $1 AND taken_at >= $2 ORDER BY msg_date, "
             "msg_id", row["id"], row["stage_at"])
         if stage.expect == "topic":
-            found: set[str] = set()
-            for m in msgs:
-                found |= self.mod.directory.categories_of(m["text"] or "", m["media_type"])
-            return found.pop() if len(found) == 1 else "mixed" if found else "none"
+            return self.mod.directory.topic([(m["text"] or "", m["media_type"]) for m in msgs])
+        if stage.expect == "more":
+            # The extra question (D-AS-33): «не выходит / не получается» - the question is back; «нет, спасибо» -
+            # nothing more; «да» - he has a question: both go to the operator. Anything else - a new question.
+            texts = [m["text"] for m in msgs if m["text"]]
+            meant = {self.mod.directory.meaning(t) for t in texts}
+            done = self.mod.directory.answers.get("done", set())
+            if "TROUBLE" in meant:
+                return "trouble"
+            if texts and all(normal(t) in done for t in texts):
+                return "done"
+            return "yes" if "YES" in meant and "NO" not in meant else "reply"
         if stage.expect == "done":
             done = self.mod.directory.answers.get("done", set())
             texts = [normal(m["text"] or "") for m in msgs if m["text"]]
@@ -493,16 +572,41 @@ class Engine:
     async def order_mark(self, row: Any, *, on: bool) -> None:
         """The order of the appeal is the target of its ticket (on) or no more (off): the flag «appeal» of the order
         in orders, kept by Ticket System (D-TS-16). Debug appeals mark nothing."""
-        deposit = fields_of(row).get("deposit_id") if row is not None else None
-        if deposit is None or row["debug"]:
+        f = fields_of(row) if row is not None else {}
+        if f.get("ww_chat") is not None:
+            key = TS_flags.withdrawal_key(int(f["ww_chat"]), int(f["ww_msg"]))
+        elif f.get("deposit_id") is not None:
+            key = TS_flags.deposit_key(int(f["deposit_id"]))
+        else:
+            return
+        if row["debug"]:
             return
         try:
-            await TS_flags.mark(self.pool, TS_flags.deposit_key(int(deposit)), TS_flags.AUTO, f"as1:{row['id']}",
-                                on=on)
+            await TS_flags.mark(self.pool, key, TS_flags.AUTO, f"as1:{row['id']}", on=on)
         except Exception:
-            log.exception("AS1: the flag of the order %s is not set", deposit)
+            log.exception("AS1: the flag of the order %s is not set", key)
 
-    async def notify(self, appeal_id: int, what: str, kind: str, *, reason: str | None = None) -> None:
+    async def kpi(self, row: Any) -> None:
+        """The appeal went to the operator: «игроку … нужна помощь в обращении … с кейсом …» into every group with
+        the role kpi (D-AS-33). No such group - nothing."""
+        cfg = self.mod.cfg()
+        rt = self.mod.svc.runtime()
+        groups = [c for c in sorted(self.mod.svc.chats()) if c < 0 and rt.group_role(c) == "kpi"]
+        if not groups:
+            return
+        tg = int(row["tg_id"])
+        name = await self.pool.fetchval("SELECT username FROM rm_users WHERE tg_id = $1", tg)
+        case = row["case_type"]
+        known = case not in (None, "N/A")
+        text = (cfg.kpi_text if known else cfg.kpi_unknown_text).format(
+            user=f"@{name}" if name else "без username", tg=tg, appeal=row["id"],
+            case=self.mod.directory.case_types.get(case, (None, None, case))[2] if known else "")
+        for chat in groups:
+            await self.mod.outbox(OutboundDraft(chat_id=chat, text=text, rule="as1.kpi", kind="notify",
+                                                dedup_key=f"as1:kpi:{row['id']}:{chat}"))
+
+    async def notify(self, appeal_id: int, what: str, kind: str, *, reason: str | None = None,
+                     tags: list[str] | None = None) -> None:
         row = await self.appeal(appeal_id)
         d = self.mod.directory
         mark = f"{AS_debug.MARK} debug · " if row["debug"] else ""
@@ -514,6 +618,8 @@ class Engine:
         c.row("стадия", logcard.Code(row["stage"]), f" — {stage.title}" if stage else "")
         if reason:
             c.row("причина", reason)
+        if tags:
+            c.row("позвать", " ".join(f"@{t.lstrip('@')}" for t in tags))
         self.mod.svc.notify(c, dedup_key=f"as1:log:{appeal_id}:{what}:{row['stage']}")
 
 
@@ -552,9 +658,12 @@ async def _handover(e: Engine, row: Any, stage: Stage) -> str | None:
     why = await e.pool.fetchrow("SELECT before, note FROM as1_journal WHERE appeal_id = $1 AND field = 'stage' "
                                 "ORDER BY id DESC LIMIT 1", row["id"])
     reason = (why["note"] or f"нет сценария после стадии {why['before']}") if why is not None else None
-    await e.notify(int(row["id"]), "требуется помощь оператора", logcard.IMPORTANT, reason=reason)
+    await e.notify(int(row["id"]), "требуется помощь оператора", logcard.IMPORTANT, reason=reason,
+                   tags=e.mod.cfg().operator_tags)
     if row["debug"]:
         await e.mod.debug.handover(row)
+    else:
+        await e.kpi(await e.appeal(int(row["id"])))
     return None
 
 
@@ -647,6 +756,44 @@ async def _deposit_status(e: Engine, row: Any, stage: Stage) -> str | None:
     return "lt30"
 
 
+async def _find_withdrawal(e: Engine, row: Any, stage: Stage) -> str | None:
+    """The withdrawal of the appeal by a 4-sign code in the messages of the player (TS_codes: his TGID, his MelIDs,
+    his PlayerID - D-TS-5): found / no_code / not_found. Debug: the player of /asd as, else the tester."""
+    msgs = await e.pool.fetch("SELECT text FROM as1_messages WHERE appeal_id = $1 ORDER BY msg_date DESC, msg_id DESC",
+                              row["id"])
+    codes = [c for m in msgs for c in code_candidates(m["text"] or "")]
+    if not codes:
+        return "no_code"
+    st = e.mod.debug.of(row)
+    tg = st.as_tg if st is not None and st.as_tg is not None else int(row["tg_id"])
+    w = await TS_codes.find(e.pool, tg, codes)
+    if w is None:
+        await e.journal(int(row["id"]), "withdrawal", None, None, f"коды {', '.join(codes)}: не найден")
+        return "not_found"
+    await e.pool.execute("UPDATE as1_appeals SET fields = fields || jsonb_build_object('ww_chat', $2::bigint, "
+                         "'ww_msg', $3::bigint, 'ww_code', $4::text, 'found_by', $5::text) WHERE id = $1",
+                         row["id"], w.chat_id, w.msg_id, w.code, w.by)
+    await e.journal(int(row["id"]), "withdrawal", None, w.code, f"{w.describe()}, по {w.by}")
+    await e.order_mark(await e.appeal(int(row["id"])), on=True)
+    return "found"
+
+
+async def _withdrawal_status(e: Engine, row: Any, stage: Stage) -> str | None:
+    """The state of the found withdrawal: paid / lt48 (✅ less than `hours` ago) / gt48 / rejected / open / gone.
+    lt48 with `params.watch`: at the end of the hours it is checked again (Engine.watch)."""
+    f = fields_of(await e.appeal(int(row["id"])))
+    state, at = await e.withdrawal_state(f)
+    if state != "success" or at is None:
+        return state
+    hours = float(stage.params.get("hours", 48))
+    if datetime.now(UTC) - at >= timedelta(hours=hours):
+        return "gt48"
+    if stage.params.get("watch"):
+        await e.pool.execute("UPDATE as1_appeals SET fields = fields - 'watch_done' || jsonb_build_object("
+                             "'watch_at', $2::timestamptz) WHERE id = $1", row["id"], at + timedelta(hours=hours))
+    return "lt48"
+
+
 async def _escalate(e: Engine, row: Any, stage: Stage) -> str | None:
     """DOP>30-START: «на ускорение» to the player and push 1 to the kassa; the hold counts from here."""
     await e.pool.execute("UPDATE as1_appeals SET fields = (fields - 'hold_pending' - 'hold_used') || "
@@ -689,7 +836,7 @@ async def _restore(e: Engine, row: Any, stage: Stage) -> str | None:
     await e.pool.execute(
         "UPDATE as1_appeals SET category = $2, case_type = $3, fields = fields || $4::jsonb WHERE id = $1",
         appeal_id, old["category"], old["case_type"],
-        json.dumps({k: of[k] for k in ("deposit_id", "found_by") if k in of}))
+        json.dumps({k: of[k] for k in ("deposit_id", "found_by", "ww_chat", "ww_msg", "ww_code") if k in of}))
     await e.journal(appeal_id, "category", row["category"], old["category"], f"возврат к #{old['id']}")
     await e.journal(appeal_id, "case_type", row["case_type"], old["case_type"], f"возврат к #{old['id']}")
     await e.order_mark(await e.appeal(appeal_id), on=True)
@@ -697,13 +844,12 @@ async def _restore(e: Engine, row: Any, stage: Stage) -> str | None:
 
 
 async def _classify(e: Engine, row: Any, stage: Stage) -> str | None:
-    """SORT: the category by every message of the appeal (those before the last question too)."""
-    found: set[str] = set()
-    for m in await e.pool.fetch("SELECT text, media_type FROM as1_messages WHERE appeal_id = $1", row["id"]):
-        found |= e.mod.directory.categories_of(m["text"] or "", m["media_type"])
-    return found.pop() if len(found) == 1 else "mixed" if found else "none"
+    """SORT: the category (or the exact case) by every message of the appeal (those before the last question too)."""
+    msgs = await e.pool.fetch("SELECT text, media_type FROM as1_messages WHERE appeal_id = $1", row["id"])
+    return e.mod.directory.topic([(m["text"] or "", m["media_type"]) for m in msgs])
 
 
 ACTIONS = {"wait": _wait, "ask": _ask, "send": _send, "farewell": _farewell, "handover": _handover,
            "find_deposit": _find_deposit, "deposit_status": _deposit_status, "restore": _restore,
-           "classify": _classify, "escalate": _escalate, HOLD: _hold, "send_open": _send_open}
+           "classify": _classify, "escalate": _escalate, HOLD: _hold, "send_open": _send_open,
+           "find_withdrawal": _find_withdrawal, "withdrawal_status": _withdrawal_status}

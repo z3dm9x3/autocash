@@ -153,9 +153,9 @@ async def test_credited_out_of_hours_waits_for_the_morning(app_factory: AppFacto
     app, _ = await as1_app(app_factory, fake, cfg)
     await into_hold(app, fake, 1539300)
     await credited(app, 1539300)
-    await wait_for(lambda: stage_is(app, "DOP>30-DONE"), timeout=30, what="the final stage")
+    await wait_for(lambda: _deferred(app), timeout=30, what="the final stage deferred to the working hours")
     row = await last(app)
-    assert row["timer_at"] is not None and row["timer_at"] > datetime.now(UTC)
+    assert row["stage"] == "DOP>30-DONE" and row["timer_at"] > datetime.now(UTC)
     assert not said(fake, DONE)
 
 
@@ -179,3 +179,8 @@ async def test_dop30_turns_into_dop30plus(app_factory: AppFactory, fake: FakeTel
 async def _closed(app: App) -> bool:
     row = await last(app)
     return row is not None and row["status"] == "closed"
+
+
+async def _deferred(app: App) -> bool:
+    row = await last(app)
+    return row is not None and row["stage"] == "DOP>30-DONE" and row["timer_at"] is not None

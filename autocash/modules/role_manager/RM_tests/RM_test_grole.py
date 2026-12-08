@@ -58,7 +58,7 @@ async def test_tables_roles_and_the_seed(app_factory: AppFactory, fake: FakeTele
                                                        "manager", "admin", "dev"}
     assert {c for c, s in roles if s == "group"} == {"other", "tech", "dop", "ww", "cbc", "cbcdb", "focus", "ts",
                                                            "bufferbox", "index", "polygon", "sup",
-                                                           "failcheck", "wwlogs", "command", "asdebug"}
+                                                           "failcheck", "wwlogs", "command", "asdebug", "kpi"}
     users = {r["tg_id"]: r["role"] for r in await app.db.pool.fetch("SELECT tg_id, role FROM rm_users")}
     assert users == {ADMIN: "admin", DEV: "dev", MANAGER: "manager"}
     rights = await app.db.pool.fetch("SELECT role, command FROM rm_permissions")

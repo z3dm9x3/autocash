@@ -21,7 +21,7 @@ from pydantic import BaseModel
 from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.modules.api import Context, Event, Module, Services
 from autocash.modules.autosup import AS_accounts
-from autocash.modules.autosup_1_0 import AS_debug, AS_directory
+from autocash.modules.autosup_1_0 import AS_debug, AS_directory, AS_drive
 from autocash.modules.autosup_1_0.AS_engine import Engine
 from autocash.modules.role_manager.RM_module import SERVICE_USERS
 
@@ -44,7 +44,13 @@ class AS10Config(BaseModel):
     receipt_window_hours: float = 3.0  # a PDF and the card with the receipt of the same payment (D-AS-24)
     operator_idle_hours: float = 24.0  # an appeal handed to the operator closes after this silence of the player
     debug_users: list[int] = []  # /asd: testers besides the staff of the level support and higher (D-AS-30)
-    accounts_dir: str = "accounts"  # the folders of the accounts with account.yaml: the working hours (D-AS-32)
+    operator_tags: list[str] = []  # @usernames called in the logs card «требуется помощь оператора» (D-AS-33)
+    kpi_text: str = "игроку {user} ({tg}) нужна помощь в обращении #{appeal} с кейсом {case}"
+    kpi_unknown_text: str = "игроку {user} ({tg}) нужна помощь в обращении #{appeal} с неизвестным кейсом"
+    accounts_dir: str = "accounts"
+    # The test drive (AS_drive, D-AS-34): accounts that may write to each other through as1_drive (AS_cli say);
+    # the first is the test player: its side of these dialogs is never led by Autosup.
+    drive_accounts: list[int] = []  # the folders of the accounts with account.yaml: the working hours (D-AS-32)
 
 
 class Autosup10Module(Module):
@@ -107,16 +113,23 @@ class Autosup10Module(Module):
         rec = event.record
         if rec.chat_id <= 0 or rec.event != "new" or rec.source == "backfill":
             return
+        drive = self.cfg().drive_accounts
+        if drive and rec.account_id == drive[0] and rec.chat_id in drive:
+            return  # the test player (the first of drive_accounts) never leads its own dialogs with the tested
         # /asd: written by the account of the pool itself in any private dialog (for the person of the dialog), or by a
         # tester to the account (D-AS-30).
         own = rec.sender_id == rec.account_id and rec.origin == "human"
+        # A test player that is itself an account of the pool (drive_accounts, D-AS-34): its messages come as
+        # «human», not «external»; in the dialog of another account it is a person like any other.
+        external = rec.origin == "external" or (
+            rec.origin == "human" and rec.sender_id != rec.account_id and rec.sender_id in self.cfg().drive_accounts)
         if event.msg_type in AS_debug.COMMAND_TYPES and (own or (rec.sender_id == rec.chat_id
-                                                                 and rec.origin == "external")):
+                                                                 and external)):
             async with self._lock:
                 await self.debug.command(rec, ctx, own=own)
                 await self.debug.flush()
             return
-        if rec.sender_id != rec.chat_id or rec.origin != "external":
+        if rec.sender_id != rec.chat_id or not external:
             return
         # The debug mode (/asd): Autosup 1.0 leads the tester on any account, whatever his role (D-AS-30).
         debug = self.debug.state(rec.chat_id, rec.account_id) is not None
@@ -154,6 +167,11 @@ class Autosup10Module(Module):
             # The watchers (D-AS-31): DOP<30 at the end of its regulation; appeals that hang.
             if now >= self._watch_at:
                 self._watch_at = now + timedelta(seconds=WATCH_EVERY_S)
+                if self.cfg().drive_accounts:
+                    try:
+                        await AS_drive.drive(self)
+                    except Exception:
+                        log.exception("AS1: the drive")
                 for job in (self.engine.watch, self.engine.stuck):
                     try:
                         await job()
