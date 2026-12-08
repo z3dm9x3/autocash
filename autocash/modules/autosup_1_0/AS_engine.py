@@ -467,7 +467,10 @@ class Engine:
             "SELECT text, media_type FROM as1_messages WHERE appeal_id = $1 AND taken_at >= $2 ORDER BY msg_date, "
             "msg_id", row["id"], row["stage_at"])
         if stage.expect == "topic":
-            return self.mod.directory.topic([(m["text"] or "", m["media_type"]) for m in msgs])
+            got = self.mod.directory.topic([(m["text"] or "", m["media_type"]) for m in msgs])
+            if got == "mixed" and stage.step == 1 and fields_of(row).get("forced"):
+                return "none"  # started by «Добрый день» (D-AS-41): «Какой у вас вопрос?», not the operator
+            return got
         if stage.expect == "more":
             # The extra question (D-AS-33): «не выходит / не получается» - the question is back; «нет, спасибо» -
             # nothing more; «да» - he has a question: both go to the operator. Anything else - a new question.
@@ -505,6 +508,8 @@ class Engine:
                                         move.set_case_type)
                 await self.journal(appeal_id, "case_type", row["case_type"], move.set_case_type)
                 await self.notify(appeal_id, f"тип кейса — {d.case_types[move.set_case_type][2]}", logcard.INFO)
+                if move.next_stage != "HANDOVER":
+                    await self.eyes(row, move.set_category or row["category"], move.set_case_type)
             if move.close is not None:
                 await self.close(appeal_id, move.close, silent=result == "timeout")
                 return
@@ -570,6 +575,27 @@ class Engine:
         return await AS_search.deposit_by_id(self.pool, number)
 
     # ---- writing ------------------------------------------------------------------------------------------------
+    async def eyes(self, row: Any, category: str | None, case: str) -> None:
+        """👀 on the message of the player where the case was found (else his first one): Autosup took the appeal
+        (D-AS-41). Once per appeal; not in debug."""
+        if row["debug"] or fields_of(row).get("eyes"):
+            return
+        d = self.mod.directory
+        msgs = await self.pool.fetch("SELECT msg_id, text, media_type FROM as1_messages WHERE appeal_id = $1 "
+                                     "ORDER BY msg_date, msg_id", row["id"])
+        if not msgs:
+            return
+        hit = next((m for m in msgs if any(t.case_type == case and t.hit(m["text"] or "", m["media_type"])
+                                           for t in d.triggers)), None)
+        hit = hit or next((m for m in msgs if category in d.categories_of(m["text"] or "", m["media_type"])),
+                          msgs[0])
+        await self.pool.execute("UPDATE as1_appeals SET fields = fields || '{\"eyes\": true}'::jsonb WHERE id = $1",
+                                row["id"])
+        await self.mod.outbox(OutboundDraft(
+            chat_id=int(row["tg_id"]), text=self.mod.cfg().taken_reaction, rule="as1.eyes", kind="notify",
+            action="react", target_msg_id=int(hit["msg_id"]), via_account=int(row["account_id"]),
+            dedup_key=f"as1:{row['id']}:eyes"))
+
     async def say(self, row: Any, stage: Stage, text: str) -> None:
         """A message to the player; the first of the day (or after the idle hours) starts with a greeting."""
         cfg = self.mod.cfg()

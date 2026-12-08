@@ -197,3 +197,38 @@ async def test_no_appeal_while_the_operator_leads_the_dialog(app_factory: AppFac
     assert await last(app) is None and to(fake) == []
     fake.post(PLAYER, ACCOUNT, "Добрый день")
     await wait_for(lambda: said(fake, MORE), timeout=30, what="the instruction after «Добрый день»")
+
+
+async def test_eyes_on_the_message_with_the_case(app_factory: AppFactory, fake: FakeTelegram,
+                                                 cfg: dict[str, Any]) -> None:
+    """D-AS-41: 👀 on the player's message where the case was found, once."""
+    _app, _ = await as1_app(app_factory, fake, cfg)
+    fake.post(PLAYER, PLAYER, "Здравствуйте")
+    msg = fake.post(PLAYER, PLAYER, "как пополнить?")
+    await wait_for(lambda: said(fake, MORE), timeout=30, what="the instruction")
+    await wait_for(lambda: any(r[1] == PLAYER and r[3] == "👀" for r in fake.reactions), timeout=30, what="👀")
+    eyes = [r for r in fake.reactions if r[1] == PLAYER and r[3] == "👀"]
+    assert len(eyes) == 1 and eyes[0][2] == msg.id_for(ACCOUNT)
+
+
+async def test_deposit_and_withdrawal_together_asks_which(app_factory: AppFactory, fake: FakeTelegram,
+                                                           cfg: dict[str, Any]) -> None:
+    """D-AS-41: «не приходит ни деп, ни вывод» - «депозит или вывод?», not the operator."""
+    await as1_app(app_factory, fake, cfg)
+    fake.post(PLAYER, PLAYER, "проблемы с пополнением и выводом не приходит не Деп не вывод")
+    await wait_for(lambda: said(fake, DOPWW), timeout=30, what="«депозит или вывод?»")
+    fake.post(PLAYER, PLAYER, "вывод")
+    await wait_for(lambda: said(fake, CODE), timeout=30, what="the withdrawal")
+
+
+async def test_good_day_on_a_mixed_question_asks_the_topic(app_factory: AppFactory, fake: FakeTelegram,
+                                                          cfg: dict[str, Any]) -> None:
+    """D-AS-41: started by «Добрый день», a mixed question is asked («Какой у вас вопрос?»), not handed over."""
+    app, _ = await as1_app(app_factory, fake, cfg)
+    fake.post(PLAYER, PLAYER, "здравствуйте, пополнить или вывести?? и бонус")
+    await wait_for(lambda: status_is(app, "operator"), timeout=30, what="mixed -> the operator")
+    fake.post(PLAYER, ACCOUNT, "Добрый день")
+    await wait_for(lambda: status_is(app, "open"), timeout=30, what="taken by Autosup")
+    await wait_for(lambda: app.db.pool.fetchval(
+        "SELECT stage = 'ASK-TOPIC' FROM as1_appeals WHERE tg_id = $1 ORDER BY id DESC LIMIT 1", PLAYER),
+        timeout=30, what="«Какой у вас вопрос?»")

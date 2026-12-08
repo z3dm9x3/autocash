@@ -58,6 +58,7 @@ class AS10Config(BaseModel):
     # `start_hours`) become the appeal; an appeal at the operator is closed and taken again. No second greeting.
     reply_ttl_s: float = 300.0  # a reply not sent this long is dropped, the appeal goes to the operator (D-AS-39)
     start_texts: list[str] = ["Добрый день"]
+    taken_reaction: str = "👀"  # on the player's message with the case when Autosup takes the appeal (D-AS-41)
     operator_pause_min: float = 30.0  # the operator wrote to the player this recently - no new appeal (D-AS-40)
     start_hours: float = 24.0
     # The test drive (AS_drive, D-AS-34): accounts that may write to each other through as1_drive (AS_cli say);
@@ -162,7 +163,9 @@ class Autosup10Module(Module):
         async with self._lock:
             try:
                 back = await self.engine.returning(chat, acc, debug=False)
-                appeal_id = await self.engine.open(chat, acc, "RETURN" if back else "GREET", debug=False, fields=back)
+                # Started by the operator (D-AS-41): a mixed question is asked, not handed back to him.
+                appeal_id = await self.engine.open(chat, acc, "RETURN" if back else "GREET", debug=False,
+                                                   fields={**(back or {}), "forced": True})
                 for m in msgs:
                     await self.engine.take(int(appeal_id), int(m["msg_id"]), now, m["text"] or "", m["media_type"],
                                            m["file_name"])

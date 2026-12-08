@@ -85,6 +85,8 @@ class Directory:
                 return case
         if len(cats) > 1:
             cats.discard(MONEY)  # «деньги не пришли» with a deposit or a withdrawal named: that one (D-AS-39)
+        if cats == {"DOP", "WW"}:
+            return MONEY  # «не приходит ни деп, ни вывод»: «депозит или вывод?» (D-AS-41)
         if cats:
             return next(iter(cats)) if len(cats) == 1 else "mixed"
         # Nothing but «спасибо / ок / понял» (D-AS-36): the player thanks, there is no question.
