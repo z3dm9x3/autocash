@@ -21,6 +21,7 @@ import asyncpg
 from autocash.modules.autosup_1_0.AS_cli import DEFAULT_ENV, dsn
 
 PLAYER, TESTED = 8052249908, 8201927395  # Alex Support (the test player) -> Dmitry (the account under test)
+PAUSE_S = 8.0  # between the steps: the tested account is a working one, its sends stay far below FloodWait
 LOG = Path(__file__).resolve().parents[3] / "knowledge" / "acceptance" / "as1_live_log.md"
 
 
@@ -32,28 +33,33 @@ class Step:
 
 
 SCENARIOS: dict[str, list[Step]] = {
-    "how2dop_thanks": [Step("/asd restart", ["as1.debug"], 30),
+    "how2dop_thanks": [Step("/asd restart", ["as1.debug"], 90),
                        Step("Здравствуйте, как можно пополнить счет?", ["as1.HOW2DOP-INSTR", "as1.MORE"]),
                        Step("нет, спасибо", ["as1.BYE"])],
-    "how2dop_trouble": [Step("/asd restart", ["as1.debug"], 30),
+    "how2dop_trouble": [Step("/asd restart", ["as1.debug"], 90),
                         Step("Можно через вас пополнить депозит", ["as1.HOW2DOP-INSTR", "as1.MORE"]),
                         Step("не получается", ["as1.HELP"])],
-    "how2dop_yes": [Step("/asd restart", ["as1.debug"], 30),
+    "how2dop_yes": [Step("/asd restart", ["as1.debug"], 90),
                     Step("хочу сделать депозит, как?", ["as1.HOW2DOP-INSTR", "as1.MORE"]),
                     Step("да", ["as1.HELP"])],
-    "new_question": [Step("/asd restart", ["as1.debug"], 30),
+    "new_question": [Step("/asd restart", ["as1.debug"], 90),
                      Step("Расскажите как мне пополнять", ["as1.HOW2DOP-INSTR", "as1.MORE"]),
                      Step("а где мой вывод?", ["as1.WW-ASK-CODE"])],
-    "how2ww": [Step("/asd restart", ["as1.debug"], 30),
+    "how2ww": [Step("/asd restart", ["as1.debug"], 90),
                Step("Хочу вывести деньги, как?", ["as1.HOW2WW-INSTR", "as1.MORE"]),
                Step("спасибо", ["as1.BYE"])],
-    "ww_unknown_code": [Step("/asd restart", ["as1.debug"], 30),
+    "ww_unknown_code": [Step("/asd restart", ["as1.debug"], 90),
                         Step("где мой вывод", ["as1.WW-ASK-CODE"]),
                         Step("Zq9x", [])],
-    "no_topic": [Step("/asd restart", ["as1.debug"], 30),
+    "no_topic": [Step("/asd restart", ["as1.debug"], 90),
                  Step("Здравствуйте", ["as1.ASK-TOPIC"]),
                  Step("как пополнить?", ["as1.HOW2DOP-INSTR", "as1.MORE"])],
-    "deposit_problem": [Step("/asd restart", ["as1.debug"], 30),
+    "how2dop_variants": [Step("/asd restart", ["as1.debug"], 90),
+                         Step("Сейчас можно пополнить етот телеграм рабочий да", ["as1.HOW2DOP-INSTR", "as1.MORE"]),
+                         Step("ок спасибо", ["as1.BYE"])],
+    "mixed": [Step("/asd restart", ["as1.debug"], 90),
+              Step("хочу пополнить и вывести, бонус не пришёл", [])],
+    "deposit_problem": [Step("/asd restart", ["as1.debug"], 90),
                         Step("Как долго пополнение? депозит не пришёл", ["as1.DOP-ASK-RECEIPT"])],
 }
 
@@ -85,6 +91,7 @@ async def run(conn: asyncpg.Connection, name: str, steps: list[Step]) -> tuple[b
         elif bad:
             return False, f"«{step.text}»: нет {bad}, пришло {got}"
         notes.append(f"«{step.text}» → {', '.join(g for g in got if g != 'as1.debug') or '—'}")
+        await asyncio.sleep(PAUSE_S)
     return True, "; ".join(notes)
 
 

@@ -31,3 +31,33 @@
 - ✅ new_question: «/asd restart» → —; «Расскажите как мне пополнять» → as1.HOW2DOP-INSTR, as1.MORE; «а где мой вывод?» → as1.WW-ASK-CODE
 
 Итог: 4 из 4
+
+### 2026-12-08 02:28 — сценарии how2dop_variants, how2dop_trouble, mixed, deposit_problem
+
+- ❌ how2dop_variants: «ок спасибо»: нет ['as1.BYE'], пришло ['as1.ASK-TOPIC']
+- ✅ how2dop_trouble: «/asd restart» → —; «Можно через вас пополнить депозит» → as1.HOW2DOP-INSTR, as1.MORE; «не получается» → as1.HELP
+- ✅ mixed: «/asd restart» → —; «хочу пополнить и вывести, бонус не пришёл» → —
+- ✅ deposit_problem: «/asd restart» → —; «Как долго пополнение? депозит не пришёл» → as1.DOP-ASK-RECEIPT
+
+Итог: 3 из 4
+
+### 2026-12-08 02:47 — сценарии how2dop_variants, how2dop_thanks
+
+- ❌ how2dop_variants: «/asd restart»: нет ['as1.debug'], пришло []
+- ❌ how2dop_thanks: «/asd restart»: нет ['as1.debug'], пришло []
+
+Итог: 0 из 2
+
+### 2026-12-08 02:48 — сценарии how2dop_variants, how2dop_thanks
+
+- ✅ how2dop_variants: «/asd restart» → —; «Сейчас можно пополнить етот телеграм рабочий да» → as1.HOW2DOP-INSTR, as1.MORE; «ок спасибо» → as1.BYE
+- ✅ how2dop_thanks: «/asd restart» → —; «Здравствуйте, как можно пополнить счет?» → as1.HOW2DOP-INSTR, as1.MORE; «нет, спасибо» → as1.BYE
+
+Итог: 2 из 2
+
+### Итерация 1 (2026-12-08 ~03:30 МСК) — итог
+- run.log: ошибок нет; зависших обращений (open без ожиданий) нет.
+- ⚠️ 02:12 FloodWait 29 с у Dmitry на отправке: прогоны шли 20–25 отправок/мин (трасса /asd, ответы, «прочитано»). Предохранитель OBX снизил лимиты Dmitry вдвое (держится до `/obx reset` вручную). Меры: `/asd trace off`, паузы между шагами (`PAUSE_S`), сейчас ≤ 13 отправок/мин, повторов FloodWait нет.
+- ❌→✅ «ок спасибо» не считался закрывающим ответом (в справочнике только «ок» и «спасибо» по отдельности): на доп. вопрос был бы новым вопросом, после закрытия — «Какой у вас вопрос?». Исправлено: ответ «done», если каждое слово — закрывающее (`Directory.is_done`); новое обращение из одних благодарностей закрывается молча (`thanks`, `008_as1_thanks.sql`, D-AS-36). Тест добавлен, 38/38.
+- Инфраструктура: первые ~1–2 мин после перезапуска Alex отправляет медленно — первый шаг сценариев ждёт 90 с.
+- Живые сценарии итерации: how2dop_variants ✅, how2dop_trouble ✅, mixed ✅, deposit_problem ✅, how2dop_thanks ✅.

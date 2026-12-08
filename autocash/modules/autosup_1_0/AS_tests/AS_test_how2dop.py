@@ -114,3 +114,11 @@ async def test_the_unknown_case_goes_to_kpi_as_unknown(app_factory: AppFactory, 
     await wait_for(lambda: status_is(app, "operator"), timeout=30, what="mixed -> the operator")
     await wait_for(lambda: said(fake, "с неизвестным кейсом", KPI), timeout=30, what="unknown case in kpi")
     assert said(fake, "без username", KPI)
+
+
+async def test_thanks_alone_after_the_close_is_closed_silently(app_factory: AppFactory, fake: FakeTelegram,
+                                                                cfg: dict[str, Any]) -> None:
+    app, _ = await as1_app(app_factory, fake, cfg)
+    fake.post(PLAYER, PLAYER, "ок спасибо")
+    await wait_for(lambda: status_is(app, "closed"), timeout=30, what="closed at once")
+    assert (await last(app))["close_reason"] == "done" and to(fake) == []

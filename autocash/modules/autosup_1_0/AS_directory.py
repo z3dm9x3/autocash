@@ -81,7 +81,17 @@ class Directory:
             case = next(iter(cases))
             if cats <= {self.case_types[case][0]}:
                 return case
-        return next(iter(cats)) if len(cats) == 1 else "mixed" if cats else "none"
+        if cats:
+            return next(iter(cats)) if len(cats) == 1 else "mixed"
+        # Nothing but «спасибо / ок / понял» (D-AS-36): the player thanks, there is no question.
+        texts = [text for text, _ in messages if text]
+        return "thanks" if texts and all(self.is_done(t) for t in texts) else "none"
+
+    def is_done(self, text: str) -> bool:
+        """An answer «nothing more»: the whole of it is an answer `done`, or every word of it is («ок спасибо»)."""
+        done = self.answers.get("done", set())
+        n = normal(text)
+        return bool(n) and (n in done or all(w in done for w in n.split()))
 
     def categories_of(self, text: str, media: str | None) -> set[str]:
         """The categories in a message: the triggers, and the aliases of categories in the dictionary."""

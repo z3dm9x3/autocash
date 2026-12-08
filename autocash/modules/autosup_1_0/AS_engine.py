@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 from autocash.core import logcard
 from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.modules.autosup_1_0 import AS_debug, AS_greet, AS_receipt, AS_search
-from autocash.modules.autosup_1_0.AS_directory import Stage, normal
+from autocash.modules.autosup_1_0.AS_directory import Stage
 from autocash.modules.orders import orders_match
 from autocash.modules.ticket_system import TS_codes, TS_flags
 from autocash.modules.ticket_system.TS_rules import code_candidates
@@ -459,16 +459,14 @@ class Engine:
             # nothing more; «да» - he has a question: both go to the operator. Anything else - a new question.
             texts = [m["text"] for m in msgs if m["text"]]
             meant = {self.mod.directory.meaning(t) for t in texts}
-            done = self.mod.directory.answers.get("done", set())
             if "TROUBLE" in meant:
                 return "trouble"
-            if texts and all(normal(t) in done for t in texts):
+            if texts and all(self.mod.directory.is_done(t) for t in texts):
                 return "done"
             return "yes" if "YES" in meant and "NO" not in meant else "reply"
         if stage.expect == "done":
-            done = self.mod.directory.answers.get("done", set())
-            texts = [normal(m["text"] or "") for m in msgs if m["text"]]
-            return "done" if texts and all(t in done for t in texts) else "reply"
+            texts = [m["text"] for m in msgs if m["text"]]
+            return "done" if texts and all(self.mod.directory.is_done(t) for t in texts) else "reply"
         if stage.expect == "yes":
             meant = {self.mod.directory.meaning(m["text"]) for m in msgs if m["text"]}
             return "yes" if "YES" in meant and "NO" not in meant else "reply"
