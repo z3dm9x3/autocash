@@ -45,6 +45,7 @@ class AS10Config(BaseModel):
     operator_idle_hours: float = 24.0  # an appeal handed to the operator closes after this silence of the player
     debug_users: list[int] = []  # /asd: testers besides the staff of the level support and higher (D-AS-30)
     operator_tags: list[str] = []  # @usernames called in the logs card «требуется помощь оператора» (D-AS-33)
+    kpi_roles: list[str] = ["focus", "kpi"]  # the groups of the KPI line (customer 2026-12-08: the group focus)
     kpi_text: str = "игроку {user} ({tg}) нужна помощь в обращении #{appeal} с кейсом {case}"
     kpi_unknown_text: str = "игроку {user} ({tg}) нужна помощь в обращении #{appeal} с неизвестным кейсом"
     accounts_dir: str = "accounts"

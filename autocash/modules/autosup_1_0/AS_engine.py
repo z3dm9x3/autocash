@@ -589,7 +589,7 @@ class Engine:
         the role kpi (D-AS-33). No such group - nothing."""
         cfg = self.mod.cfg()
         rt = self.mod.svc.runtime()
-        groups = [c for c in sorted(self.mod.svc.chats()) if c < 0 and rt.group_role(c) == "kpi"]
+        groups = [c for c in sorted(self.mod.svc.chats()) if c < 0 and rt.group_role(c) in cfg.kpi_roles]
         if not groups:
             return
         tg = int(row["tg_id"])
