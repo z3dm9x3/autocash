@@ -83,13 +83,15 @@ async def test_how2ww_gives_the_instruction(app_factory: AppFactory, fake: FakeT
     assert (row["category"], row["case_type"]) == ("WW", "HOW2WW")
 
 
-async def test_ww_less_than_48_asks_the_code_and_gives_the_term(app_factory: AppFactory, fake: FakeTelegram,
-                                                               cfg: dict[str, Any]) -> None:
+async def test_ww_less_than_48_offers_the_withdrawal_and_gives_the_term(
+        app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any]) -> None:
+    """D-AS-42: no code in the message - «Обращаетесь по выводу …?» of his newest withdrawal; «да» - WW<48."""
     app, _ = await as1_app(app_factory, fake, cfg)
     await withdrawal(app, "bUYf", hours_from_ok=5)
     fake.post(PLAYER, PLAYER, "где мой вывод?")
-    await wait_for(lambda: said(fake, CODE_Q), timeout=30, what="the code asked")
-    fake.post(PLAYER, PLAYER, "bUYf")
+    await wait_for(lambda: said(fake, "Обращаетесь по выводу bUYf"), timeout=30, what="the withdrawal offered")
+    assert not said(fake, CODE_Q)
+    fake.post(PLAYER, PLAYER, "да")
     await wait_for(lambda: said(fake, WAIT), timeout=30, what="the term of 48 h")
     row = await last(app)
     assert (row["case_type"], row["stage"]) == ("WW<48", "WW<48-FACT")
@@ -97,6 +99,17 @@ async def test_ww_less_than_48_asks_the_code_and_gives_the_term(app_factory: App
     flag = await app.db.pool.fetchval("SELECT appeal_flag FROM orders_withdrawals WHERE chat_id = $1 AND msg_id = $2",
                                       WWG, CARD)
     assert flag == "auto"
+
+
+async def test_ww_with_no_ok_yet_is_less_than_48(app_factory: AppFactory, fake: FakeTelegram,
+                                                 cfg: dict[str, Any]) -> None:
+    """D-AS-42 (appeal #191): a withdrawal with no ✅ yet - WW<48, the term, not the operator."""
+    app, _ = await as1_app(app_factory, fake, cfg)
+    await withdrawal(app, "4yDw", hours_from_ok=1, result="none")
+    fake.post(PLAYER, PLAYER, "Не пришел вывод 4yDw")
+    await wait_for(lambda: said(fake, WAIT), timeout=30, what="the term of 48 h")
+    row = await last(app)
+    assert (row["case_type"], row["stage"], row["status"]) == ("WW<48", "WW<48-FACT", "open")
 
 
 async def test_ww_more_than_48_holds_pushes_and_ends_when_paid(app_factory: AppFactory, fake: FakeTelegram,
