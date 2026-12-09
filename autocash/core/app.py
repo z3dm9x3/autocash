@@ -238,6 +238,11 @@ class App:
     async def stop(self) -> None:
         self.notifier.stopping()
         await self.web.stop()
+        for module in self.modules:  # own clients and tasks of modules (the bot, D-BOT-1)
+            try:
+                await asyncio.wait_for(module.stop(), 5.0)
+            except Exception:
+                log.exception("stop of the module %s", module.name)
         await self.protocols.stop()
         await self.monitor.stop()
         await self.backfill.stop()
@@ -283,6 +288,8 @@ class App:
                              read_messages=self._read_messages))
         if module.reaction_path:
             self.gateway.reaction_hooks.append(module.reaction)
+        if module.callback_path:
+            self.gateway.callback_hooks.append(module.callback)
         if module.express_path:
             self.gateway.express_hooks.append(module.express)
         if module.draft_path:

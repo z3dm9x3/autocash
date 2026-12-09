@@ -203,7 +203,7 @@ class OutboxCfg(Strict):
     # account (customer), spread evenly - never a burst, even when 500 people write at once (D-OBX-2).
     # Measured 2026-11-19 on the account Dmitry: ~70 sends and 60 reads of one chat per minute passed,
     # the 61st read got FLOOD_WAIT_15. Set by the customer: 20 writes and 20 reads per minute per account,
-    # for user accounts and bots alike (D-OBX-7). A FloodWait halves both once (the fuse, OBX_fuse).
+    # for user accounts and bots alike (D-OBX-7). A FloodWait lowers both for a while (the fuse, OBX_fuse, D-OBX-14).
     antiflood: dict[str, AntifloodCfg] = {
         "user": AntifloodCfg(per_account_per_minute=20, per_chat_interval_s=2.0, group_per_minute=10, jitter_s=1.0,
                              reads_per_minute=20),
@@ -230,6 +230,11 @@ class OutboxCfg(Strict):
     edit_resend_after_s: float = 120.0
     # A forward through bufferbox (D-OBX-10): the reaction "taken" of the account on the copy, and the priority of
     # the delete of the copy - the lowest (lower goes first; 10 is the last, customer 2026-12-01).
+    # The fuse (D-OBX-14, customer 2026-12-09): a FloodWait halves both limits of the account for fuse_window_s;
+    # a FloodWait within the window halves them again when it ends, down to fuse_floor; a window without one gives
+    # the full limits back. For every module alike.
+    fuse_window_s: float = 900.0
+    fuse_floor: float = 0.125
     bufferbox_reaction: str = "🕊"
     bufferbox_delete_priority: int = 10
 

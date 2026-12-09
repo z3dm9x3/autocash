@@ -7,7 +7,7 @@ requires-python = ">=3.12"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 # Tests of a module live in its folder: autocash/modules/<name>/<PREFIX>_tests/<PREFIX>_test_*.py
-testpaths = ["tests", "autocash/modules"]
+testpaths = ["tests", "autocash/modules", "autocash/bot"]
 python_files = ["test_*.py", "*_test_*.py"]
 addopts = "-q"
 # No test may hang: one test gets 5 minutes at most (the thread method works on Windows too).

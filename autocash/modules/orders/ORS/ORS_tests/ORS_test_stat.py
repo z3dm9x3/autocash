@@ -96,8 +96,10 @@ async def test_card_numbers_and_the_day_edges(app_factory: AppFactory, config: d
     app = await make_app(app_factory, config, cashcard=True)
     await fill(app)
     await app.db.pool.execute(
-        "INSERT INTO ck_cards (chat_id, role, src_msg_id, deposit_id) VALUES (1, 'sup', 1, 1), (1, 'sup', 2, 1), "
-        "(1, 'sup', 3, 4), (1, 'failcheck', 4, 2)")  # the appeals: deposits 1 and 4 (a failcheck card is none)
+        "INSERT INTO ck_cards (chat_id, role, src_msg_id, deposit_id, kassa, created_at) VALUES "
+        "(1, 'sup', 1, 1, 'Blade', '2025-12-21 12:00+03'), (1, 'sup', 2, 1, 'Blade', '2025-12-21 12:00+03'), "
+        "(1, 'sup', 3, 4, 'blade', '2025-12-21 12:00+03'), (1, 'failcheck', 4, 2, 'Blade', '2025-12-21 12:00+03'), "
+        "(1, 'sup', 5, 9, 'Other', '2025-12-21 12:00+03')")  # the appeals: deposits 1 and 4 (a failcheck card is none)
     text = await ORS_stat.run(app.db.pool, ["blade", "21.12.2025"], TODAY)
     assert text.splitlines() == [
         "📊 Blade · 21.12.2025",
@@ -121,7 +123,8 @@ async def test_card_numbers_and_the_day_edges(app_factory: AppFactory, config: d
 async def test_global_compares_with_the_whole_project(app_factory: AppFactory, config: dict[str, Any]) -> None:
     app = await make_app(app_factory, config, cashcard=True)
     await fill(app)
-    await app.db.pool.execute("INSERT INTO ck_cards (chat_id, role, src_msg_id, deposit_id) VALUES (1, 'sup', 1, 11)")
+    await app.db.pool.execute("INSERT INTO ck_cards (chat_id, role, src_msg_id, deposit_id, kassa, created_at) "
+                              "VALUES (1, 'sup', 1, 11, 'Other', '2025-12-21 12:00+03')")
     lines = (await ORS_stat.run(app.db.pool, ["Blade", "21.12.2025", "global"], TODAY)).splitlines()
     assert "Оборот: 7 400 [19.8%]" in lines  # 7 400 of 37 400
     assert "Заявок: 7 [70.0%]" in lines  # 7 of 10

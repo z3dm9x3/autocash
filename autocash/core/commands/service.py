@@ -25,6 +25,7 @@ from autocash.core import logcard
 from autocash.core.commands import render
 from autocash.core.commands.rights import can_run, deny
 from autocash.core.directory import COMMAND_ROLE
+from autocash.core.outbox.OBX_fuse import shown
 from autocash.core.outbox.OBX_tasks import OutboundDraft, insert_outbound
 from autocash.core.trace.codes import Reason, Status
 from autocash.core.trace.monitor import STAGE_TITLES
@@ -204,16 +205,17 @@ class SystemCommands(Module):
                                  .row("автор", logcard.User(author or 0)))
             return text
         cfg = self.app.store.current.config.outbox.antiflood
-        lines = ["Лимиты аккаунтов (в минуту; после FloodWait — вдвое до /obx reset):"]
+        lines = ["Лимиты аккаунтов (в минуту; FloodWait — ×½ на 15 мин, повтор — ещё вдвое до ×⅛, "
+                 "15 мин без него — полные):"]
         for acc in sorted(self.app.pool.live(), key=lambda a: a.account_id):
             factor = outbox.fuse.factor(acc.account_id)
             limits = cfg.get(acc.kind)
             writes = max(1, int(limits.per_account_per_minute * factor)) if limits else 0
             reads = max(1, int(limits.reads_per_minute * factor)) if limits else 0
-            mark = " — СНИЖЕНЫ (FloodWait)" if factor < 1 else ""
+            mark = f" — СНИЖЕНЫ {shown(factor)} (FloodWait)" if factor < 1 else ""
             lines.append(f"{acc.account_id} {acc.name}: записи {outbox.antiflood.recent(acc.account_id)}/{writes}, "
                          f"чтения {outbox.antiflood.recent_reads(acc.account_id)}/{reads}{mark}")
-        lines.append("/obx reset <ID | all> — вернуть полные лимиты")
+        lines.append("/obx reset <ID | all> — вернуть полные лимиты сразу")
         return "\n".join(lines)
 
     # ---- /accounts, /coverage, /status: in-memory, no PostgreSQL --------------------------------

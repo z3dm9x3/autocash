@@ -46,10 +46,14 @@ SELECT count(*) AS total,
             FILTER (WHERE status = 'success' AND check_s >= 0))::float8 AS median_check_s
 FROM d
 """
-# The appeals of support: a deposit that has a card in a group `sup` (Cashcard), once however many cards it has.
-APPEALS_CASHCARD_SQL = f"""
-SELECT count(DISTINCT c.deposit_id) FROM ck_cards c JOIN orders_deposits d ON d.deposit_id = c.deposit_id
-WHERE c.role = 'sup' AND {_FILTER}
+# The appeals of support (D-CK-11): the cards of sup (Cashcard: 👀 on a deposit or a withdrawal) made in the period,
+# of the kassa when one is asked - the kassa that sends the request into its own sup; a card taken off (👀 removed) is
+# not an appeal.
+APPEALS_CASHCARD_SQL = """
+SELECT count(DISTINCT coalesce(c.deposit_id::text, c.id::text)) FROM ck_cards c
+WHERE c.role = 'sup' AND c.removed_at IS NULL
+  AND ($1::timestamptz IS NULL OR c.created_at >= $1) AND ($2::timestamptz IS NULL OR c.created_at < $2)
+  AND ($3::text IS NULL OR lower(c.kassa) = lower($3))
 """
 
 
@@ -73,14 +77,21 @@ def _key(s: str) -> str:
 
 
 async def find_kassa(db: Any, name: str) -> tuple[str, list[int]]:
-    """The kassa by its name (case, spaces and signs do not matter): its title and the groups (DOP, WW)."""
-    rows = await db.fetch("SELECT kassa, array_agg(chat_id) AS chats FROM orders_kassas "
-                          "WHERE kassa IS NOT NULL GROUP BY kassa ORDER BY kassa")
+    """The kassa by any of its names (case, spaces and signs do not matter; D-ORDERS-20): its main name and the groups
+    (DOP, WW)."""
+    rows = await db.fetch(
+        "SELECT k.kassa, array_agg(k.chat_id) AS chats, (SELECT array_agg(n.name) FROM orders_cassa_names n "
+        "WHERE n.cassa_id = min(k.cassa_id)) AS names FROM orders_kassas k WHERE k.kassa IS NOT NULL "
+        "GROUP BY k.kassa ORDER BY k.kassa")
     want = _key(name)
     if not want:
         raise ValueError("Имя кассы пустое.")
-    exact = [r for r in rows if _key(r["kassa"]) == want]
-    near = exact or [r for r in rows if want in _key(r["kassa"])]
+
+    def keys(r: Any) -> set[str]:
+        return {_key(n) for n in [r["kassa"], *(r["names"] or [])]}
+
+    exact = [r for r in rows if want in keys(r)]
+    near = exact or [r for r in rows if any(want in k for k in keys(r))]
     if not near:
         raise ValueError(f"Касса «{name}» не найдена.")
     if len(near) > 1:
@@ -97,13 +108,13 @@ def period(q: ORS_args.Query) -> tuple[datetime | None, datetime | None]:
     return start, end
 
 
-async def appeals_cashcard(db: Any, args: tuple[Any, ...]) -> int | None:
+async def appeals_cashcard(db: Any, args: tuple[Any, ...], kassa: str | None) -> int | None:
     if await db.fetchval("SELECT to_regclass('ck_cards') IS NULL"):
         return None
-    return int(await db.fetchval(APPEALS_CASHCARD_SQL, *args))
+    return int(await db.fetchval(APPEALS_CASHCARD_SQL, args[0], args[1], kassa))
 
 
-async def appeals_ts(db: Any, args: tuple[Any, ...]) -> int | None:
+async def appeals_ts(db: Any, args: tuple[Any, ...], kassa: str | None) -> int | None:
     """Ready for the tickets of TS: the count by the current tickets comes when they work (ORS_readme.md)."""
     raise ValueError("Источник обращений «ts» ещё не подключён: тикеты не заработали.")
 
@@ -111,9 +122,9 @@ async def appeals_ts(db: Any, args: tuple[Any, ...]) -> int | None:
 APPEALS = {"cashcard": appeals_cashcard, "ts": appeals_ts}
 
 
-async def stats(db: Any, args: tuple[Any, ...], source: str) -> Stats:
+async def stats(db: Any, args: tuple[Any, ...], source: str, kassa: str | None = None) -> Stats:
     row = await db.fetchrow(STATS_SQL, *args)
-    appeals = await APPEALS[source](db, args)
+    appeals = await APPEALS[source](db, args, kassa)
     return Stats(appeals=appeals, **dict(row))
 
 
@@ -131,7 +142,7 @@ async def run(db: Any, words: list[str], today: date, source: str = "cashcard", 
             await con.execute(f"SET LOCAL statement_timeout = {int(timeout_ms)}")
             title, chats = (None, None) if q.kassa is None else await find_kassa(con, q.kassa)
             start, end = period(q)
-            own = await stats(con, (start, end, chats), source)
+            own = await stats(con, (start, end, chats), source, title)
             world = await stats(con, (start, end, None), source) if q.world and chats is not None else None
     except asyncpg.QueryCanceledError:
         raise ValueError(f"Отчёт не уложился в {timeout_ms // 1000} с. Сузьте период.") from None

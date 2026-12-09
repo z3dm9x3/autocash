@@ -28,6 +28,7 @@ from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.core.record import MessageRecord
 from autocash.core.trace.codes import Reason, Status
 from autocash.modules.api import Context, Event, Module, Services
+from autocash.modules.orders.ORS import ORS_stat
 from autocash.modules.role_manager import RM_active as active
 from autocash.modules.role_manager import RM_store as store
 from autocash.modules.role_manager.RM_ids import RMIdError, bare, resolve
@@ -53,9 +54,12 @@ def role_title(code: str) -> str:
 
 SERVICE_USERS = frozenset({777000})  # Telegram's own service notifications
 SCAMER = "scamer"  # a mark of a user, not a role (D-RM-21)
+SUP = "sup"  # `/grole <ID> sup <КАССА>`: the role sup with a kassa (D-RM-29)
 BOT = "bot"  # a mark: the user is a bot (a kassa bot that Telegram does not call one, D-AS-16)
 USAGE = ("Использование:\n"
          "/grole <ID группы> <роль> — роль группы; /grole <ID группы> — показать\n"
+         "/grole <роль> | /grole — то же для группы, где введена команда\n"
+         "/grole <ID группы> sup <КАССА> — sup одной кассы: её заявки идут в эту группу\n"
          "/urole <TGID> <роль> — роль пользователя; /urole <TGID> — показать\n"
          "/urole add <код> — новая роль пользователя\n"
          "/grole add <код> [full|meta|presence|write|ignore] — новая роль группы; с политикой у готовой роли — смена\n"
@@ -87,6 +91,7 @@ class RoleManagerModule(Module):
         # user who is already there is not changed. Production uses RM_cli or /urole.
         self._seed = dict(users or {})
         self._active: active.ActiveCheck | None = None
+        self._kassas: dict[int, str] = {}  # a group sup -> its kassa (D-RM-29)
 
     @property
     def svc(self) -> Services:
@@ -109,6 +114,8 @@ class RoleManagerModule(Module):
         roles, permissions, users, groups = await store.load(self.svc.db.pool)
         directory = self.rt().directory
         directory.replace(roles, permissions, users, groups)
+        self._kassas = {int(r["group_tg_id"]): str(r["sup_kassa"]) for r in await self.svc.db.pool.fetch(
+            "SELECT group_tg_id, sup_kassa FROM rm_groups WHERE sup_kassa IS NOT NULL")}
         directory.bots = {int(r["tg_id"]) for r in await self.svc.db.pool.fetch(
             "SELECT tg_id FROM rm_users WHERE is_bot")}
 
@@ -146,7 +153,7 @@ class RoleManagerModule(Module):
         args = [str(a) for a in event.fields.get("args", [])]
         author = rec.sender_id or 0
         if name == "grole":
-            text = await self._group(args, author)
+            text = await self._group(args, author, rec.chat_id)
         elif name == "urole":
             text = await self._user(args, author)
         else:
@@ -346,9 +353,19 @@ class RoleManagerModule(Module):
         return f"Метка scamer {what}: {users}."
 
     # ---- groups --------------------------------------------------------------------------------
-    async def _group(self, args: list[str], author: int) -> str:
+    async def _group(self, args: list[str], author: int, chat_id: int | None = None) -> str:
         if args and args[0].lower() == ADD:
             return await self._add_role("group", args[1:], author)
+        # No group ID: the group the command is written in (D-RM-28). `/grole` - show; `/grole <role>` - set.
+        if chat_id is not None and chat_id < 0 and len(args) >= 2 and args[0].lower() == SUP:
+            args = [str(bare(chat_id)), *args]
+        if len(args) >= 3 and args[1].lower() == SUP:
+            return await self._sup_kassa(args[0], " ".join(args[2:]), author)
+        if chat_id is not None and chat_id < 0:
+            if not args:
+                args = [str(bare(chat_id))]
+            elif len(args) == 1 and args[0].lower() in self.rt().directory.roles_of("group"):
+                args = [str(bare(chat_id)), args[0]]
         if not args or len(args) > 2:
             return USAGE
         try:
@@ -368,10 +385,12 @@ class RoleManagerModule(Module):
             if current != role:
                 return f"Не выполнено: у группы {group} {self._group_text(group)}, а не {role}."
             role = "other"
-        if current == role:
+        if current == role and not (role == SUP and group in self._kassas):
             return f"Группа {group}: роль {role} уже установлена."
         before_text = self._group_text(group)
         await store.set_group_role(self.svc.db.pool, group, role, author)
+        await self.svc.db.pool.execute("UPDATE rm_groups SET sup_kassa = NULL WHERE group_tg_id = $1", group)
+        self._kassas.pop(group, None)
         directory.set_group(group, role)
         # The group itself is not told (feedback rule): only the logs and the author of the command.
         self.svc.notify(logcard.card("RM", "Роль группы изменена", logcard.SUCCESS)
@@ -381,7 +400,37 @@ class RoleManagerModule(Module):
 
     def _group_text(self, group: int) -> str:
         role = self.rt().directory.group_role(group)
+        if role == SUP and group in self._kassas:
+            return f"роль sup (касса {self._kassas[group]})"
         return f"роль {role}" if role is not None else "роль other (по умолчанию)"
+
+    async def _sup_kassa(self, group_arg: str, name: str, author: int) -> str:
+        """`/grole <ID> sup <КАССА>`: the group sup of one kassa (D-RM-29) - the role sup and the mark of the kassa."""
+        pool = self.svc.db.pool
+        try:
+            group = resolve(group_arg, await self._known())
+        except RMIdError as exc:
+            return f"Не выполнено: {exc}"
+        try:
+            kassa, _ = await ORS_stat.find_kassa(pool, name)
+        except ValueError as exc:
+            return f"Не выполнено: {exc}"
+        other = await pool.fetchval("SELECT group_tg_id FROM rm_groups WHERE lower(sup_kassa) = lower($1) "
+                                    "AND group_tg_id <> $2", kassa, group)
+        if other is not None:
+            return f"Не выполнено: у кассы {kassa} уже есть sup — группа {other}."
+        if self._kassas.get(group) == kassa:
+            return f"Группа {group}: роль sup, касса {kassa} уже установлены."
+        before_text = self._group_text(group)
+        if self.rt().directory.group_role(group) != SUP:
+            await store.set_group_role(pool, group, SUP, author)
+            self.rt().directory.set_group(group, SUP)
+        await pool.execute("UPDATE rm_groups SET sup_kassa = $2 WHERE group_tg_id = $1", group, kassa)
+        self._kassas[group] = kassa
+        self.svc.notify(logcard.card("RM", "Роль группы изменена", logcard.SUCCESS)
+                        .row("группа", logcard.Code(group)).row("роль", f"{before_text} → sup (касса {kassa})")
+                        .row("автор", logcard.User(author or 0)))
+        return f"Группа {group}: роль sup, касса {kassa} (было: {before_text})."
 
     def _roles_text(self) -> str:
         directory = self.rt().directory

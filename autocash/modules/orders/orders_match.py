@@ -84,6 +84,7 @@ async def since(db: Any) -> datetime | None:
 
 async def group_of(db: Any, chat_id: int, msg_id: int) -> Group | None:
     """The group of the withdrawal card (chat_id, msg_id) with its deposits; None: no such withdrawal."""
+    msg_id = int(await db.fetchval("SELECT orders_ww_main($1, $2)", chat_id, msg_id))  # a twin (D-ORDERS-19)
     w = await db.fetchrow(
         "SELECT w.chat_id, w.msg_id, w.code, w.amount, w.message_date, w.tg_id, w.mel_id, w.result, w.requisites, "
         "orders_req_norm(w.requisites) AS req, k.kassa FROM orders_withdrawals w "
@@ -106,7 +107,8 @@ async def group_of(db: Any, chat_id: int, msg_id: int) -> Group | None:
     cards = await db.fetch(
         "SELECT w.chat_id, w.msg_id, w.code, w.amount, w.message_date, w.tg_id, w.mel_id FROM orders_withdrawals w "
         "JOIN orders_kassas k ON k.chat_id = w.chat_id WHERE k.kassa = $1 AND w.result = ANY($2::text[]) "
-        "AND w.message_date >= $3 AND orders_req_norm(w.requisites) = $4 ORDER BY w.message_date, w.msg_id",
+        "AND w.message_date >= $3 AND orders_req_norm(w.requisites) = $4 AND w.msg_id = orders_ww_main(w.chat_id, "
+        "w.msg_id) ORDER BY w.message_date, w.msg_id",
         w["kassa"], list(SUCCESS), start, w["req"])
     deposits = await db.fetch(
         "SELECT d.deposit_id, d.requisite_at, d.status, coalesce(d.receipt_amount, d.amount, 0) AS amount "
@@ -128,7 +130,8 @@ async def groups_of(db: Any, kassa: str, req: str, start: datetime) -> list[Grou
     cards = await db.fetch(
         "SELECT w.chat_id, w.msg_id, w.code, w.amount, w.message_date, w.tg_id, w.mel_id FROM orders_withdrawals w "
         "JOIN orders_kassas k ON k.chat_id = w.chat_id WHERE k.kassa = $1 AND w.result = ANY($2::text[]) "
-        "AND w.message_date >= $3 AND orders_req_norm(w.requisites) = $4 ORDER BY w.message_date, w.msg_id",
+        "AND w.message_date >= $3 AND orders_req_norm(w.requisites) = $4 AND w.msg_id = orders_ww_main(w.chat_id, "
+        "w.msg_id) ORDER BY w.message_date, w.msg_id",
         kassa, list(SUCCESS), start, req)
     deposits = await db.fetch(
         "SELECT d.deposit_id, d.requisite_at, d.status, coalesce(d.receipt_amount, d.amount, 0) AS amount "

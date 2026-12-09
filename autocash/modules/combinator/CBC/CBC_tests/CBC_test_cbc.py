@@ -35,7 +35,8 @@ def cfg(config: dict[str, Any]) -> dict[str, Any]:
     return config
 
 
-async def cbc_app(app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any], *, db: bool = False) -> App:
+async def cbc_app(app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any], *, db: bool = False,
+                  accounts: tuple[int, ...] = (ACCOUNT,)) -> App:
     fake.add_chat(BOT, "private", "mbkassa bot", members=(ACCOUNT,))
     fake.add_chat(GROUP, "supergroup", "CBC work", members=(ACCOUNT,))
     fake.add_chat(CHANNEL, "channel", "content", members=(ACCOUNT,))
@@ -44,7 +45,7 @@ async def cbc_app(app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, An
         fake.chats[DB].admins.add(ACCOUNT)
     fake.usernames["mbkassa_rucash_bot"] = BOT
     fake.usernames["mbkassarucash"] = CHANNEL  # the channel is configured by its @username (D-CBC-7)
-    app = await started(app_factory(cfg=cfg, modules=[CBContentModule()]))
+    app = await started(app_factory(cfg=cfg, modules=[CBContentModule()], accounts=accounts))
     app.store.directory.set_group(bare_group_id(GROUP), "cbc")
     if db:
         app.store.directory.set_group(bare_group_id(DB), "cbcdb")
@@ -618,3 +619,68 @@ async def test_a_picture_that_a_watcher_needs_is_not_deleted(app_factory: AppFac
     fake.post(GROUP, ADMIN, "/cbc delpic 1")
     await wait_for(lambda: answer(fake, "CBC ✅ изображение №1 удалено") is not None, what="the picture deleted")
     assert await app.db.pool.fetchval("SELECT count(*) = 0 FROM cbc.pics")
+
+SOURCE = -1005865745040  # rucash 5: the start and the final come here (D-CBC-17)
+TARGET = -1005881300389  # rucash 4: they are published here
+
+
+def in_target(fake: FakeTelegram) -> list[Any]:
+    return [m for m in fake.chats[TARGET].messages if m.sender_id == ACCOUNT]
+
+
+async def test_a_contest_goes_from_one_channel_to_the_other_and_to_the_bot(
+        app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any]) -> None:
+    fake.add_chat(SOURCE, "channel", "Mbkassa Rucash #5", members=(ACCOUNT,))
+    fake.add_chat(TARGET, "channel", "MBKASSA RUCASH #4 | TEST", members=(ACCOUNT,))
+    cfg["modules"]["cbc"]["config"]["contest"] = {"source": SOURCE, "target": TARGET, "delay_s": 0.3}
+    app = await cbc_app(app_factory, fake, cfg)
+    pool = app.db.pool
+    fake.post(SOURCE, None, "без смайлика")  # neither a start nor a final
+    await wait_for(lambda: any("нет ни смайлика" in t for t in reports(fake)), what="not a contest post")
+    fake.post(SOURCE, None, "1111\n2222")  # a final without a start
+    await wait_for(lambda: any("нет открытого конкурса" in t for t in reports(fake)), what="no open contest")
+    # The start: a picture and an emoji.
+    start = fake.post(SOURCE, None, "🎉🎁", media_type="photo")
+    await wait_for(lambda: len(in_target(fake)) == 1, what="the start in the target channel")
+    [post] = in_target(fake)
+    assert post.text == "🎉Это начало конкурса!🎉" and post.media_from == (SOURCE, start.id_for(ACCOUNT))
+    await wait_for(lambda: posts_to_bot(fake) == ["🎉Это начало конкурса!🎉", "/mailing"], what="to the bot")
+    assert fake.chats[BOT].messages[1].reply_to == fake.chats[BOT].messages[0].id_for(ACCOUNT)
+    await wait_for(lambda: any("Конкурс №1: начало" in t and "✅ отправлено в" in t for t in reports(fake)),
+                   what="the report of the start")
+    fake.post(SOURCE, None, "🔥", media_type="photo")  # a second start while the contest is open
+    await wait_for(lambda: any("конкурс №1 ещё открыт" in t for t in reports(fake)), what="a second start")
+    # The final: a picture and the winners, cut to 45 at random.
+    winners = [str(100000 + i) for i in range(50)]
+    final = fake.post(SOURCE, None, "\n".join(winners), media_type="photo")
+    await wait_for(lambda: len(in_target(fake)) == 2, what="the final in the target channel")
+    published = in_target(fake)[1]
+    head = "🎉Это конец конкурса!🎉\nПобедители:\n"
+    assert published.text.startswith(head) and published.media_from == (SOURCE, final.id_for(ACCOUNT))
+    listed = published.text[len(head):].split("\n")
+    assert len(listed) == 45 and listed == [w for w in winners if w in listed]  # the order of the list
+    row = await pool.fetchrow("SELECT * FROM cbc.contests WHERE id = 1")
+    assert (row["state"], row["winners_total"], row["winners_count"]) == ("closed", 50, 45)
+    assert row["winners"] == listed and row["winners_all"] == winners and row["emoji"] == "🎉"
+    await wait_for(lambda: len(posts_to_bot(fake)) == 4, what="the final to the bot")
+    fake.post(SOURCE, None, "\n".join(winners[:3]))  # a second final
+    await wait_for(lambda: len([t for t in reports(fake) if "нет открытого конкурса" in t]) == 2,
+                   what="a second final")
+    assert len(in_target(fake)) == 2
+
+POOL_BOT = 9100  # a bot of the pool, admin of both channels
+
+
+async def test_a_bot_of_the_pool_publishes_the_contest_and_a_user_account_sends_it_to_the_bot(
+        app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any]) -> None:
+    """D-CBC-17 (2026-12-09): any account of the pool in both channels publishes, bots first; a bot can not write
+    to a bot, so a user account sends the post to the bot of the kassa."""
+    fake.add_chat(SOURCE, "channel", "Mbkassa Rucash #5", members=(ACCOUNT, POOL_BOT))
+    fake.add_chat(TARGET, "channel", "MBKASSA RUCASH #4 | TEST", members=(ACCOUNT, POOL_BOT))
+    fake.client(POOL_BOT, "bot")
+    cfg["modules"]["cbc"]["config"]["contest"] = {"source": SOURCE, "target": TARGET, "delay_s": 0.2}
+    await cbc_app(app_factory, fake, cfg, accounts=(ACCOUNT, POOL_BOT))
+    fake.post(SOURCE, None, "🎉", media_type="photo")
+    await wait_for(lambda: [m.sender_id for m in fake.chats[TARGET].messages] == [POOL_BOT], what="the bot posts")
+    await wait_for(lambda: len(fake.chats[BOT].messages) == 2, what="to the bot of the kassa")
+    assert {m.sender_id for m in fake.chats[BOT].messages} == {ACCOUNT}

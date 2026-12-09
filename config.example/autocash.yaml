@@ -152,6 +152,13 @@ modules:
       next_wait_s: 300                 # how long /cbc waits for the text / the forwarded post
       run_timeout_s: 900               # a post not delivered this long after its time ends failed
       inbox_keep_days: 7               # messages of cbc groups are kept this long (schema cbc)
+      contest:                         # D-CBC-17 (optional): the start and the final of a contest in `source` go to
+        source: -1005865745040         # `target` in delay_s, then to the bot with `command`
+        target: -1005881300389
+        delay_s: 120
+        max_winners: 45                # a longer list is cut at random to this many
+        start_text: "{e}Это начало конкурса!{e}"
+        final_text: "{e}Это конец конкурса!{e}\nПобедители:\n{winners}"
   # DRAFTS: the logic of kassa messages is not known yet, these modules are switched off.
   deposits:
     enabled: false

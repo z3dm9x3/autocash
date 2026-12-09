@@ -190,6 +190,8 @@ class Module(ABC):
     # `reaction()` sees every change of the reactions of a group message, in the Gateway (D-FC-2). The update is
     # never stored; Telegram sends it to some accounts and not to others, so every account of the pool counts.
     reaction_path: ClassVar[bool] = False
+    # `callback()` sees every press of a button under a message of a bot account of the pool, in the Gateway (D-BOT-2).
+    callback_path: ClassVar[bool] = False
     services: Services | None = None
 
     def bind(self, services: Services) -> None:
@@ -200,6 +202,9 @@ class Module(ABC):
 
     async def start(self) -> None:  # noqa: B027 - optional hook, a no-op unless the module needs it
         """Called once at start, after migrations and before any event reaches the module."""
+
+    async def stop(self) -> None:  # noqa: B027 - optional hook, a no-op unless the module needs it
+        """Called once at the stop of Autocash: own clients and tasks of the module (the bot, D-BOT-1)."""
 
     async def periodic(self) -> None:  # noqa: B027 - optional hook, a no-op unless the module needs it
         """Periodic work of the module (sweeps, reconciliation); runs outside event handling."""
@@ -212,6 +217,9 @@ class Module(ABC):
 
     def reaction(self, event: RawEvent, received: float) -> None:  # noqa: B027
         """The reaction hook (reaction_path): synchronous, must not block; starts its own task to act."""
+
+    def callback(self, event: RawEvent, received: float) -> None:  # noqa: B027
+        """The callback hook (callback_path): synchronous, must not block; starts its own task to act."""
 
     def wants(self, record: MessageRecord) -> bool:
         """Last filter of delivery; for "unknown" a module gets the message only if it wants it."""

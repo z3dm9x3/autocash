@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, ClassVar
@@ -22,7 +24,7 @@ from autocash.core import logcard
 from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.modules.api import Context, Event, Module, Services
 from autocash.modules.autosup import AS_accounts
-from autocash.modules.autosup_1_0 import AS_debug, AS_directory, AS_drive
+from autocash.modules.autosup_1_0 import AS_api, AS_debug, AS_directory, AS_drive
 from autocash.modules.autosup_1_0.AS_engine import Engine
 from autocash.modules.role_manager.RM_module import SERVICE_USERS
 
@@ -93,6 +95,7 @@ class Autosup10Module(Module):
     async def start(self) -> None:
         await self.reload()
         await self.debug.load()
+        AS_api.bind(self)  # the bot (BS) leads its appeals through this engine
         if self.cfg().catchup_since is not None and self.cfg().accounts:
             since = self.cfg().catchup_since
             assert since is not None
@@ -129,6 +132,15 @@ class Autosup10Module(Module):
                 log.warning("AS1: catch-up of %s on %s: %s messages", chat, acc, len(msgs))
                 taken += await self._take_backlog(chat, acc, msgs)
         log.warning("AS1: catch-up since %s: %s dialogs taken", since, taken)
+
+    @asynccontextmanager
+    async def session(self) -> AsyncIterator[Engine]:
+        """The engine for another module (the bot, BS): under the lock of the module, the debug journal flushed."""
+        async with self._lock:
+            try:
+                yield self.engine
+            finally:
+                await self.debug.flush()
 
     async def reload(self) -> None:
         """Read the directories of the manifest again (after a change in the database)."""
@@ -236,6 +248,8 @@ class Autosup10Module(Module):
         rec = event.record
         if rec.chat_id <= 0 or rec.event != "new" or rec.source == "backfill":
             return
+        if self.svc.accounts().get(rec.account_id) == "bot":
+            return  # the dialogs of a bot of the pool are led by the module bot (botsup, D-BOT-5)
         drive = self.cfg().drive_accounts
         if drive and rec.account_id == drive[0] and rec.chat_id in drive:
             return  # the test player (the first of drive_accounts) never leads its own dialogs with the tested
@@ -291,6 +305,11 @@ class Autosup10Module(Module):
 
     # ---- the waiting of the stages -----------------------------------------------------------------------------
     async def periodic(self) -> None:
+        if self.cfg().drive_accounts:  # the test drive every tick: the test player answers the bot in time (D-BOT-6)
+            try:
+                await AS_drive.drive(self)
+            except Exception:
+                log.exception("AS1: the drive")
         async with self._lock:
             for appeal_id in await self.engine.due():
                 try:
@@ -301,11 +320,6 @@ class Autosup10Module(Module):
             # The watchers (D-AS-31): DOP<30 at the end of its regulation; appeals that hang.
             if now >= self._watch_at:
                 self._watch_at = now + timedelta(seconds=WATCH_EVERY_S)
-                if self.cfg().drive_accounts:
-                    try:
-                        await AS_drive.drive(self)
-                    except Exception:
-                        log.exception("AS1: the drive")
                 for job in (self.engine.watch, self.engine.stuck, self.engine.stale):
                     try:
                         await job()

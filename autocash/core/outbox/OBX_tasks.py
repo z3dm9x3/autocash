@@ -23,7 +23,7 @@ DEFAULT_PRIORITY = 5
 KIND_PRIORITY = dict.fromkeys(KINDS, DEFAULT_PRIORITY)
 # invite (D-OBX-11): add the user target_msg_id (a user id there) to the group chat_id; bound to an account.
 # read (D-OBX-12): mark the private dialog chat_id read up to target_msg_id (the account's own message); bound.
-ACTIONS = ("send", "pin", "delete", "forward", "edit", "react", "invite", "read")
+ACTIONS = ("send", "pin", "delete", "forward", "edit", "react", "invite", "read", "click")
 # Actions that may carry a chain (D-CB-2): they leave a message whose id the next step may answer.
 CHAIN_ACTIONS = ("send", "forward")
 
@@ -32,11 +32,11 @@ INSERT INTO outbound_tasks (trace_id, parent_trace_id, dedup_key, module, rule, 
     chat_id, reply_to, text, random_id, queued_at, expires_at, config_version, dialog_account_id,
     action, pin_msg_id, pin_after_send, target_type, binding, target_msg_id, not_before, delete_after_s,
     prefer_account_id, fwd_chat_id, fwd_msg_id, chain, entities, media_chat_id, media_msg_id, may_resend, read_after,
-    file_name, file_text)
+    file_name, file_text, markup, file_path)
 VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now(),
         now() + make_interval(secs => $13::float8), $14, $15, $16, $17, $18, $19, $20, $21,
         CASE WHEN $22::float8 IS NULL THEN NULL ELSE now() + make_interval(secs => $22::float8) END, $23, $24,
-        $25, $26, $27::jsonb, $28::jsonb, $29, $30, $31, $32, $33, $34)
+        $25, $26, $27::jsonb, $28::jsonb, $29, $30, $31, $32, $33, $34, $35::jsonb, $36)
 ON CONFLICT (dedup_key) DO NOTHING
 RETURNING id
 """
@@ -92,6 +92,12 @@ class OutboundDraft:
     # its caption (up to 1024 characters). Only a text file; a chain step does not carry it.
     file_name: str | None = None
     file_text: str | None = None
+    # send (D-SVS-1): the message is the file at this absolute path of the machine, sent as a document with its own
+    # name; `text` is its caption. Bind the task to the account (via_account).
+    file_path: str | None = None
+    # send (D-BOT-2): buttons of a bot account - {"inline": [[{"text", "data"}]]}, {"keyboard": [["text"]]} or
+    # {"remove": true} (the reply keyboard is taken away). Bind the task to the bot (via_account).
+    markup: dict[str, Any] | None = None
     priority: int = DEFAULT_PRIORITY
     # Generated before sending and stored with the task (invariant 3).
     random_id: int = field(default_factory=lambda: secrets.randbits(63) or 1)
@@ -151,6 +157,8 @@ async def insert_outbound(
         raise ValueError("an outbound read needs target_msg_id (up to which) and via_account (who reads)")
     if draft.action == "invite" and (draft.target_msg_id is None or draft.via_account is None):
         raise ValueError("an outbound invite needs target_msg_id (the user) and via_account (who adds)")
+    if draft.action == "click" and (draft.target_msg_id is None or not draft.text or draft.via_account is None):
+        raise ValueError("an outbound click needs target_msg_id, text (the data of the button) and via_account")
     if draft.action == "react" and (draft.target_msg_id is None or not draft.text):
         raise ValueError("an outbound react needs target_msg_id and text (the emoji)")
     if draft.entities is not None and draft.action not in ("send", "edit"):
@@ -162,6 +170,12 @@ async def insert_outbound(
     if draft.file_name is not None and (draft.action != "send" or draft.media_chat_id is not None
                                         or draft.entities is not None):
         raise ValueError("a file goes with a plain send only")
+    if draft.file_path is not None and (draft.action != "send" or draft.file_name is not None
+                                        or draft.media_chat_id is not None or draft.entities is not None
+                                        or draft.via_account is None or draft.chain):
+        raise ValueError("a file from the disk goes with a plain send bound to an account")
+    if draft.markup is not None and (draft.action != "send" or draft.via_account is None):
+        raise ValueError("buttons go with a send bound to a bot account")
     if draft.may_resend and draft.action != "edit":
         raise ValueError("only an edit may be resent")
     if (draft.media_chat_id is None) != (draft.media_msg_id is None) or (
@@ -184,5 +198,6 @@ async def insert_outbound(
         json.dumps(draft.entities, ensure_ascii=False) if draft.entities is not None else None,
         draft.media_chat_id, draft.media_msg_id, draft.may_resend, draft.read_after,
         draft.file_name, draft.file_text,
+        json.dumps(draft.markup, ensure_ascii=False) if draft.markup is not None else None, draft.file_path,
     )
     return task_id

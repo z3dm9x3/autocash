@@ -3,6 +3,8 @@ running Autosup 1.0, from an account of the pool, only:
 - in a private dialog between two accounts of `drive_accounts` (the test player and the account under test);
 - into a group with the role asdebug or tech.
 Anything else is refused and written to `error`. Nothing is sent when `drive_accounts` is empty.
+A row with `action = click` presses the button with the data `text` under the message `target_msg_id` of the dialog
+of the account with a bot (D-BOT-6); `priority` - of the Outbox task (the tests of the bot: 10, the lowest).
 """
 
 from __future__ import annotations
@@ -40,10 +42,12 @@ async def drive(mod: Autosup10Module) -> None:
         task = None
         if why is None:
             assert mod.svc.outbox is not None
+            click = row["action"] == "click"  # a button of the bot pressed by the test player (D-BOT-6)
             task = await mod.svc.outbox(OutboundDraft(
-                chat_id=int(row["chat_id"]), text=str(row["text"]), rule="as1.drive", kind="notify",
-                via_account=int(row["account_id"]), reply_to=row["reply_to"], dedup_key=f"as1:drive:{row['id']}"),
-                "autosup_1_0")
+                chat_id=int(row["chat_id"]), text=str(row["text"]), rule="as1.drive.click" if click else "as1.drive",
+                kind="notify", via_account=int(row["account_id"]), reply_to=None if click else row["reply_to"],
+                action="click" if click else "send", target_msg_id=row["target_msg_id"] if click else None,
+                priority=int(row["priority"]), dedup_key=f"as1:drive:{row['id']}"), "autosup_1_0")
         else:
             log.warning("AS1 drive #%s refused: %s", row["id"], why)
         await pool.execute("UPDATE as1_drive SET done_at = now(), task_id = $2, error = $3 WHERE id = $1",

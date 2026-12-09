@@ -15,6 +15,9 @@ TEXT_URL = "MessageEntityTextUrl"
 REQUEST_HEAD = "[ДЕПОЗИТ"  # every deposit header of the platform: ТРЕУГОЛЬНИК, ПРЕДУСТАНОВЛЕННАЯ СУММА, [ДЕПОЗИТ] (чек)
 _OK = re.compile(r"^Успешных депозитов:\s*\S*?\s*(\d+)", re.M)
 PLUS = "+"
+NL = "\n"
+DOVE = "🕊"  # failcheck: the card is inactive (D-CK-9)
+LIMIT = 4096  # the text of one message, UTF-16 units
 
 
 def units(text: str) -> int:
@@ -50,25 +53,49 @@ class Card:
     kassa: str | None
     amount: Any
     reason: str | None
+    kind: str = "deposit"  # deposit / withdrawal
+    code: str | None = None  # a withdrawal: «Код»
+    link: str | None = None  # the request card in the kassa
 
 
-def card(c: Card, placeholder: str = "Укажите причину") -> str:
-    """The card (the format of the group Monitor Failcheck, «Кассир» -> «Касса»):
+KIND_WORD = {"deposit": "Депозит", "withdrawal": "Вывод"}
+
+
+def card(c: Card, placeholder: str = "Укажите причину") -> tuple[str, Entities]:
+    """The card (customer, 2026-12-08, D-CK-7) and its entities (the link of «Заявка» to the request):
 
     failcheck: MelID, TGID, Успешных депозитов, Касса, Заявка, Сумма, «Причина: …» (placeholder until answered);
-    sup: without «Успешных депозитов» (the Заявка is the deposit) and without the word «Причина»: the reason is the
-    last line as the operator wrote it, nothing until then (customer, 2026-12-02)."""
+    sup: MelID, TGID, Депозит / Вывод, Касса, Заявка, Сумма - no reason."""
     name = (c.tg_name or "").strip()
     tg = f"TGID: {c.tg_id if c.tg_id is not None else '—'}" + (f" @{name.lstrip('@')}" if name else "")
     lines = [f"MelID: {c.mel_id or '—'}", tg]
     if c.role == "failcheck":
         lines.append(f"Успешных депозитов: {c.deposits_ok if c.deposits_ok is not None else '—'}")
-    lines += [f"Касса: {c.kassa or '—'}", f"Заявка: {c.deposit_id or '—'}", f"Сумма: {money(c.amount)}"]
+    else:
+        lines.append(KIND_WORD.get(c.kind, c.kind))
+    lines.append(f"Касса: {c.kassa or '—'}")
+    order = str(c.deposit_id or c.code or "—")
+    entities: Entities = []
+    if c.link:
+        head = "\n".join(lines) + "\nЗаявка: "
+        entities.append({"_": TEXT_URL, "offset": units(head), "length": units(order), "url": c.link})
+    lines += [f"Заявка: {order}", f"Сумма: {money(c.amount)}"]
     if c.role == "failcheck":
         lines.append(f"Причина: {c.reason or placeholder}")
-    elif c.reason:
-        lines.append(c.reason)
-    return "\n".join(lines)
+    return NL.join(lines), entities
+
+
+def auto_reason(text: str, rules: dict[str, str]) -> str | None:
+    """The reason a request gives by itself: the first phrase of `rules` in its text (case and spaces ignored)."""
+    flat = " ".join(text.lower().split())
+    for phrase, reason in rules.items():
+        if " ".join(phrase.lower().split()) in flat:
+            return reason
+    return None
+
+
+def is_dove(emoji: str) -> bool:
+    return emoji.replace("️", "") == DOVE
 
 
 # ---- the schedule ----------------------------------------------------------------------------------------
@@ -130,23 +157,47 @@ class Line:
     amount: Any
     created_at: datetime
     link: str | None
+    code: str | None = None  # a withdrawal: its code instead of the deposit
+    mel_id: str | None = None  # the board of a kassa: the player instead of the kassa (customer 2026-12-09)
 
 
-def board(lines: list[Line], now: datetime, zone: ZoneInfo, title: str = "Висящие тикеты") -> tuple[str, Entities]:
-    """«Висящие тикеты (N) на 02.12 12:00:» and one line per open card, each a link to its card."""
-    head = f"{title} ({len(lines)}) на {now.astimezone(zone):%d.%m %H:%M}:"
+def total(lines: list[Line]) -> str | None:
+    """«Итого: 12500.00 · депозитов 3 · выводов 1»; a count that is 0 is left out (customer 2026-12-08)."""
+    if not lines:
+        return None
+    amount = sum((Decimal(str(ln.amount)) for ln in lines if ln.amount is not None), Decimal(0))
+    deposits = sum(1 for ln in lines if ln.code is None)
+    withdrawals = len(lines) - deposits
+    parts = [f"Итого: {len(lines)}", money(amount)]
+    if deposits:
+        parts.append(f"депозитов {deposits}")
+    if withdrawals:
+        parts.append(f"выводов {withdrawals}")
+    return " · ".join(parts)
+
+
+def board(lines: list[Line], now: datetime, zone: ZoneInfo, title: str = "Висящие тикеты",
+          kassa: str | None = None) -> tuple[str, Entities]:
+    """«Висящие тикеты (N) на Favorit Cash» (the sup of a kassa) / «Висящие тикеты (N)», a line per open card (a link to
+    the request), «Итого: …», «Актуально на 09.12 14:05» (D-CK-15)."""
+    head = f"{title} ({len(lines)})" + (f" на {kassa}" if kassa else "")
     parts = [head]
     entities: Entities = []
     offset = units(head) + 1
     if not lines:
         parts.append("нет")
     for n, ln in enumerate(lines, 1):
-        text = (f"{n}. {ln.kassa or '—'} · Заявка {ln.deposit_id or '—'} · {money(ln.amount)} — "
+        who = (ln.mel_id or '—') if kassa else (ln.kassa or '—')
+        text = (f"{n}. {who} · Заявка {ln.code or ln.deposit_id or '—'} · {money(ln.amount)} — "
                 f"{duration((now - ln.created_at).total_seconds())}")
         if ln.link:
             entities.append({"_": TEXT_URL, "offset": offset, "length": units(text), "url": ln.link})
         parts.append(text)
         offset += units(text) + 1
+    end = total(lines)
+    if end:
+        parts.append(end)
+    parts.append(f"Актуально на {now.astimezone(zone):%d.%m %H:%M}")
     return "\n".join(parts), entities
 
 
@@ -174,3 +225,69 @@ def report(day: date, created: dict[str, int], solved: int, unsolved: int, open_
     lines += [f"Решено: {solved}", f"Нерешено: {unsolved}", f"Среднее время тикета: {median(open_ages)}",
               f"Среднее время решения: {median(solve_times)}"]
     return "\n".join(lines)
+
+
+# ---- the board of failcheck (D-CK-9) ------------------------------------------------------------------------
+@dataclass(slots=True)
+class FLine:
+    day: str  # ДД.ММ of the card
+    mel_id: str | None
+    amount: Any
+    kassa: str | None
+    deposits_ok: int | None
+    struck: bool  # 🕊
+    link: str | None  # the card
+
+
+STRIKE = "MessageEntityStrike"
+SMALL, BIG = "До 1000", "Больше 1000"
+
+
+def _group(title: str, lines: list[FLine], offset: int) -> tuple[list[str], Entities]:
+    parts = [f"{title} ({sum(1 for ln in lines if not ln.struck)}):"]
+    entities: Entities = []
+    at = offset + units(parts[0]) + 1
+    if not lines:
+        parts.append("нет")
+        at += units("нет") + 1
+    for ln in lines:
+        text = (f"{ln.day} {ln.mel_id or '—'} {money(ln.amount)} {ln.kassa or '—'} "
+                f"{ln.deposits_ok if ln.deposits_ok is not None else '—'}")
+        if ln.link:
+            entities.append({"_": TEXT_URL, "offset": at, "length": units(text), "url": ln.link})
+        if ln.struck:
+            entities.append({"_": STRIKE, "offset": at, "length": units(text)})
+        parts.append(text)
+        at += units(text) + 1
+    return parts, entities
+
+
+def _fit(parts: list[str], entities: Entities) -> tuple[str, Entities]:
+    """Not over one message: the tail lines go, «… ещё N» instead."""
+    text = NL.join(parts)
+    cut = 0
+    while units(text) > LIMIT and len(parts) > 2:
+        parts = parts[:-1]
+        cut += 1
+        text = NL.join([*parts, f"… ещё {cut}"])
+    end = units(NL.join(parts))
+    return text, [e for e in entities if e["offset"] + e["length"] <= end]
+
+
+def fboard(lines: list[FLine], day: date, title: str = "Файлчеки", split: bool = False
+           ) -> list[tuple[str, Entities]]:
+    """«Файлчеки на 08.12»: «До 1000 (N):» and «Больше 1000 (N):», a line «MelID Сумма Касса Депозиты» each, 🕊 struck.
+    One message while it fits (or `split` is off and it fits), else two: ≤1000 and >1000 (D-CK-9)."""
+    small = [ln for ln in lines if ln.amount is None or Decimal(str(ln.amount)) <= 1000]
+    big = [ln for ln in lines if ln.amount is not None and Decimal(str(ln.amount)) > 1000]
+    head = f"{title} на {day:%d.%m}"
+    if not split:
+        p1, e1 = _group(SMALL, small, units(head) + 1)
+        off = units(NL.join([head, *p1])) + 1
+        p2, e2 = _group(BIG, big, off)
+        one = NL.join([head, *p1, *p2])
+        if units(one) <= LIMIT:
+            return [(one, e1 + e2)]
+    p1, e1 = _group(SMALL, small, units(head) + 1)
+    p2, e2 = _group(BIG, big, 0)
+    return [_fit([head, *p1], e1), _fit(p2, e2)]

@@ -1,4 +1,5 @@
-"""OBX fuse (D-OBX-7): a FloodWait halves the limits of the account once; manual reset; survives a restart."""
+"""OBX fuse (D-OBX-14): a FloodWait lowers the limits of the account for a window; a reset by hand; survives a
+restart. The steps of the windows: tests/unit/test_outbox_fuse_steps.py."""
 
 from __future__ import annotations
 
@@ -22,11 +23,11 @@ def cfg(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def notices(fake: FakeTelegram) -> list[str]:
-    return [t for _, t in sent_by(fake, LOGS) if "снижены вдвое" in t]
+    return [t for _, t in sent_by(fake, LOGS) if "лимиты аккаунта ×½" in t]
 
 
-async def test_a_flood_wait_halves_the_limits_once_until_a_reset(app_factory: AppFactory, fake: FakeTelegram,
-                                                                 cfg: dict[str, Any]) -> None:
+async def test_a_flood_wait_halves_the_limits_for_a_window_and_a_reset_gives_them_back(
+        app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any]) -> None:
     app = await started(app_factory(cfg=cfg))
     fake.fail_next(ACCOUNT, FloodWait(1.0, "send"), method="send")
     fake.post(KASSA, CASHER, "/ping")  # the demo module answers: the send gets the FloodWait
@@ -36,7 +37,7 @@ async def test_a_flood_wait_halves_the_limits_once_until_a_reset(app_factory: Ap
     assert float(await app.db.pool.fetchval(
         "SELECT factor FROM obx_account_limits WHERE account_id = $1", ACCOUNT)) == 0.5
 
-    # A second FloodWait: the account is paused again, the limits are not halved twice.
+    # A second FloodWait within the window: the account is paused again; the limits go lower only when it ends.
     fake.fail_next(ACCOUNT, FloodWait(1.0, "send"), method="send")
     fake.post(KASSA, CASHER, "/ping")
     await wait_for(lambda: [t for _, t in sent_by(fake, KASSA)].count("pong") == 2, what="the second pong")

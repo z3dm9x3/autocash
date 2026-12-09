@@ -116,6 +116,8 @@ class AwayModule(Module):
             return
         if rec.account_id in self.cfg().skip_accounts:
             return
+        if self.svc.accounts().get(rec.account_id) == "bot":
+            return  # a bot of the pool answers by its own menu (D-BOT-2)
         schedule = self.schedule(rec.account_id)
         at = datetime.fromtimestamp(rec.msg_date, UTC)
         if schedule.is_open(at):

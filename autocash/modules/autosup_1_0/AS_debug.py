@@ -45,6 +45,9 @@ TESTER_ROLES = frozenset({"support", "manager", "admin", "dev"})
 FAST_WAIT_S = 10.0  # /asd fast: a timer of a stage (5 min of DOP<30-FACT) -> 10 s
 FAST_TIMEOUT_S = 30.0  # the silence of the player (2 h of MORE) -> 30 s
 FAST_REPLY_S = 3.0  # the silence before a reply is read
+FAST_DOP_S = 120.0  # fast: the regulation of a deposit, 30 min from the receipt -> 120 s (D-BOT-6)
+FAST_WW_S = 180.0  # fast: the regulation of a withdrawal, 48 h from ✅ -> 180 s (D-BOT-6)
+PAID = "💯"  # a card of a withdrawal of asdebug with it is paid in full (orders_paid of the live work)
 CHUNK = 3800  # a Telegram message holds 4096 characters
 MSK = ZoneInfo("Europe/Moscow")
 
@@ -212,6 +215,65 @@ class Debug:
                         d["created_at"], GROUP_ROLE, receipt_file=d.get("receipt_file"), receipt_at=d.get("receipt_at"),
                         final_at=d.get("final_at"), cancel_reason=d.get("cancel_reason"))
                 for dep, d in sorted(found.items(), key=lambda x: x[1]["created_at"], reverse=True)]
+
+    async def group_withdrawals(self, days: float) -> list[dict[str, Any]]:
+        """The withdrawals of the cards of the groups asdebug (D-BOT-6), by the code, the newest card of a code first:
+        chat / msg - its first card; result - success / fail / none of the newest card; at - when that came (✅);
+        paid - a card of the code with 💯."""
+        chats = self._debug_chats()
+        if not chats or not await self.pool.fetchval("SELECT to_regprocedure('orders_parse(text, text)') IS NOT NULL"):
+            return []
+        rows = await self.pool.fetch(
+            "SELECT * FROM (SELECT DISTINCT ON (chat_id, msg_id) chat_id, msg_id, msg_date, text, deleted_at, "
+            "orders_parse(text, media_type) AS f FROM messages WHERE chat_id = ANY($1::bigint[]) AND msg_date >= $2 "
+            "AND text IS NOT NULL ORDER BY chat_id, msg_id, version DESC) x "
+            "WHERE deleted_at IS NULL AND f->>'kind' = 'withdrawal' "
+            "UNION ALL SELECT chat_id, delivered_msg_id, coalesce(confirmed_at, created_at), text, NULL, "
+            "orders_parse(text, NULL) FROM outbound_tasks WHERE rule = 'as1.drive' AND chat_id = ANY($1::bigint[]) "
+            "AND delivered_msg_id IS NOT NULL AND created_at >= $2 "
+            "AND orders_parse(text, NULL)->>'kind' = 'withdrawal' "
+            "ORDER BY 3, 2", chats, datetime.now(UTC) - timedelta(days=days))
+        found: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            f = r["f"] if isinstance(r["f"], dict) else json.loads(r["f"])
+            code = str(f.get("code") or "")
+            if not code:
+                continue
+            w = found.setdefault(code.lower(), {"code": code, "chat": int(r["chat_id"]), "msg": int(r["msg_id"]),
+                                                "created": r["msg_date"], "amount": _dec(f.get("amount")),
+                                                "result": "none", "at": None, "paid": False})
+            result = str(f.get("result") or "none")
+            if result != "none" and result != w["result"]:
+                w["result"], w["at"] = result, r["msg_date"]
+            if PAID in (r["text"] or ""):
+                w["paid"] = True
+            w["last"] = r["msg_date"]
+        return sorted(found.values(), key=lambda w: w["last"], reverse=True)
+
+    async def newest_withdrawal(self, days: float) -> dict[str, Any] | None:
+        ws = await self.group_withdrawals(days)
+        return ws[0] if ws else None
+
+    async def find_withdrawal(self, codes: list[str]) -> dict[str, Any] | None:
+        wanted = {c.lower() for c in codes}
+        w = next((w for w in await self.group_withdrawals(self.mod.cfg().candidate_days)
+                  if w["code"].lower() in wanted), None)
+        return None if w is None else {**w, "debug": True, "by": "code"}
+
+    async def withdrawal_state(self, f: dict[str, Any]) -> tuple[str, datetime | None]:
+        """As Engine.withdrawal_state for a withdrawal of asdebug: paid / success / rejected / open / gone."""
+        code = str(f.get("ww_code") or "").lower()
+        w = next((w for w in await self.group_withdrawals(self.mod.cfg().candidate_days)
+                  if w["code"].lower() == code), None)
+        if w is None:
+            return "gone", None
+        if w["paid"]:
+            return "paid", w["at"] or w["last"]
+        if w["result"] in ("success", "bare_ok"):
+            return "success", w["at"]
+        if w["result"] in ("fail", "bare_fail"):
+            return "rejected", w["at"]
+        return "open", None
 
     async def deposits(self, row: Any, days: float) -> list[Deposit]:
         st = self.of(row)

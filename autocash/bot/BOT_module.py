@@ -1,0 +1,140 @@
+"""The Telegram bot of Autosup (D-BOT-1, D-BOT-2): module `bot`.
+
+The bot is an account of the pool of the kind `bot` (an encrypted session file like any account): its private dialogs
+come through the pipeline (Gateway → … → this module, `private_dialogs`), the presses of its buttons through the
+callback hook of the Gateway; everything it writes goes through the Outbox from the bot (`via_account`), buttons
+included (`OutboundDraft.markup`). Users and roles - Role Manager, the common database (D-BOT-3).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, ClassVar
+
+from pydantic import BaseModel
+
+from autocash.bot import BOT_users as users
+from autocash.bot.BOT_config import BotConfig
+from autocash.bot.BOT_router import BotMessage, Router
+from autocash.bot.botsup import BS_flow
+from autocash.core import logcard
+from autocash.core.outbox.OBX_tasks import OutboundDraft
+from autocash.core.telegram.api import RawEvent
+from autocash.modules.api import Context, Event, Module, Services
+from autocash.modules.autosup_1_0 import AS_api
+
+log = logging.getLogger(__name__)
+NAME = "bot"
+
+
+class BotModule(Module):
+    name: ClassVar[str] = NAME
+    private_dialogs: ClassVar[bool] = True
+    callback_path: ClassVar[bool] = True
+    config_model: ClassVar[type[BaseModel] | None] = BotConfig
+    migrations: ClassVar[Path | None] = Path(__file__).parent / "BOT_migrations"
+
+    def __init__(self) -> None:
+        self.router: Router | None = None
+        self._tasks: set[asyncio.Task[None]] = set()
+
+    @property
+    def svc(self) -> Services:
+        assert self.services is not None, "the module is not bound to the App"
+        return self.services
+
+    def cfg(self) -> BotConfig:
+        mod = self.svc.runtime().config.modules.get(NAME)
+        return BotConfig.model_validate(mod.config if mod is not None else {})
+
+    async def start(self) -> None:
+        self.router = Router(self.svc.db.pool, self.cfg, self.svc.notify, self.svc)
+        # Botsup (D-BOT-5): the engine of AS 1.0 writes to the players of the appeals of the bot through it.
+        self.channel = BS_flow.BotChannel(self.message)
+        AS_api.CHANNELS[BS_flow.ORIGIN] = self.channel
+
+    async def message(self, bot_id: int, tg_id: int) -> BotMessage:
+        """A BotMessage to write to the player from the bot outside his message (the engine of AS 1.0)."""
+        return BotMessage(await users.load(self.svc.db.pool, tg_id), "", 0, datetime.now(UTC),
+                          self._sender(bot_id, tg_id, f"bot:as1:{uuid.uuid4()}"), self.svc.db.pool, self.cfg(),
+                          bot_id, self.svc)
+
+    async def stop(self) -> None:
+        if AS_api.CHANNELS.get(BS_flow.ORIGIN) is getattr(self, "channel", None):
+            AS_api.CHANNELS.pop(BS_flow.ORIGIN, None)
+        for task in list(self._tasks):
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+
+    def is_bot(self, account_id: int) -> bool:
+        wanted = self.cfg().bot_account
+        if wanted is not None:
+            return account_id == wanted
+        return self.svc.accounts().get(account_id) == "bot"
+
+    # ---- a message to the bot ------------------------------------------------------------------------------------
+    async def handle(self, event: Event, ctx: Context) -> None:
+        rec = event.record
+        # A person: anyone outside the pool, or an account of the pool typed by hand (an operator); a message the
+        # Autocash itself sent from an account of the pool (system) - only from `testers` (the test drive).
+        person = rec.origin in ("external", "human") or (rec.origin == "system" and rec.sender_id in self.cfg().testers)
+        if (rec.chat_id <= 0 or rec.event != "new" or rec.source == "backfill" or not person
+                or rec.sender_id != rec.chat_id or not self.is_bot(rec.account_id)
+                or rec.sender_role == "bot" or self.router is None):
+            return
+        send = self._sender(rec.account_id, rec.chat_id, f"bot:{rec.trace_id}")
+        # The record has no media: the PDF of a receipt is read from `messages` (as AS 1.0 does).
+        media = await self.svc.db.pool.fetchrow(
+            "SELECT media_type, file_name FROM messages WHERE chat_id = $1 AND msg_id = $2 AND account_id = $3 "
+            "ORDER BY version DESC LIMIT 1", rec.chat_id, rec.msg_id, rec.account_id)
+        await self.router.on_message(rec.account_id, rec.chat_id, rec.text, rec.msg_id,
+                                     datetime.fromtimestamp(rec.msg_date, UTC), send,
+                                     media_type=media["media_type"] if media else None,
+                                     file_name=media["file_name"] if media else None)
+
+    # ---- a press of a button ---------------------------------------------------------------------------------------
+    def callback(self, event: RawEvent, received: float) -> None:
+        if event.chat_id is None or event.chat_id <= 0 or event.sender_id is None or not self.is_bot(event.account_id):
+            return
+        task = asyncio.create_task(self._press(event, received), name="bot-press")
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _press(self, event: RawEvent, received: float) -> None:
+        assert event.chat_id is not None and event.sender_id is not None
+        log.info("bot: press %r of %s on message %s", event.text, event.sender_id, event.msg_id)
+        if self.router is None:
+            return
+        try:
+            send = self._sender(event.account_id, event.chat_id, f"bot:press:{uuid.uuid4()}")
+            await self.router.on_message(event.account_id, event.sender_id, "", event.msg_id,
+                                         datetime.fromtimestamp(received, UTC), send, data=event.text)
+        except Exception as exc:
+            log.exception("bot: press of %s", event.sender_id)
+            self.svc.notify(logcard.card("Бот", "Ошибка обработки нажатия", logcard.ERROR)
+                            .row("от", logcard.User(event.sender_id), logcard.Code(str(event.sender_id)))
+                            .row("ошибка", repr(exc)[:300]), dedup_key=f"bot:err:{type(exc).__name__}")
+
+    # ---- the Outbox ------------------------------------------------------------------------------------------------
+    def _sender(self, bot_id: int, user_chat: int, base: str) -> Any:
+        """send(text, ...) for one message or press: tasks of the Outbox from the bot, dedup keys from `base`."""
+        counter = iter(range(1, 1_000_000))
+
+        async def send(text: str, *, markup: dict[str, Any] | None = None, rule: str = "bot.reply",
+                       chat_id: int | None = None, dedup_key: str | None = None, edit: int | None = None,
+                       entities: list[dict[str, Any]] | None = None, priority: int | None = None) -> int | None:
+            chat = chat_id if chat_id is not None else user_chat
+            draft = OutboundDraft(
+                chat_id=chat, text=text, rule=rule, kind="client_reply" if chat > 0 else "notify",
+                via_account=bot_id, markup=markup, action="edit" if edit is not None else "send",
+                target_msg_id=edit, entities=entities, dedup_key=dedup_key or f"{base}:{next(counter)}")
+            if priority is not None:
+                draft.priority = priority
+            assert self.svc.outbox is not None
+            return await self.svc.outbox(draft, NAME)
+
+        return send

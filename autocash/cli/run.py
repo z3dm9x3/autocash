@@ -24,6 +24,7 @@ import subprocess
 from functools import partial
 from pathlib import Path
 
+from autocash.bot.BOT_module import BotModule
 from autocash.core import logcard
 from autocash.core.app import App
 from autocash.core.config.loader import ConfigError
@@ -48,6 +49,7 @@ from autocash.modules.players.players_module import PlayersModule
 from autocash.modules.quickcast2.QK2_module import QuickCast2Module
 from autocash.modules.quickkast.QK_module import QuickKastModule
 from autocash.modules.role_manager.RM_module import RoleManagerModule
+from autocash.modules.saved_sync.SVS_module import SavedSyncModule
 from autocash.modules.silent_seeker.SS_module import SilentSeekerModule
 from autocash.modules.ticket_system.TS_module import TicketSystemModule
 
@@ -64,7 +66,8 @@ AVAILABLE: dict[str, type[Module]] = {"role_manager": RoleManagerModule, "autosu
                                       "silent_seeker": SilentSeekerModule, "combinator": CombinatorModule,
                                       "cbc": CBContentModule, "focus": FocusModule,
                                       "index": IndexModule, "cashcard": CashcardModule, "away": AwayModule,
-                                      "endwork": EndworkModule, "autosup_1_0": Autosup10Module}
+                                      "endwork": EndworkModule, "autosup_1_0": Autosup10Module,
+                                      "bot": BotModule, "saved_sync": SavedSyncModule}
 
 
 def build_modules(app_config_modules: dict[str, object]) -> list[Module]:

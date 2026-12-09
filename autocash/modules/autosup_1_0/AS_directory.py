@@ -62,14 +62,19 @@ class Directory:
     case_types: dict[str, tuple[str, str, str]] = field(default_factory=dict)  # code -> (category, level, title)
     steps: dict[int, str] = field(default_factory=dict)
     stages: dict[str, Stage] = field(default_factory=dict)
-    transitions: dict[tuple[str, str], Transition] = field(default_factory=dict)
+    transitions: dict[tuple[str, str], Transition] = field(default_factory=dict)  # of every origin ('*')
+    # of one origin only (the bot, D-BOT-6): (stage, result, origin) -> the transition; taken before the common ones
+    own: dict[tuple[str, str, str], Transition] = field(default_factory=dict)
     triggers: list[Trigger] = field(default_factory=list)
     answers: dict[str, set[str]] = field(default_factory=dict)
     words: dict[str, str] = field(default_factory=dict)  # the dictionary: a normal word or phrase -> its meaning
     phrases: dict[str, list[str]] = field(default_factory=dict)  # the pools of phrases (RO - the hold)
+    variants: dict[str, list[str]] = field(default_factory=dict)  # stage -> its other texts (D-AS-43)
 
-    def transition(self, stage: str, result: str) -> Transition | None:
-        return self.transitions.get((stage, result)) or self.transitions.get((stage, ANY))
+    def transition(self, stage: str, result: str, origin: str = "pool") -> Transition | None:
+        """The exact result of the origin, the exact common one, then «any other» of the origin, the common one."""
+        return (self.own.get((stage, result, origin)) or self.transitions.get((stage, result))
+                or self.own.get((stage, ANY, origin)) or self.transitions.get((stage, ANY)))
 
     def topic(self, messages: list[tuple[str, str | None]]) -> str:
         """The result of the sorting of messages (text, media): an exact case type named by its triggers when no
@@ -133,8 +138,12 @@ async def load(db: Any) -> Directory:
         d.stages[r["code"]] = Stage(r["code"], int(r["step"]), r["case_type"], r["title"], r["action"], params,
                                     r["expect"], r["timeout_s"], r["wait_s"])
     for r in await db.fetch("SELECT * FROM as1_transitions"):
-        d.transitions[(r["stage"], r["result"])] = Transition(r["next_stage"], r["close"], r["set_category"],
-                                                              r["set_case_type"])
+        move = Transition(r["next_stage"], r["close"], r["set_category"], r["set_case_type"])
+        origin = r["origin"]
+        if origin == ANY:
+            d.transitions[(r["stage"], r["result"])] = move
+        else:
+            d.own[(r["stage"], r["result"], origin)] = move
     d.triggers = [Trigger(r["category"], r["name"], _rx(r["pattern"]), r["media"], _rx(r["unless"]), r["case_type"])
                   for r in await db.fetch("SELECT * FROM as1_triggers ORDER BY id")]
     for r in await db.fetch("SELECT kind, text FROM as1_answers"):
@@ -142,6 +151,8 @@ async def load(db: Any) -> Directory:
     d.words = {normal(r["word"]): r["norm"] for r in await db.fetch("SELECT word, norm FROM as1_words")}
     for r in await db.fetch("SELECT pool, text FROM as1_phrases ORDER BY pool, text"):
         d.phrases.setdefault(r["pool"], []).append(r["text"])
+    for r in await db.fetch("SELECT stage, text FROM as1_variants ORDER BY stage, text"):
+        d.variants.setdefault(r["stage"], []).append(r["text"])
     return d
 
 

@@ -58,7 +58,8 @@ async def test_tables_roles_and_the_seed(app_factory: AppFactory, fake: FakeTele
                                                        "manager", "admin", "dev"}
     assert {c for c, s in roles if s == "group"} == {"other", "tech", "dop", "ww", "cbc", "cbcdb", "focus", "ts",
                                                            "bufferbox", "index", "polygon", "sup",
-                                                           "failcheck", "wwlogs", "command", "asdebug", "kpi"}
+                                                           "failcheck", "wwlogs", "command", "asdebug",
+                                                           "botincome", "bothold", "botsup", "botlog"}
     users = {r["tg_id"]: r["role"] for r in await app.db.pool.fetch("SELECT tg_id, role FROM rm_users")}
     assert users == {ADMIN: "admin", DEV: "dev", MANAGER: "manager"}
     rights = await app.db.pool.fetch("SELECT role, command FROM rm_permissions")
@@ -217,3 +218,13 @@ async def test_roles_are_added_from_the_bot(app_factory: AppFactory, fake: FakeT
     fake.post(GROUP, MANAGER, "/urole add sneaky")  # a manager has no right: nothing in the chat
     await wait_for(lambda: any("Отказ в правах" in t for t in logs(fake)), what="the refusal")
     assert len(sent_by(fake, GROUP)) == before and "sneaky" not in directory.roles
+
+
+async def test_grole_without_an_id_takes_the_group_of_the_command(app_factory: AppFactory, fake: FakeTelegram,
+                                                                   cfg: dict[str, Any]) -> None:
+    """D-RM-28: `/grole <role>` sets the role of the group it is written in; `/grole` shows it."""
+    app = await rm_app(app_factory, fake, cfg)
+    assert "роль tech (было" in await ask(fake, GROUP, "/grole tech")
+    assert app.store.directory.groups.get(BARE) == "tech"
+    assert await ask(fake, GROUP, "/grole") == f"Группа {BARE}: роль tech"
+    assert "Не выполнено" in await ask(fake, GROUP, "/grole nosuchrole")  # not a role: read as a group ID

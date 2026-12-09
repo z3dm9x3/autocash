@@ -23,9 +23,9 @@ from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.core.record import MessageRecord
 from autocash.core.trace.codes import Reason, Status
 from autocash.modules.api import Context, EntityDecl, Event, Module, Services
-from autocash.modules.orders import orders_banks, orders_live, orders_paid, orders_store
+from autocash.modules.orders import orders_banks, orders_cassa, orders_live, orders_paid, orders_store
 from autocash.modules.orders.orders_store import Found
-from autocash.modules.orders.ORS import ORS_args, ORS_stat
+from autocash.modules.orders.ORS import ORS_args, ORS_stat, ORS_sup
 from autocash.modules.players import players_store
 
 log = logging.getLogger(__name__)
@@ -105,6 +105,7 @@ class OrdersModule(Module):
 
     async def periodic(self) -> None:
         cfg = self.cfg()
+        await orders_cassa.announce(self.svc, NAME)  # «новая касса» in logs (D-ORDERS-20)
         if cfg.paid_sweep:
             await orders_paid.sweep(self.svc, NAME, cfg)
 
@@ -142,6 +143,14 @@ class OrdersModule(Module):
             return
         cfg = self.cfg()
         args = [str(a) for a in rec.fields.get("args") or []]
+        if command in STAT_COMMANDS and args and args[0].lower() == "sup":  # /stat sup [касса] [период] (D-CK-14)
+            try:
+                parts = await ORS_sup.run(self.svc.db.reports, args[1:], datetime.now(MSK).date())
+            except ValueError as exc:
+                parts = [str(exc)]
+            for n, part in enumerate(parts):
+                ctx.reply(part, rule=f"command.{command}.sup" + (f".{n}" if n else ""), kind="command_reply")
+            return
         if command in STAT_COMMANDS:  # no players' data in the card: the reply stays
             await self._stat_prepare(rec, args, cfg)
             try:

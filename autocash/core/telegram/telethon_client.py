@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import mimetypes
+import os
 import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, TypeVar
 
 from telethon import TelegramClient as _Telethon
@@ -159,6 +161,30 @@ def my_reactions(reactions: Any) -> tuple[str, ...] | None:
                  if getattr(r, "chosen_order", None) is not None and isinstance(r.reaction, types.ReactionEmoji))
 
 
+def emoji_counts(reactions: Any) -> tuple[tuple[str, int], ...]:
+    """Every plain emoji of a MessageReactions with its count, whoever put it (D-CK-7); () - none."""
+    if reactions is None:
+        return ()
+    return tuple((str(r.reaction.emoticon), int(getattr(r, "count", 0) or 0))
+                 for r in (getattr(reactions, "results", None) or []) if isinstance(r.reaction, types.ReactionEmoji))
+
+
+def reply_markup_of(markup: dict[str, Any] | None) -> Any:
+    """OutboundDraft.markup (D-BOT-2) -> the Telegram reply markup: inline buttons, the reply keyboard, its removal."""
+    if not markup:
+        return None
+    if markup.get("remove"):
+        return types.ReplyKeyboardHide()
+    if markup.get("inline"):
+        return types.ReplyInlineMarkup(rows=[types.KeyboardButtonRow(buttons=[
+            types.KeyboardButtonCallback(text=str(b["text"]), data=str(b["data"]).encode("utf-8")) for b in row])
+            for row in markup["inline"]])
+    if markup.get("keyboard"):
+        return types.ReplyKeyboardMarkup(rows=[types.KeyboardButtonRow(buttons=[
+            types.KeyboardButton(text=str(text)) for text in row]) for row in markup["keyboard"]], resize=True)
+    return None
+
+
 def reaction_event(account_id: int, update: Any) -> RawEvent | None:
     """UpdateMessageReactions -> RawEvent "reaction" with the number of reactions now (D-FC-2) and the own ones of
     the account (D-CK-6); groups only."""
@@ -170,7 +196,7 @@ def reaction_event(account_id: int, update: Any) -> RawEvent | None:
     kind: ChatKind = "supergroup" if isinstance(peer, types.PeerChannel) else "group"
     return RawEvent(kind="reaction", account_id=account_id, msg_id=int(update.msg_id),
                     chat_id=int(utils.get_peer_id(peer)), chat_kind=kind, reactions=count,
-                    my_reactions=my_reactions(reactions))
+                    my_reactions=my_reactions(reactions), emoji=emoji_counts(reactions))
 
 
 def forward_origin(msg: Any) -> tuple[int | None, int | None]:
@@ -330,6 +356,8 @@ class TelethonClient:
             client.add_event_handler(self._on_action, events.ChatAction())
             client.add_event_handler(self._on_draft, events.Raw(types.UpdateDraftMessage))
             client.add_event_handler(self._on_reactions, events.Raw(types.UpdateMessageReactions))
+            if self.kind == "bot":
+                client.add_event_handler(self._on_callback, events.CallbackQuery())
 
     async def stop(self) -> None:
         await self._client.disconnect()
@@ -365,11 +393,12 @@ class TelethonClient:
     async def _on_edit(self, event: Any) -> None:
         await self._emit(message_event("edit", self.account_id, event.message, self._title(event), self._pts(event)))
         # In supergroups Telegram often tells about new reactions by an "edit" carrying them (D-FC-2).
-        count = reaction_count(getattr(event.message, "reactions", None))
+        reactions = getattr(event.message, "reactions", None)
+        count = reaction_count(reactions)
         if count is not None and event.chat_id is not None and event.chat_id < 0:
             await self._emit(RawEvent(kind="reaction", account_id=self.account_id, msg_id=int(event.message.id),
                                       chat_id=int(event.chat_id), chat_kind=chat_kind(event.message),
-                                      reactions=count))
+                                      reactions=count, emoji=emoji_counts(reactions)))
 
     async def _on_delete(self, event: Any) -> None:
         # Telegram reports the chat only for channels and supergroups.
@@ -406,6 +435,19 @@ class TelethonClient:
         if event is not None:
             await self._emit(event)
 
+    async def _on_callback(self, event: Any) -> None:
+        """A press of a button under a message of the bot (D-BOT-2): Telegram is answered at once (the clock on the
+        button stops), the press goes on as the event "callback" with the data of the button as its text."""
+        try:
+            await event.answer()
+        except Exception as exc:
+            log.warning("callback answer of %s failed: %r", self.account_id, exc)
+        data = event.data or b""
+        await self._emit(RawEvent(kind="callback", account_id=self.account_id, msg_id=int(event.message_id),
+                                  chat_id=int(event.chat_id), chat_kind="private" if event.is_private else "unknown",
+                                  sender_id=int(event.sender_id), date=datetime.now(UTC),
+                                  text=data.decode("utf-8", "replace")))
+
     # ---- active calls --------------------------------------------------------------------
     async def _call(self, method: str, awaitable: Awaitable[T]) -> T:
         try:
@@ -425,6 +467,8 @@ class TelethonClient:
         dialog may arrive without the user's hash (a short update), and none survive a restart
         (D-OBX-6). Then the recent dialogs of the account are read once: they carry the hash."""
         client = self._client
+        if chat_id == self.account_id and self.kind != "bot":
+            return types.InputPeerSelf()  # Saved Messages of the account (D-SVS-1)
         try:
             return await client.get_input_entity(chat_id)
         except ValueError:
@@ -440,17 +484,33 @@ class TelethonClient:
     async def send_message(self, chat_id: int, text: str, *, random_id: int, reply_to: int | None = None,
                            clear_draft: bool = False, entities: list[dict[str, Any]] | None = None,
                            media_from: tuple[int, int] | None = None,
-                           file: tuple[str, str] | None = None) -> int:
-        method = "messages.sendMedia" if media_from or file else "messages.sendMessage"
+                           file: tuple[str, str] | None = None, markup: dict[str, Any] | None = None,
+                           path: str | None = None) -> int:
+        method = "messages.sendMedia" if media_from or file or path else "messages.sendMessage"
         result = await self._call(method, self._send(chat_id, text, random_id, reply_to, clear_draft, entities,
-                                                     media_from, file))
+                                                     media_from, file, markup, path))
         return sent_message_id(result, random_id)
 
     async def _send(self, chat_id: int, text: str, random_id: int, reply_to: int | None, clear_draft: bool,
                     raw: list[dict[str, Any]] | None = None, media_from: tuple[int, int] | None = None,
-                    file: tuple[str, str] | None = None) -> Any:
+                    file: tuple[str, str] | None = None, markup: dict[str, Any] | None = None,
+                    path: str | None = None) -> Any:
         client = self._client
         peer = await self._peer(chat_id)
+        reply_markup = reply_markup_of(markup)
+        if path is not None:
+            # A file from the disk (D-SVS-1), uploaded and sent as a document with its own name by the low-level
+            # request: the random_id stays ours (invariant 3).
+            if not await asyncio.to_thread(os.path.isfile, path):
+                raise TelegramError("FILE_GONE", f"no file {path}")
+            name = os.path.basename(path)
+            uploaded = await client.upload_file(path, file_name=name)
+            media = types.InputMediaUploadedDocument(
+                file=uploaded, mime_type=mimetypes.guess_type(name)[0] or "application/octet-stream",
+                attributes=[types.DocumentAttributeFilename(file_name=name)], force_file=True)
+            reply = types.InputReplyToMessage(reply_to_msg_id=reply_to) if reply_to else None
+            return await client(functions.messages.SendMediaRequest(
+                peer=peer, media=media, message=text, random_id=random_id, reply_to=reply))
         if file is not None:
             # A text document uploaded and sent by the low-level request: the random_id stays ours, so a repeat
             # after a failure is recognised by Telegram (invariant 3).
@@ -477,7 +537,7 @@ class TelethonClient:
                 random_id=random_id, reply_to=reply, clear_draft=clear_draft or None))
         return await client(functions.messages.SendMessageRequest(
             peer=peer, message=plain, entities=entities or None, random_id=random_id, no_webpage=True,
-            reply_to=reply, clear_draft=clear_draft or None,
+            reply_to=reply, clear_draft=clear_draft or None, reply_markup=reply_markup,
         ))
 
     async def forward_message(self, chat_id: int, from_chat_id: int, msg_id: int, *, random_id: int,
@@ -495,6 +555,16 @@ class TelethonClient:
 
     async def send_reaction(self, chat_id: int, msg_id: int, emoji: str) -> None:
         await self._call("messages.sendReaction", self._react(chat_id, msg_id, emoji))
+
+    async def press_button(self, chat_id: int, msg_id: int, data: str) -> None:
+        await self._call("messages.getBotCallbackAnswer", self._press(chat_id, msg_id, data))
+
+    async def _press(self, chat_id: int, msg_id: int, data: str) -> Any:
+        try:
+            return await self._client(functions.messages.GetBotCallbackAnswerRequest(
+                peer=await self._peer(chat_id), msg_id=msg_id, data=data.encode("utf-8")))
+        except errors.BotResponseTimeoutError:
+            return None  # the bot got the press, it only did not answer in time
 
     async def _react(self, chat_id: int, msg_id: int, emoji: str) -> Any:
         return await self._client(functions.messages.SendReactionRequest(

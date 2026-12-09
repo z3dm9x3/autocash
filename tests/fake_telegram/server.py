@@ -6,6 +6,7 @@ Real accounts are never used in automated tests (AGENTS.md, rule 2).
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
@@ -46,6 +47,7 @@ class FakeMessage:
     fwd_chat_id: int | None = None  # a forwarded channel post: the channel, the post (None: hidden)
     fwd_msg_id: int | None = None
     media_from: tuple[int, int] | None = None  # sent with the media of this (chat, message)
+    emoji: tuple[tuple[str, int], ...] | None = None  # the reactions now (set_reactions): read with the history
     service: bool = False  # a service message (group created, user joined): the history drops it, as Telethon does
     file_text: str | None = None  # a text document sent by the Outbox (D-SS-13): its content
     sender_bot: bool = False  # the sender is a bot (Telegram's flag)
@@ -80,10 +82,12 @@ class FakeTelegram:
         self.forwards: list[tuple[int, int, int, int, int]] = []
         self.edits: list[tuple[int, int, int, str]] = []  # (account_id, chat_id, msg_id, new text)
         self.reactions: list[tuple[int, int, int, str]] = []  # (account_id, chat_id, msg_id, emoji)
+        self.clicks: list[tuple[int, int, int, str]] = []  # (account, bot, msg_id, data): Outbox "click"
         self.reads: list[tuple[int, int, int]] = []  # (account_id, chat_id, max_id) - the action read
         self.invites: list[tuple[int, int, int]] = []  # (account_id, chat_id, user_id) - the action invite
         self.forward_replies: dict[tuple[int, int, int], int | None] = {}  # (account, chat, copy) -> reply_to
         self.usernames: dict[str, int] = {}  # public @username (lower case, no @) -> marked id
+        self.markups: dict[tuple[int, int, int], dict[str, Any]] = {}  # (bot, chat, msg_id) -> buttons (D-BOT-2)
         self.files: dict[str, bytes] = {}  # file name -> contents: download_media saves them (PDFR tests)
         self.random_ids: dict[tuple[int, int], int] = {}
         # account -> queued failures: (method or None for any call, exception)
@@ -182,6 +186,21 @@ class FakeTelegram:
         self._track(client.handler(RawEvent(kind="draft", account_id=account_id, msg_id=0, chat_id=chat_id,
                                             chat_kind="private", sender_id=account_id, date=datetime.now(UTC),
                                             text=text, reply_to=reply_to)))
+
+    def press(self, bot_id: int, chat_id: int, msg_id: int, user_id: int, data: str) -> None:
+        """A user pressed a button under the message `msg_id` of the bot (D-BOT-2): the update reaches the bot."""
+        client = self.clients.get(bot_id)
+        if client is None or client.handler is None or not client.online:
+            return
+        self._track(client.handler(RawEvent(kind="callback", account_id=bot_id, msg_id=msg_id, chat_id=chat_id,
+                                            chat_kind="private", sender_id=user_id, date=datetime.now(UTC),
+                                            text=data)))
+
+    def press_as(self, account_id: int, bot_id: int, msg_id: int, data: str) -> None:
+        """An account of the pool pressed a button of the bot `bot_id` in their dialog (Outbox "click", D-BOT-6)."""
+        self._api_call(account_id, "click")
+        self.clicks.append((account_id, bot_id, msg_id, data))
+        self.press(bot_id, account_id, msg_id, account_id, data)
 
     def post(self, chat_id: int, sender_id: int | None, text: str, **kw: Any) -> FakeMessage:
         chat = self.chats[chat_id]
@@ -319,18 +338,26 @@ class FakeTelegram:
         self.forward_replies[(account_id, chat_id, new_id)] = reply_to
         return new_id
 
-    def set_reactions(self, msg: FakeMessage, count: int, mine: dict[int, tuple[str, ...]] | None = None) -> None:
+    def set_reactions(self, msg: FakeMessage, count: int, mine: dict[int, tuple[str, ...]] | None = None,
+                      emoji: dict[str, int] | None = None) -> None:
         """Someone put (or took back) reactions on a message: every member of the chat gets the update (D-FC-2),
         unless it is `deaf`; `mine` - the own emoji of the accounts (D-CK-6; others get ()). Telegram may not send
         it at all; tests of that simply do not call this."""
         chat = self.chats[msg.chat_id]
+        if emoji is None:  # `emoji` - the counts of every emoji (D-CK-7); by default those of `mine`
+            emoji = {}
+            for own in (mine or {}).values():
+                for e in own:
+                    emoji[e] = emoji.get(e, 0) + 1
+        counts = tuple((e, n) for e, n in emoji.items() if n > 0)
+        msg.emoji = counts
         for account_id in sorted(chat.members):
             client = self.clients.get(account_id)
             if client is None or client.handler is None or not client.online or client.deaf:
                 continue
             self._track(client.handler(RawEvent(
                 kind="reaction", account_id=account_id, msg_id=msg.id_for(account_id), chat_id=chat.chat_id,
-                chat_kind=chat.kind, reactions=count, my_reactions=(mine or {}).get(account_id, ()))))
+                chat_kind=chat.kind, reactions=count, my_reactions=(mine or {}).get(account_id, ()), emoji=counts)))
 
     def edit_text(self, account_id: int, chat_id: int, msg_id: int, text: str,
                   entities: list[dict[str, Any]] | None = None) -> None:
@@ -401,8 +428,8 @@ class FakeTelegram:
                  if not m.deleted and (0 in m.ids or account_id in m.ids)
                  and (m.id_for(account_id) > after_id if after_id else m.date >= since)]
         newer.sort(key=lambda m: m.id_for(account_id))
-        return [replace(self._event("edit" if m.edit_date else "new", m, chat, account_id), source="backfill")
-                for m in newer[:limit] if not m.service]
+        return [replace(self._event("edit" if m.edit_date else "new", m, chat, account_id), source="backfill",
+                        emoji=m.emoji) for m in newer[:limit] if not m.service]
 
     def dialogs(self, account_id: int) -> list[DialogInfo]:
         self._api_call(account_id, "getDialogs")
@@ -469,9 +496,19 @@ class FakeClient:
     async def send_message(self, chat_id: int, text: str, *, random_id: int, reply_to: int | None = None,
                            clear_draft: bool = False, entities: list[dict[str, Any]] | None = None,
                            media_from: tuple[int, int] | None = None,
-                           file: tuple[str, str] | None = None) -> int:
+                           file: tuple[str, str] | None = None, markup: dict[str, Any] | None = None,
+                           path: str | None = None) -> int:
         await asyncio.sleep(0)
+        if markup is not None and self.kind != "bot":
+            raise TelegramError("BOT_ONLY", "buttons are for bots")
+        if path is not None:  # a file from the disk (D-SVS-1): a document with its name, the content as latin-1
+            if not await asyncio.to_thread(os.path.isfile, path):
+                raise TelegramError("FILE_GONE", f"no file {path}")
+            content = await asyncio.to_thread(Path(path).read_bytes)
+            file = (os.path.basename(path), content.decode("latin-1"))
         msg_id = self.server.send(self.account_id, chat_id, text, random_id, reply_to, entities, media_from, file)
+        if markup is not None:
+            self.server.markups[(self.account_id, chat_id, msg_id)] = markup
         if clear_draft and self.server.drafts.get((self.account_id, chat_id)):
             self.server.set_draft(self.account_id, chat_id, "")  # Telegram empties it and says so
         return msg_id
@@ -488,6 +525,10 @@ class FakeClient:
     async def send_reaction(self, chat_id: int, msg_id: int, emoji: str) -> None:
         await asyncio.sleep(0)
         self.server.react(self.account_id, chat_id, msg_id, emoji)
+
+    async def press_button(self, chat_id: int, msg_id: int, data: str) -> None:
+        await asyncio.sleep(0)
+        self.server.press_as(self.account_id, chat_id, msg_id, data)
 
     async def download_media(self, chat_id: int, msg_id: int, path: str) -> str | None:
         await asyncio.sleep(0)

@@ -52,20 +52,25 @@ async def test_eyes_on_a_deposit_make_one_card_and_off_from_all_cards_delete_it(
                    timeout=30, what="the card again")
 
 
-async def test_eyes_on_a_withdrawal_forward_it_and_off_delete_the_forward(
+async def test_eyes_of_anyone_on_a_withdrawal_make_a_card_and_off_delete_it(
         app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any]) -> None:
     app = await ck_app(app_factory, fake, config)
     fake.add_chat(WW, "supergroup", "Kassa WW", members=(ACCOUNT,))
     card = fake.post(WW, BOT, "[ВЫВОД] Aa11")
     await app.db.pool.execute(
-        "INSERT INTO orders_withdrawals (chat_id, msg_id, code, message_date, fields, source) "
-        "VALUES ($1, $2, 'Aa11', now(), '{}', 'test')", WW, card.id_for(ACCOUNT))
-    fake.set_reactions(card, 1, EYES)
-    await wait_for(lambda: any(c == SUP and src == WW for _, c, src, _, _ in fake.forwards), timeout=30,
-                   what="the forward into sup")
-    new_id = next(n for _, c, src, _, n in fake.forwards if c == SUP and src == WW)
-    fake.set_reactions(card, 0, NONE)
-    await wait_for(lambda: deleted(fake, SUP, new_id), timeout=30, what="the forward deleted")
+        "INSERT INTO orders_withdrawals (chat_id, msg_id, code, mel_id, tg_id, amount, method, message_date, fields, "
+        "source) VALUES ($1, $2, 'Aa11', '777', 555, 900, 'Kassa WW', now(), '{}', 'test')", WW, card.id_for(ACCOUNT))
+    fake.set_reactions(card, 1, NONE, emoji={"👀": 1})  # a person's 👀, not of the pool (D-CK-7)
+    await wait_for(lambda: card_of_text(fake, "Заявка: Aa11") is not None, timeout=30, what="the card in sup")
+    msg_id, text = card_of_text(fake, "Заявка: Aa11") or (0, "")
+    assert text == "MelID: 777\nTGID: 555\nВывод\nКасса: Kassa WW\nЗаявка: Aa11\nСумма: 900.00"
+    assert not fake.forwards
+    fake.set_reactions(card, 0, NONE, emoji={})
+    await wait_for(lambda: deleted(fake, SUP, msg_id), timeout=30, what="the card deleted")
+
+
+def card_of_text(fake: FakeTelegram, part: str) -> tuple[int, str] | None:
+    return next(((m, t) for _, c, t, m in fake.sent if c == SUP and part in t), None)
 
 
 async def test_other_reactions_and_unknown_messages_do_nothing(
@@ -78,3 +83,29 @@ async def test_other_reactions_and_unknown_messages_do_nothing(
     await app.idle()
     assert await app.db.pool.fetchval("SELECT count(*) FROM ck_eyes") == 0
     assert not [t for _, c, t, _ in fake.sent if c == SUP and "Заявка" in t]
+
+
+async def test_eyes_on_the_twins_of_a_basic_group_make_one_card(
+        app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any]) -> None:
+    """A basic group numbers its messages per account: the same withdrawal is stored twice (D-ORDERS-19). 👀 seen
+    on both copies is one request - one card; off from both - deleted."""
+    app = await ck_app(app_factory, fake, config)
+    fake.add_chat(WW, "supergroup", "Kassa WW", members=(ACCOUNT,))
+    one, two = fake.post(WW, BOT, "[ВЫВОД] mQ75"), fake.post(WW, BOT, "[ВЫВОД] mQ75 (копия второго аккаунта)")
+    for msg in (one, two):
+        await app.db.pool.execute(
+            "INSERT INTO orders_withdrawals (chat_id, msg_id, code, mel_id, tg_id, amount, method, message_date, "
+            "fields, source) VALUES ($1, $2, 'mQ75', '1901475551', 555, 5000, 'Kassa WW', '2026-12-04 22:44:41+00', "
+            "'{}', 'live')", WW, msg.id_for(ACCOUNT))
+    fake.set_reactions(one, 1, NONE, emoji={"👀": 1})
+    fake.set_reactions(two, 1, NONE, emoji={"👀": 1})
+    await wait_for(lambda: card_of_text(fake, "Заявка: mQ75") is not None, timeout=30, what="the card in sup")
+    await app.idle()
+    assert sum(1 for _, c, t, _ in fake.sent if c == SUP and "Заявка: mQ75" in t) == 1
+    assert await app.db.pool.fetchval("SELECT count(*) FROM ck_cards WHERE code = 'mQ75'") == 1
+    msg_id = (card_of_text(fake, "Заявка: mQ75") or (0, ""))[0]
+    fake.set_reactions(one, 0, NONE, emoji={})
+    await app.idle()
+    assert not deleted(fake, SUP, msg_id)  # the other copy still has 👀
+    fake.set_reactions(two, 0, NONE, emoji={})
+    await wait_for(lambda: deleted(fake, SUP, msg_id), timeout=30, what="the card deleted")

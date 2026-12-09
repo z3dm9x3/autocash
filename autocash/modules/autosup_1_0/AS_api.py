@@ -3,15 +3,47 @@
 The bot opens an appeal by a button, keeps the messages of the player in it and closes it by «Закрыть обращение».
 Such an appeal is `origin = 'bot'`, its account is the bot, the status `operator` from the start: the engine of
 AS 1.0 never leads it (the bot is not in `accounts`) and its idle sweep passes it by.
+
+Botsup (BS, D-BOT-5): an appeal of the bot led by the engine of AS 1.0 by the same rules (`origin = 'bot'`, status
+`open`). The engine writes to the player of such an appeal through its channel (`CHANNELS[origin]`: the buttons of the
+bot) and tells it of the handover; the bot reaches the engine through `bound()` (the running module, its lock).
 """
 
 from __future__ import annotations
 
 import json
 from datetime import datetime
-from typing import Any
+from typing import Any, Protocol
 
 STAGE = "HANDOVER"  # «передано оператору»: the appeal waits for a person
+
+
+class Channel(Protocol):
+    """Who writes to the player of an appeal of another origin than the pool (the bot)."""
+
+    async def say(self, row: Any, stage: Any, text: str) -> None: ...
+
+    async def handover(self, row: Any) -> None: ...
+
+    async def closed(self, row: Any, how: str) -> None: ...
+
+
+CHANNELS: dict[str, Channel] = {}  # origin -> channel; registered by the module of the origin at its start
+_MODULE: list[Any] = []  # the running Autosup10Module (set at its start)
+
+
+def channel(row: Any) -> Channel | None:
+    origin = row["origin"]
+    return None if origin == "pool" else CHANNELS.get(origin)
+
+
+def bind(module: Any) -> None:
+    _MODULE[:] = [module]
+
+
+def bound() -> Any:
+    """The running Autosup10Module (its engine, `session()`), or None when AS 1.0 is not loaded."""
+    return _MODULE[0] if _MODULE else None
 
 
 class AppealOpen(Exception):

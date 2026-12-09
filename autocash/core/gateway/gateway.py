@@ -89,6 +89,9 @@ class Gateway:
         # Reaction hooks (D-FC-2): every change of the reactions of a group message, (event, received); it is
         # never stored and goes nowhere else. Same rule: no blocking.
         self.reaction_hooks: list[Callable[[RawEvent, float], None]] = []
+        # Callback hooks (D-BOT-2): every press of a button under a message of a bot account, (event, received); it
+        # is never stored and goes nowhere else. Same rule: no blocking.
+        self.callback_hooks: list[Callable[[RawEvent, float], None]] = []
         self.duplicates = 0
         self.rejected = 0
         self.ignored = 0
@@ -117,6 +120,13 @@ class Gateway:
                     hook(ev, received)
                 except Exception:
                     log.exception("reaction hook failed (chat %s, message %s)", ev.chat_id, ev.msg_id)
+            return
+        if ev.kind == "callback":
+            for hook in self.callback_hooks:
+                try:
+                    hook(ev, received)
+                except Exception:
+                    log.exception("callback hook failed (chat %s, message %s)", ev.chat_id, ev.msg_id)
             return
         if ev.kind == "draft":
             for hook in self.draft_hooks:

@@ -31,7 +31,7 @@ from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.core.telegram.api import RawEvent
 from autocash.core.trace.codes import Reason, Status
 from autocash.modules.api import Context, Event, Module, Services
-from autocash.modules.cashcard import CK_eyes
+from autocash.modules.cashcard import CK_eyes, CK_refail, CK_topay
 from autocash.modules.cashcard import CK_text as T
 
 log = logging.getLogger(__name__)
@@ -44,11 +44,13 @@ BOARD_ROLE = "sup"
 REPORT_ROLE = "ts"
 MESSAGE_TYPE = "cashcard.message"
 HELP = ("Cashcard — карточки тикетов для кассы:\n"
-        "перешлите заявку [ДЕПОЗИТ…] — будет карточка; ответ на карточку — причина; «+» (manager и выше) — закрыть\n"
+        "failcheck: перешлите заявку [ДЕПОЗИТ…] — карточка; ответ на неё — причина; 🕊 — неактивна\n"
+        "sup: 👀 на заявке в любой группе — карточка, 👀 сняты — удалена\n"
+        "«+» (manager и выше) — закрыть\n"
         "/ck — состояние группы\n"
         "/ck on | /ck off — включить / выключить карточки в этой группе\n"
         "/ck report — отчёт sup за сегодня сейчас (в группу ts)")
-_CMD = re.compile(r"^/ck(?:@\S+)?(?:\s+(\S+))?\s*$", re.I)
+_CMD = re.compile(r"^/ck(?:@\S+)?(?:\s+(\S+))?(?:\s+(\S+))?\s*$", re.I)
 
 
 class CKConfig(BaseModel):
@@ -64,6 +66,19 @@ class CKConfig(BaseModel):
     board_title: str = "Висящие тикеты"
     kassa_from_orders: bool = True  # «Касса»: the kassa of the deposit in orders, else the method of the request
     task_ttl_s: float = 86400.0
+    # failcheck: a phrase of the request -> its reason at once (customer, 2026-12-08, D-CK-8)
+    auto_reasons: dict[str, str] = {"время ожидания оплаты истекло (15 минут)": "Не прикрепил чек в течение 15 минут"}
+    # An account edits its message 48 h (Telegram edit_time_limit 172800 s); a card older than this is sent anew
+    # with the new text, the old one deleted (D-CK-8).
+    edit_limit_h: float = Field(default=47.0, gt=0)
+    sup_priority: int = 10  # the send and the delete of a sup card (customer, 2026-12-08; lower goes first)
+    refail_account: int = 8052249908  # /ck refail: whose 💔 (Alex, customer 2026-12-09, D-CK-16)
+    fboard_title: str = "Файлчеки"  # the board of failcheck (D-CK-9)
+    # Top Pay (D-CK-12, customer 2026-12-09): the result of a deposit -> the reaction on its [ДЕПОЗИТ] card with the
+    # receipt; methods by the start of their name, case and spaces ignored; [] - off.
+    topay_methods: list[str] = ["Top Pay"]
+    topay_reactions: dict[str, str] = {"success": "👍", "rejected": "👎"}
+    topay_priority: int = 8
 
 
 class CashcardModule(Module):
@@ -73,20 +88,34 @@ class CashcardModule(Module):
     config_model: ClassVar[type[BaseModel] | None] = CKConfig
     migrations: ClassVar[Path | None] = Path(__file__).parent / "CK_migrations"
     periodic_s: ClassVar[float | None] = 3.0
-    reaction_path: ClassVar[bool] = True  # 👀 of a pool account on a request card -> sup (D-CK-6)
+    reaction_path: ClassVar[bool] = True  # 👀 on a request card -> sup (D-CK-6/7); 🕊 on a failcheck card (D-CK-9)
 
     def __init__(self) -> None:
         self._lock = asyncio.Lock()
         self._bg: set[asyncio.Task[None]] = set()
+        self._last_reaction: asyncio.Task[None] | None = None
+        self._kassas: dict[str, str] = {}  # a method -> its kassa, for cards made before D-CK-10
+
+    async def _kassa(self, kassa: str | None) -> str | None:
+        if not kassa:
+            return kassa
+        if kassa not in self._kassas:
+            self._kassas[kassa] = await CK_eyes.kassa_of(self.svc.db.pool, kassa) or kassa
+        return self._kassas[kassa]
 
     def reaction(self, event: RawEvent, received: float) -> None:
-        if event.my_reactions is None or event.chat_id is None or event.chat_id >= 0:
+        if (event.my_reactions is None and event.emoji is None) or event.chat_id is None or event.chat_id >= 0:
             return
-        task = asyncio.create_task(self._eyes(event))
+        # One after another, in the order they came (D-CK-13): «👀 off» must not overtake an earlier «👀 on» (a card
+        # deleted and made again), and the copies of two accounts must not race.
+        task = asyncio.create_task(self._eyes(event, self._last_reaction))
+        self._last_reaction = task
         self._bg.add(task)
         task.add_done_callback(self._bg.discard)
 
-    async def _eyes(self, event: RawEvent) -> None:
+    async def _eyes(self, event: RawEvent, before: asyncio.Task[None] | None) -> None:
+        if before is not None:
+            await asyncio.wait([before])
         try:
             await CK_eyes.on_reaction(self, event)
         except Exception:
@@ -138,7 +167,7 @@ class CashcardModule(Module):
         async with self._lock:
             if rec.reply_to is not None and await self._answer(event, role):
                 pass
-            elif T.is_request(rec.text):
+            elif role == "failcheck" and T.is_request(rec.text):  # sup: cards by 👀 only (D-CK-7)
                 await self._request(event, role)
             else:
                 return
@@ -155,15 +184,20 @@ class CashcardModule(Module):
             found = await pool.fetchval(
                 "SELECT k.kassa FROM orders_deposits d JOIN orders_kassas k USING (chat_id) WHERE d.deposit_id = $1",
                 deposit)
-            kassa = found or kassa
+            kassa = found or await CK_eyes.kassa_of(pool, kassa)
         tg = parsed.get("tg_id")
+        if deposit is not None and await pool.fetchval(
+                "SELECT 1 FROM ck_cards WHERE chat_id = $1 AND deposit_id = $2 AND removed_at IS NULL",
+                rec.chat_id, deposit):
+            await self._trash(rec.chat_id, rec.msg_id, rec.account_id, "request", None)  # one card a deposit
+            return
         card_id = await pool.fetchval(
             "INSERT INTO ck_cards (chat_id, role, src_msg_id, src_account, author, deposit_id, mel_id, tg_id, tg_name, "
-            "deposits_ok, kassa, amount) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) "
+            "deposits_ok, kassa, amount, reason) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) "
             "ON CONFLICT (chat_id, src_msg_id) DO NOTHING RETURNING id",
             rec.chat_id, role, rec.msg_id, rec.account_id, rec.sender_id, deposit, parsed.get("mel_id"),
             int(tg) if str(tg or "").isdigit() else None, parsed.get("name") or parsed.get("username"),
-            T.deposits_ok(rec.text), kassa, parsed.get("amount"))
+            T.deposits_ok(rec.text), kassa, parsed.get("amount"), T.auto_reason(rec.text, self.cfg().auto_reasons))
         if card_id is None:
             return  # the same request again (a repeat of the event)
         await self._trash(rec.chat_id, rec.msg_id, rec.account_id, "request", card_id)
@@ -194,6 +228,8 @@ class CashcardModule(Module):
                 await self._journal(int(card["id"]), None, "closed", f"by {rec.sender_id}")
             await self._trash(rec.chat_id, rec.msg_id, rec.account_id, "plus", int(card["id"]))
             return True
+        if card["role"] != "failcheck":
+            return True  # sup has no reason (D-CK-7): the answer stays as it is
         await pool.execute("UPDATE ck_cards SET reason = $2 WHERE id = $1", card["id"], text)
         await self._journal(int(card["id"]), None, "reason", f"by {rec.sender_id}")
         await self._trash(rec.chat_id, rec.msg_id, rec.account_id, "reason", int(card["id"]))
@@ -220,6 +256,16 @@ class CashcardModule(Module):
             deny(self.svc.notify, rt, rec.sender_id, rec.chat_id, f"{COMMAND} {word}")
             ctx.finish(Status.CANCELLED, Reason.ACCESS_DENIED)
             return
+        if word == "refail":  # the failchecks of the whole history into 💔 (D-CK-16), dev only, in failcheck
+            if role != "dev" or group_role != "failcheck":
+                deny(self.svc.notify, rt, rec.sender_id, rec.chat_id, f"{COMMAND} refail")
+                ctx.finish(Status.CANCELLED, Reason.ACCESS_DENIED)
+                return
+            go = bool(m and (m.group(2) or "").lower() == "go")
+            task = asyncio.create_task(self._refail(rec.chat_id, rec.msg_id, go))
+            self._bg.add(task)
+            task.add_done_callback(self._bg.discard)
+            return
         if word == "report":
             text = await self.report(datetime.now(UTC), force=True)
         elif group_role not in ROLES:
@@ -237,6 +283,15 @@ class CashcardModule(Module):
         else:
             text = HELP
         ctx.reply(text, rule=f"command.{COMMAND}", kind="command_reply")
+
+    async def _refail(self, chat: int, msg_id: int, go: bool) -> None:
+        try:
+            text = await CK_refail.run(self, chat, go, self.cfg().refail_account)
+        except Exception as exc:
+            log.exception("CK refail")
+            text = f"CK refail: ошибка {type(exc).__name__}: {exc}"
+        await self._outbox(OutboundDraft(chat_id=chat, text=text, rule="command.ck.refail", kind="command_reply",
+                                         reply_to=msg_id, dedup_key=f"{NAME}:refail:{chat}:{msg_id}"))
 
     async def _status(self, chat_id: int, role: str) -> str:
         pool = self.svc.db.pool
@@ -259,6 +314,7 @@ class CashcardModule(Module):
         await self._locate()
         await self._cards()
         await CK_eyes.sweep(self)
+        await CK_topay.sweep(self)
         await self._delete_trash()
         await self._boards()
 
@@ -271,7 +327,8 @@ class CashcardModule(Module):
                 "WHERE t.finished_at IS NOT NULL AND (t.status <> 'delivered' OR c.card_msg_id IS DISTINCT FROM "
                 "t.delivered_msg_id OR c.card_account IS DISTINCT FROM t.account_id)"):
             if row["status"] == "delivered" and row["delivered_msg_id"] is not None:
-                await pool.execute("UPDATE ck_cards SET card_msg_id = $2, card_account = $3 WHERE id = $1",
+                await pool.execute("UPDATE ck_cards SET posted_at = CASE WHEN card_msg_id IS DISTINCT FROM $2 "
+                                   "THEN now() ELSE posted_at END, card_msg_id = $2, card_account = $3 WHERE id = $1",
                                    row["id"], row["delivered_msg_id"], row["account_id"])
             elif row["card_msg_id"] is None:
                 # The card never came: it is sent again with a new key; an edit that failed is retried by text.
@@ -287,23 +344,45 @@ class CashcardModule(Module):
         # The cards that may still change: open ones and those of the last month (a late reason).
         for row in await pool.fetch("SELECT * FROM ck_cards WHERE removed_at IS NULL AND (closed_at IS NULL OR "
                                     "created_at > now() - interval '30 days') ORDER BY id"):
-            text = T.card(T.Card(row["role"], row["deposit_id"], row["mel_id"], row["tg_id"], row["tg_name"],
-                                 row["deposits_ok"], row["kassa"], row["amount"], row["reason"]), cfg.placeholder)
+            src = (row["src_chat"], row["src_msg"])
+            if src[0] is None and row["deposit_id"] is not None:
+                found = await pool.fetchrow(
+                    "SELECT chat_id, msg_id FROM orders_deposit_messages WHERE deposit_id = $1 AND kind IN "
+                    "('request', 'receipt') ORDER BY kind = 'request' DESC, msg_id LIMIT 1", row["deposit_id"])
+                if found is not None:
+                    src = (found["chat_id"], found["msg_id"])
+                    await pool.execute("UPDATE ck_cards SET src_chat = $2, src_msg = $3 WHERE id = $1",
+                                       row["id"], src[0], src[1])
+            text, entities = T.card(T.Card(
+                row["role"], row["deposit_id"], row["mel_id"], row["tg_id"], row["tg_name"], row["deposits_ok"],
+                row["kassa"], row["amount"], row["reason"], row["kind"], row["code"],
+                T.link(int(src[0]), src[1]) if src[0] is not None else None), cfg.placeholder)
             if row["plain"] == text:
                 continue
+            sup = row["role"] == "sup"
             busy = [t for t in (row["card_task"], row["edit_task"]) if t is not None]
             if busy and await pool.fetchval("SELECT bool_or(finished_at IS NULL) FROM outbound_tasks "
                                             "WHERE id = ANY($1::bigint[])", busy):
                 continue  # one task at a time: the next text waits
+            if row["card_msg_id"] is not None and row["posted_at"] is not None and (
+                    datetime.now(UTC) - row["posted_at"]).total_seconds() > cfg.edit_limit_h * 3600:
+                # Too old to edit (48 h of Telegram): the card is sent anew, the old one deleted (D-CK-8).
+                await self._trash(int(row["chat_id"]), int(row["card_msg_id"]), row["card_account"], "reissue", None)
+                await pool.execute("UPDATE ck_cards SET card_task = NULL, edit_task = NULL, card_msg_id = NULL, "
+                                   "card_account = NULL, posted_at = NULL, edits = edits + 1 WHERE id = $1", row["id"])
+                await self._journal(int(row["id"]), None, "reissue", "")
+                continue  # the next tick sends it
             if row["card_task"] is None:
                 task = await self._outbox(OutboundDraft(
-                    chat_id=int(row["chat_id"]), text=text, rule="ck.card", priority=3,
+                    chat_id=int(row["chat_id"]), text=text, entities=entities or None, rule="ck.card",
+                    priority=cfg.sup_priority if sup else 3,
                     prefer_account=row["src_account"], dedup_key=f"{NAME}:card:{row['id']}:{row['edits']}"))
                 await pool.execute("UPDATE ck_cards SET card_task = $2, plain = $3, queued_at = now() WHERE id = $1",
                                    row["id"], task, text)
             elif row["card_msg_id"] is not None and row["card_account"] is not None:
                 task = await self._outbox(OutboundDraft(
-                    chat_id=int(row["chat_id"]), text=text, rule="ck.card.edit", action="edit", priority=3,
+                    chat_id=int(row["chat_id"]), text=text, entities=entities or None, rule="ck.card.edit",
+                    action="edit", priority=3,
                     target_msg_id=int(row["card_msg_id"]), via_account=int(row["card_account"]), may_resend=True,
                     dedup_key=f"{NAME}:card:{row['id']}:edit:{row['edits'] + 1}"))
                 await pool.execute("UPDATE ck_cards SET edit_task = $2, plain = $3, queued_at = now(), "
@@ -320,7 +399,8 @@ class CashcardModule(Module):
                 "EXISTS (SELECT 1 FROM outbound_tasks t WHERE t.id = c.edit_task AND t.finished_at IS NOT NULL)))) "
                 "ORDER BY x.id LIMIT 100"):
             task = await self._outbox(OutboundDraft(
-                chat_id=int(row["chat_id"]), text="", rule=f"ck.delete.{row['kind']}", action="delete", priority=4,
+                chat_id=int(row["chat_id"]), text="", rule=f"ck.delete.{row['kind']}", action="delete",
+                priority=self.cfg().sup_priority if row["kind"] == "eyes" else 4,
                 target_msg_id=int(row["msg_id"]), prefer_account=row["account_id"],
                 dedup_key=f"{NAME}:delete:{row['id']}"))
             await pool.execute("UPDATE ck_trash SET task_id = $2 WHERE id = $1", row["id"], task or -1)
@@ -348,6 +428,9 @@ class CashcardModule(Module):
                 if board is not None:
                     await self._show(dict(board), cfg, zone, now)
             await self._delete_old_boards(chat)
+        for chat in self._groups("failcheck"):
+            if await self.enabled(chat, "failcheck"):
+                await self._fboards(chat, cfg, zone, now)
 
     async def _locate_boards(self, chat: int) -> None:
         pool = self.svc.db.pool
@@ -370,14 +453,25 @@ class CashcardModule(Module):
         if board["task_id"] is not None and await pool.fetchval(
                 "SELECT finished_at IS NULL FROM outbound_tasks WHERE id = $1", board["task_id"]):
             return  # its task is on the way: the next text waits for it
-        rows = await pool.fetch("SELECT kassa, deposit_id, amount, created_at, card_msg_id FROM ck_cards "
-                                "WHERE chat_id = $1 AND closed_at IS NULL ORDER BY created_at, id", board["chat_id"])
+        # The common sup shows the cards of every sup; the sup of one kassa - the cards of its kassa (D-CK-11).
+        kassa = (await CK_eyes.sup_kassas(self)).get(int(board["chat_id"]))
+        rows = await pool.fetch(
+            "SELECT c.chat_id, c.kassa, c.deposit_id, c.code, c.amount, c.card_msg_id, "
+            "c.src_chat, c.src_msg, c.mel_id, "
+            # the age: from the request itself, not from the 👀 (customer 2026-12-09)
+            "coalesce((SELECT d.created_at FROM orders_deposits d WHERE d.deposit_id = c.deposit_id), "
+            "(SELECT w.message_date FROM orders_withdrawals w WHERE w.chat_id = c.src_chat AND w.msg_id = c.src_msg "
+            "LIMIT 1), c.created_at) AS created_at FROM ck_cards c "
+            "WHERE role = 'sup' AND closed_at IS NULL AND removed_at IS NULL "
+            "AND ($1::text IS NULL OR lower(kassa) = lower($1)) ORDER BY created_at, id", kassa)
         lines = [T.Line(r["kassa"], r["deposit_id"], r["amount"], r["created_at"],
-                        T.link(int(board["chat_id"]), r["card_msg_id"])) for r in rows]
-        text, entities = T.board(lines, now, zone, cfg.board_title)
+                        T.link(int(r["src_chat"]), r["src_msg"]) if r["src_chat"] is not None else None, r["code"],
+                        r["mel_id"])
+                 for r in rows]  # the link: the request in the group of the kassa (D-CK-14)
+        text, entities = T.board(lines, now, zone, cfg.board_title, kassa)
         # The time in the head and the ages change every minute: compare without them, so an unchanged list is
         # not edited (the text shown is that of its last change).
-        key = json.dumps([[r["deposit_id"], r["card_msg_id"]] for r in rows])
+        key = json.dumps([[r["chat_id"], r["deposit_id"], r["code"], r["card_msg_id"]] for r in rows])
         if board["plain"] == key:
             return
         if board["task_id"] is None:
@@ -392,6 +486,86 @@ class CashcardModule(Module):
                 return
             draft = OutboundDraft(chat_id=int(board["chat_id"]), text=text, entities=entities or None,
                                   rule="ck.board.edit", action="edit", target_msg_id=int(board["msg_id"]),
+                                  via_account=int(board["account_id"]), may_resend=True, pin_after_send=True,
+                                  priority=6, dedup_key=f"{NAME}:board:{board['id']}:edit:{board['edits'] + 1}")
+            event = "edited"
+        task = await self._outbox(draft)
+        await pool.execute("UPDATE ck_boards SET task_id = $2, plain = $3, entities = $4::jsonb, queued_at = now(), "
+                           "edits = edits + $5 WHERE id = $1", board["id"], task, key,
+                           json.dumps(entities, ensure_ascii=False), 1 if event == "edited" else 0)
+        await self._journal(None, int(board["id"]), event, f"task {task}")
+
+    # ---- the board of failcheck (D-CK-9) ----------------------------------------------------------------------
+    async def _fboards(self, chat: int, cfg: CKConfig, zone: ZoneInfo, now: datetime) -> None:
+        """One board a shift, published at its start and edited in it (a shift is shorter than the 48 h of edits, so
+        no reissue is needed); none outside the shift. Two messages (≤1000, >1000 - an answer to the first) only when
+        one is too long; once split, the day stays split."""
+        pool = self.svc.db.pool
+        await self._locate_boards(chat)
+        if not T.working(now, cfg.work_from, cfg.work_to, zone):
+            return
+        day = now.astimezone(zone).date()
+        await pool.execute("INSERT INTO ck_boards (chat_id, day, slot) VALUES ($1, $2, 0) "
+                           "ON CONFLICT (chat_id, day, slot) DO NOTHING", chat, day)
+        boards = {int(r["slot"]): dict(r) for r in await pool.fetch(
+            "SELECT * FROM ck_boards WHERE chat_id = $1 AND day = $2 ORDER BY slot", chat, day)}
+        rows = await pool.fetch(
+            "SELECT c.mel_id, c.amount, coalesce(k.kassa, c.kassa) AS kassa, c.deposits_ok, c.card_msg_id, "
+            "c.dove_at, c.created_at FROM ck_cards c LEFT JOIN orders_deposits d ON d.deposit_id = c.deposit_id "
+            "LEFT JOIN orders_kassas k ON k.chat_id = d.chat_id "
+            "WHERE c.chat_id = $1 "
+            "AND c.role = 'failcheck' AND c.removed_at IS NULL AND (c.closed_at IS NULL OR c.dove_at >= $2) "
+            "ORDER BY c.created_at, c.id", chat, boards[0]["created_at"])
+        lines = [T.FLine(f"{r['created_at'].astimezone(zone):%d.%m}", r["mel_id"], r["amount"],
+                         await self._kassa(r["kassa"]), r["deposits_ok"], r["dove_at"] is not None,
+                         T.link(chat, r["card_msg_id"])) for r in rows]
+        parts = T.fboard(lines, day, cfg.fboard_title, split=1 in boards)
+        if len(parts) == 2 and 1 not in boards:
+            await pool.execute("INSERT INTO ck_boards (chat_id, day, slot) VALUES ($1, $2, 1) "
+                               "ON CONFLICT (chat_id, day, slot) DO NOTHING", chat, day)
+            boards[1] = dict(await pool.fetchrow("SELECT * FROM ck_boards WHERE chat_id = $1 AND day = $2 "
+                                                 "AND slot = 1", chat, day))
+        for slot, (text, entities) in enumerate(parts):
+            if slot == 1 and boards[0]["msg_id"] is None:
+                break  # the second answers the first: it waits for it
+            await self._fshow(boards[slot], text, entities, cfg, now, boards[0]["msg_id"] if slot else None)
+        for row in await pool.fetch(
+                "SELECT id, msg_id, account_id, task_id FROM ck_boards WHERE chat_id = $1 AND day < $2 "
+                "AND delete_task IS NULL", chat, day):
+            if boards[0]["msg_id"] is None:
+                break  # the old board goes once the new one is there
+            if row["task_id"] is not None and await pool.fetchval(
+                    "SELECT finished_at IS NULL FROM outbound_tasks WHERE id = $1", row["task_id"]):
+                continue
+            task = -1
+            if row["msg_id"] is not None:
+                task = await self._outbox(OutboundDraft(
+                    chat_id=chat, text="", rule="ck.fboard.delete", action="delete", target_msg_id=int(row["msg_id"]),
+                    prefer_account=row["account_id"], priority=6, dedup_key=f"{NAME}:board-delete:{row['id']}")) or -1
+            await pool.execute("UPDATE ck_boards SET delete_task = $2 WHERE id = $1", row["id"], task)
+            await self._journal(None, int(row["id"]), "deleted", f"task {task}")
+
+    async def _fshow(self, board: dict[str, Any], text: str, entities: T.Entities, cfg: CKConfig, now: datetime,
+                     reply_to: int | None) -> None:
+        pool = self.svc.db.pool
+        if board["task_id"] is not None and await pool.fetchval(
+                "SELECT finished_at IS NULL FROM outbound_tasks WHERE id = $1", board["task_id"]):
+            return
+        key = text + json.dumps(entities, ensure_ascii=False)
+        if board["plain"] == key:
+            return
+        if board["task_id"] is None:
+            draft = OutboundDraft(chat_id=int(board["chat_id"]), text=text, entities=entities or None,
+                                  rule="ck.fboard", reply_to=reply_to, pin_after_send=True, priority=6,
+                                  dedup_key=f"{NAME}:board:{board['id']}:{board['attempt']}")
+            event = "published"
+        else:
+            if board["msg_id"] is None or board["account_id"] is None:
+                return
+            if board["queued_at"] is not None and (now - board["queued_at"]).total_seconds() < cfg.edit_every_s:
+                return
+            draft = OutboundDraft(chat_id=int(board["chat_id"]), text=text, entities=entities or None,
+                                  rule="ck.fboard.edit", action="edit", target_msg_id=int(board["msg_id"]),
                                   via_account=int(board["account_id"]), may_resend=True, pin_after_send=True,
                                   priority=6, dedup_key=f"{NAME}:board:{board['id']}:edit:{board['edits'] + 1}")
             event = "edited"

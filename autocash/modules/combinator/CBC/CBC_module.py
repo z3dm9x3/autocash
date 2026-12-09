@@ -34,7 +34,7 @@ import json
 import logging
 import time
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, ClassVar
 from zoneinfo import ZoneInfo
@@ -49,6 +49,8 @@ from autocash.core.outbox.OBX_tasks import OutboundDraft, chain_step
 from autocash.core.telegram.api import FloodWait, RawEvent, TelegramError
 from autocash.core.trace.codes import Reason, Status
 from autocash.modules.api import Context, Event, Module, Services
+from autocash.modules.combinator.CBC.CBC_contest import build as contest_build
+from autocash.modules.combinator.CBC.CBC_contest import first_emoji, pick, winners_of
 from autocash.modules.combinator.CBC.CBC_info import answer as info_answer
 from autocash.modules.combinator.CBC.CBC_text import (
     ADDPIC,
@@ -113,6 +115,19 @@ NO_RIGHTS = "не удалось удалить сообщение из груп
 PICTURES = ("photo",)  # what /cbc addpic takes
 
 
+class ContestConfig(BaseModel):
+    """Contests (D-CBC-17): the start and the final posted in `source` go to `target` in `delay_s`, then to the bot
+    with `command` as an answer. The texts are templates: {e} - the first emoji of the start, {winners} - the
+    winners, one per line."""
+
+    source: int  # the channel of the start and the final (rucash 5), a marked id
+    target: int  # the channel they are published in (rucash 4), a marked id
+    delay_s: float = 120.0
+    max_winners: int = 45  # a longer list is cut at random to this many
+    start_text: str = "{e}Это начало конкурса!{e}"
+    final_text: str = "{e}Это конец конкурса!{e}\nПобедители:\n{winners}"
+
+
 class CBCConfig(BaseModel):
     # The channel of the posts: a marked id or a public @username, resolved once by an account of the pool
     # (D-CBC-7). Not read by the core.
@@ -127,6 +142,7 @@ class CBCConfig(BaseModel):
     # skipped, not sent late.
     run_timeout_s: float = 900.0
     inbox_keep_days: float = 7.0  # messages of cbc groups are kept this long
+    contest: ContestConfig | None = None  # contests (D-CBC-17); None - off
 
 
 class Refused(Exception):
@@ -186,6 +202,8 @@ class CBContentModule(Module):
         if event.chat_id is None or event.date is None:
             return
         cfg = self.cfg()
+        if cfg.contest is not None and event.chat_id == cfg.contest.source:
+            self._spawn(self._contest_post(event, cfg.contest))
         if event.chat_id in self._watches:
             self._spawn(self._hit(event))
         if event.chat_id == self._channel_id(cfg):
@@ -524,7 +542,7 @@ class CBContentModule(Module):
                                         "AND watch_chat IS NOT NULL ORDER BY id", WATCH):
                 watches.setdefault(row["watch_chat"], []).append(dict(row))
             self._watches = watches
-            for step in (self._intake, self._cards, self._told):
+            for step in (self._intake, self._cards, self._told, self._contests):
                 try:
                     await step()
                 except Exception:
@@ -918,6 +936,230 @@ class CBContentModule(Module):
                 chat_id=run["chat_id"], text=text, rule="cbc.question.edit", action="edit",
                 target_msg_id=question["delivered_msg_id"], via_account=question["account_id"],
                 dedup_key=f"{key}:q:edit"))
+    # ---- contests (D-CBC-17) --------------------------------------------------------------------------------
+    def _work_group(self) -> int | None:
+        """The work group (the first with the role cbc the pool is in): reports of contests go there."""
+        for chat in sorted(self.svc.chats()):
+            if chat < 0 and self._role(chat) == ROLE:
+                return chat
+        return None
+
+    def _contest_account(self, contest: ContestConfig) -> int | None:
+        """The account that publishes: any active account of the pool in both channels (it reads the picture of
+        the source post and posts in the target), bots first (customer, 2026-12-09)."""
+        chats = self.svc.chats()
+        source, target = chats.get(contest.source, ([], None))[0], chats.get(contest.target, ([], None))[0]
+        ready = [(kind != "bot", account) for account, kind in self.svc.accounts().items()
+                 if account in source and account in target]
+        return min(ready)[1] if ready else None
+
+    def _contest_mailer(self, row: dict[str, Any]) -> int:
+        """The account that sends the post to the bot: a bot can not write to a bot, so a user account; the one
+        that published, or another active user account in the source channel (it reads the picture)."""
+        accounts = self.svc.accounts()
+        if accounts.get(row["account_id"]) == "user":
+            return int(row["account_id"])
+        source = self.svc.chats().get(row["media_chat"], ([], None))[0] if row["media_chat"] else list(accounts)
+        users = sorted(a for a, kind in accounts.items() if kind == "user" and a in source)
+        if not users:
+            raise Refused("нет активного пользовательского аккаунта для отправки боту")
+        return users[0]
+
+    async def _contest_post(self, ev: RawEvent, contest: ContestConfig) -> None:
+        try:
+            async with self._lock:  # one post at a time: the open contest is one
+                await self._contest_take(ev, contest)
+        except Exception:
+            log.exception("CBC: post %s of the contest channel is not taken", ev.msg_id)
+
+    async def _contest_take(self, ev: RawEvent, contest: ContestConfig) -> None:
+        """A new post of the source channel: the final (a list of winners) closes the open contest, the start (an
+        emoji) opens one; anything else, a second start, a final without a start - told, not published."""
+        assert ev.chat_id is not None and ev.date is not None
+        pool = self.svc.db.pool
+        if await pool.fetchval(  # every account in the channel gets the post: it is taken once
+                "SELECT 1 FROM cbc.contests WHERE source_chat = $1 AND $2 IN (start_msg, final_msg) "
+                "UNION ALL SELECT 1 FROM cbc.contest_skips WHERE source_chat = $1 AND source_msg = $2",
+                ev.chat_id, ev.msg_id):
+            return
+        text = _plain(ev)
+        account = self._contest_account(contest)
+        if account is None:
+            await self._contest_skip(ev, "нет активного аккаунта, который состоит в обоих каналах")
+            return
+        opened = await pool.fetchrow("SELECT * FROM cbc.contests WHERE state = 'open'")
+        link = message_link(ev.chat_id, ev.msg_id)
+        winners = winners_of(text)
+        if winners:
+            if opened is None:
+                await self._contest_skip(ev, "нет открытого конкурса: финал не публикуется")
+                return
+            chosen = pick(winners, contest.max_winners)
+            plain, entities = contest_build(contest.final_text, opened["emoji"],
+                                            _entity_of(opened["emoji_entity"]), chosen)
+            async with pool.acquire() as conn, conn.transaction():
+                await conn.execute(
+                    "UPDATE cbc.contests SET state = 'closed', final_msg = $2, final_at = $3, final_link = $4, "
+                    "winners_total = $5, winners_count = $6, winners = $7, winners_all = $8 WHERE id = $1",
+                    opened["id"], ev.msg_id, ev.date, link, len(winners), len(chosen), chosen, winners)
+                await self._contest_queue(conn, opened["id"], "final", ev, plain, entities, account, contest)
+            log.info("CBC: contest %s closed by post %s: %s of %s winners", opened["id"], ev.msg_id, len(chosen),
+                     len(winners))
+            return
+        found = first_emoji(text, list(ev.entities or []))
+        if found is None:
+            await self._contest_skip(ev, "нет ни смайлика (начало), ни списка победителей (финал)")
+            return
+        if opened is not None:
+            await self._contest_skip(ev, f"конкурс №{opened['id']} ещё открыт: второе начало не публикуется")
+            return
+        emoji, entity = found
+        plain, entities = contest_build(contest.start_text, emoji, entity)
+        async with pool.acquire() as conn, conn.transaction():
+            contest_id = await conn.fetchval(
+                "INSERT INTO cbc.contests (state, source_chat, start_msg, start_at, start_link, emoji, emoji_entity) "
+                "VALUES ('open', $1, $2, $3, $4, $5, $6::jsonb) RETURNING id",
+                ev.chat_id, ev.msg_id, ev.date, link, emoji, json.dumps(entity) if entity else None)
+            await self._contest_queue(conn, contest_id, "start", ev, plain, entities, account, contest)
+        log.info("CBC: contest %s opened by post %s", contest_id, ev.msg_id)
+
+    async def _contest_queue(self, conn: Any, contest_id: int, phase: str, ev: RawEvent, plain: str,
+                             entities: list[dict[str, Any]], account: int, contest: ContestConfig) -> None:
+        assert ev.date is not None
+        media = (ev.chat_id, ev.msg_id) if ev.media_type else (None, None)
+        await conn.execute(
+            "INSERT INTO cbc.contest_posts (contest_id, phase, source_msg, plain, entities, media_chat, media_msg, "
+            "target_chat, account_id, publish_at, state, report_chat) "
+            "VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, 'queued', $11) ON CONFLICT DO NOTHING",
+            contest_id, phase, ev.msg_id, plain, json.dumps(entities, ensure_ascii=False), media[0], media[1],
+            contest.target, account, ev.date + timedelta(seconds=contest.delay_s), self._work_group())
+
+    async def _contest_skip(self, ev: RawEvent, reason: str) -> None:
+        """A post not taken: kept with the reason, told once in the work group."""
+        assert ev.chat_id is not None
+        new = await self.svc.db.pool.fetchval(
+            "INSERT INTO cbc.contest_skips (source_chat, source_msg, reason) VALUES ($1, $2, $3) "
+            "ON CONFLICT DO NOTHING RETURNING 1", ev.chat_id, ev.msg_id, reason)
+        log.info("CBC: contest post %s of %s not taken: %s", ev.msg_id, ev.chat_id, reason)
+        group = self._work_group()
+        if new and group is not None:
+            link = message_link(ev.chat_id, ev.msg_id) or f"№{ev.msg_id}"
+            await self._outbox(OutboundDraft(
+                chat_id=group, text=f"{PREFIX} 🏆 ❌ пост {link}: {reason}", rule="cbc.contest.report",
+                dedup_key=f"{NAME}:contest:skip:{ev.chat_id}:{ev.msg_id}"))
+
+    async def _contests(self) -> None:
+        """The posts of contests on their way: to the target channel at their time, then to the bot."""
+        cfg = self.cfg()
+        for row in map(dict, await self.svc.db.pool.fetch(
+                "SELECT * FROM cbc.contest_posts WHERE NOT closed ORDER BY id")):
+            try:
+                await self._contest_step(row, cfg)
+            except Refused as exc:
+                log.info("CBC: contest %s, %s failed: %s", row["contest_id"], row["phase"], exc)
+                await self._contest_set(row, state="failed", error=str(exc))
+            await self._contest_report(row, cfg)
+
+    async def _contest_set(self, row: dict[str, Any], **values: Any) -> None:
+        row.update(values)
+        sets = ", ".join(f"{c} = ${i + 2}" for i, c in enumerate(values))
+        await self.svc.db.pool.execute(f"UPDATE cbc.contest_posts SET {sets} WHERE id = $1", row["id"],
+                                       *values.values())
+
+    async def _contest_step(self, row: dict[str, Any], cfg: CBCConfig) -> None:
+        key = f"{NAME}:contest:{row['contest_id']}:{row['phase']}"
+        tasks = {r["dedup_key"]: r for r in await self.svc.db.pool.fetch(
+            "SELECT dedup_key, status, reason_code, finished_at, delivered_msg_id FROM outbound_tasks "
+            "WHERE dedup_key = ANY($1)", [f"{key}:post", f"{key}:bot:0", f"{key}:bot:1"])}
+        entities = _entities(row["entities"])  # always raw: the text is not markdown
+        if row["state"] == "queued":
+            post = tasks.get(f"{key}:post")
+            if post is None:
+                # The account is chosen again when the post is made: the one taken may be gone by now.
+                fresh = self._contest_account(cfg.contest) if cfg.contest is not None else None
+                if fresh is not None and fresh != row["account_id"]:
+                    await self._contest_set(row, account_id=fresh)
+                await self._outbox(OutboundDraft(
+                    chat_id=row["target_chat"], text=row["plain"], entities=entities, rule="cbc.contest.post",
+                    via_account=row["account_id"], dedup_key=f"{key}:post", media_chat_id=row["media_chat"],
+                    media_msg_id=row["media_msg"],
+                    not_before_s=max(0.0, row["publish_at"].timestamp() - time.time()) or None))
+                return
+            if post["finished_at"] is None:
+                return
+            if post["status"] != "delivered":
+                raise Refused(f"публикация в канал: {post['reason_code'] or post['status']}")
+            msg = post["delivered_msg_id"]
+            await self._contest_set(row, state="published", target_msg=msg,
+                                    target_link=message_link(row["target_chat"], msg) if msg else None)
+        if row["state"] == "published":
+            if tasks.get(f"{key}:bot:0") is None:
+                mailer = self._contest_mailer(row)
+                bot = await self._resolve(mailer, cfg.bot)
+                first = OutboundDraft(
+                    chat_id=bot, text=row["plain"], entities=entities, rule="cbc.contest.bot",
+                    via_account=mailer, dedup_key=f"{key}:bot:0", media_chat_id=row["media_chat"],
+                    media_msg_id=row["media_msg"])
+                first.chain = [chain_step(OutboundDraft(
+                    chat_id=bot, text=cfg.command, rule="cbc.contest.command", via_account=mailer,
+                    dedup_key=f"{key}:bot:1", priority=PRIORITY), reply_prev=True)]
+                await self._outbox(first)
+                return
+            for i in range(2):
+                step = tasks.get(f"{key}:bot:{i}")
+                if step is None or step["finished_at"] is None:
+                    return
+                if step["status"] != "delivered":
+                    what = "пост" if i == 0 else cfg.command
+                    raise Refused(f"отправка в {cfg.bot} ({what}): {step['reason_code'] or step['status']}")
+            await self._contest_set(row, state="done")
+
+    async def _contest_report(self, row: dict[str, Any], cfg: CBCConfig) -> None:
+        """One message in the work group per post of a contest, edited as it goes; it stays."""
+        pool = self.svc.db.pool
+        contest = await pool.fetchrow("SELECT winners_count, winners_total FROM cbc.contests WHERE id = $1",
+                                      row["contest_id"])
+        what = "начало" if row["phase"] == "start" else "финал"
+        if row["phase"] == "final" and contest is not None and contest["winners_count"] is not None:
+            what += f" · победителей: {contest['winners_count']} из {contest['winners_total']}"
+        head = f"{PREFIX} 🏆 Конкурс №{row['contest_id']}: {what}"
+        target = self.svc.chats().get(row["target_chat"], ([], None))[1] or "канал"
+        when = row["publish_at"].astimezone(ZoneInfo(cfg.timezone)).strftime("%d.%m %H:%M")
+        link = row["target_link"] or ""
+        text = {
+            "queued": f"{head} → «{target}» в {when}",
+            "published": f"{head}\n✅ опубликовано: {link}\n⏳ отправляю в {cfg.bot}",
+            "done": f"{head}\n✅ опубликовано: {link}\n✅ отправлено в {cfg.bot} + {cfg.command}",
+            "failed": f"{head}\n❌ {row['error']}",
+        }[row["state"]]
+        final = row["state"] in ("done", "failed")
+        if text == row["shown"]:
+            if final and not row["closed"]:
+                await self._contest_set(row, closed=True)
+            return
+        chat = row["report_chat"] or self._work_group()
+        if chat is None:
+            if final:
+                await self._contest_set(row, closed=True)
+            return
+        rkey = f"{NAME}:contest:{row['contest_id']}:{row['phase']}:report"
+        sent = await pool.fetchrow(
+            "SELECT status, delivered_msg_id, account_id, finished_at FROM outbound_tasks WHERE dedup_key = $1", rkey)
+        if sent is None:
+            await self._outbox(OutboundDraft(chat_id=chat, text=text, rule="cbc.contest.report", dedup_key=rkey))
+            await self._contest_set(row, shown=text, report_chat=chat, closed=final)
+            return
+        if sent["finished_at"] is None:
+            return
+        if sent["status"] != "delivered" or sent["delivered_msg_id"] is None:
+            if final:
+                await self._contest_set(row, closed=True)
+            return
+        edits = row["edits"] + 1
+        await self._outbox(OutboundDraft(
+            chat_id=chat, text=text, rule="cbc.contest.report.edit", action="edit",
+            target_msg_id=sent["delivered_msg_id"], via_account=sent["account_id"], dedup_key=f"{rkey}:edit:{edits}"))
+        await self._contest_set(row, shown=text, edits=edits, closed=final)
     # ---- the watcher (D-CBC-14) ------------------------------------------------------------------------------
     async def _arm(self, run: dict[str, Any]) -> None:
         """The channel of a watcher: its id (a @name is read once by the account of the command), and that
@@ -1310,6 +1552,14 @@ def _card_link(row: Any) -> str | None:
 
 def _when(run: dict[str, Any]) -> When:
     return When(run["sched"] or ONCE, day=run["sday"], on=run["son"], year_given=run["year_given"])
+
+
+def _entity_of(value: Any) -> dict[str, Any] | None:
+    """A jsonb entity as asyncpg gives it: a string, a dict or NULL."""
+    if value is None:
+        return None
+    data = json.loads(value) if isinstance(value, str) else value
+    return dict(data)
 
 
 def _head(run: Any) -> str:

@@ -37,6 +37,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import secrets
 import time
 from collections.abc import Callable
@@ -67,10 +68,19 @@ from autocash.core.trace.codes import Reason, Status
 log = logging.getLogger(__name__)
 
 # Methods that write to Telegram: paced by the Outbox queue; every other method is a read (D-OBX-7).
-WRITE_METHODS = frozenset({"send", "pin", "delete", "forward", "edit", "react", "invite", "read"})
+WRITE_METHODS = frozenset({"send", "pin", "delete", "forward", "edit", "react", "invite", "read", "click"})
 
 # Task kind -> API budget class of the pool limiter (FT-10.2).
 _BUDGET = {"command_reply": COMMAND_REPLY, "client_reply": CLIENT_REPLY}
+UPLOAD_BPS = 100_000  # a pessimistic upload speed: a file from the disk gets this much more time to go (D-SVS-1)
+
+
+def _upload_s(path: str) -> float:
+    """The extra seconds the send of a file from the disk may take; a missing file - none (the send fails)."""
+    try:
+        return os.path.getsize(path) / UPLOAD_BPS
+    except OSError:
+        return 0.0
 
 _LOAD = """
 SELECT id, priority, chat_id, dialog_account_id, stage, account_id, finished_at, kind, action, binding,
@@ -176,8 +186,10 @@ class Outbox:
         self.antiflood = Antiflood()
         # The express lane (D-QK-2): writes that skip the queue and the pacing, e.g. QuickKast.
         self.express = Express(self)
-        # The fuse (D-OBX-7): a FloodWait halves the limits of the account once, until a reset by hand.
-        self.fuse = Fuse(db, lambda text, **kw: self.on_failure(text, **kw) if self.on_failure is not None else None)
+        # The fuse (D-OBX-14): a FloodWait lowers the limits of the account for a window, in steps; back by itself.
+        self.fuse = Fuse(db, lambda text, **kw: self.on_failure(text, **kw) if self.on_failure is not None else None,
+                         settings=lambda: (self._store.current.config.outbox.fuse_window_s,
+                                           self._store.current.config.outbox.fuse_floor))
         self._started = False
         # Final failures go to the group logs (set by the App), throttled; never about the logs themselves.
         self.on_failure: Callable[..., None] | None = None
@@ -742,7 +754,7 @@ class Outbox:
         row = await self._db.pool.fetchrow(
             "SELECT text, random_id, reply_to, finished_at, pin_msg_id, pin_after_send, target_msg_id, "
             "delete_after_s, fwd_chat_id, fwd_msg_id, chain, entities, media_chat_id, media_msg_id, "
-            "file_name, file_text, relay_chat, relay_msg, relay_reacted, read_after, "
+            "file_name, file_text, file_path, markup, relay_chat, relay_msg, relay_reacted, read_after, "
             "(expires_at IS NOT NULL AND expires_at < now()) AS expired FROM outbound_tasks "
             "WHERE id = $1", task.id,
         )
@@ -754,6 +766,7 @@ class Outbox:
             self.failed += 1
             return
         account, client, chat_id = acc.account_id, acc.client, task.chat_id
+        timeout_s = cfg.confirm_timeout_s
         attempts = await self._write(_SENDING, task.id, account)
         if attempts is None:
             self._forget(task)
@@ -767,6 +780,9 @@ class Outbox:
             return
         if task.action == "invite":
             await self._pin(acc, task, int(row["target_msg_id"]), attempts, cfg, invite=True)
+            return
+        if task.action == "click":
+            await self._pin(acc, task, int(row["target_msg_id"]), attempts, cfg, click=row["text"])
             return
         if task.action == "read":
             await self._pin(acc, task, int(row["target_msg_id"]), attempts, cfg, read=True)
@@ -805,6 +821,12 @@ class Outbox:
                 extra["media_from"] = (int(row["media_chat_id"]), int(row["media_msg_id"]))
             if row["file_name"] is not None:  # a text document, `text` is the caption (D-SS-13)
                 extra["file"] = (str(row["file_name"]), str(row["file_text"]))
+            if row["file_path"] is not None:  # a file from the disk (D-SVS-1): the upload takes longer
+                extra["path"] = str(row["file_path"])
+                timeout_s = cfg.confirm_timeout_s + _upload_s(str(row["file_path"]))
+            if row["markup"] is not None:  # buttons of a bot (D-BOT-2)
+                raw_markup = row["markup"]
+                extra["markup"] = json.loads(raw_markup) if isinstance(raw_markup, str) else raw_markup
 
             def call() -> Any:
                 return client.send_message(chat_id, row["text"], random_id=row["random_id"], reply_to=row["reply_to"],
@@ -812,7 +834,7 @@ class Outbox:
         try:
             # OBX_Finalized: the message number must come back within confirm_timeout_s.
             msg_id: int | None = await acc.limiter.call(
-                _BUDGET.get(task.kind, NOTIFY), method, lambda: asyncio.wait_for(call(), cfg.confirm_timeout_s))
+                _BUDGET.get(task.kind, NOTIFY), method, lambda: asyncio.wait_for(call(), timeout_s))
             result = "delivered"
         except RandomIdDuplicate:
             msg_id, result = None, "duplicate"  # delivered by a previous attempt
@@ -973,15 +995,18 @@ class Outbox:
         self.delivered += 1
 
     async def _pin(self, acc: Account, task: _Task, msg_id: int, attempts: int, cfg: Any,
-                   emoji: str | None = None, invite: bool = False, read: bool = False) -> None:
+                   emoji: str | None = None, invite: bool = False, read: bool = False,
+                   click: str | None = None) -> None:
         """Action "pin": silently, for both sides of a private dialog (D-OBX-5).
         With `emoji` - action "react" (D-OBX-9): the reaction on the message; done the same way.
         With `invite` - action "invite" (D-OBX-11): `msg_id` is the user added to the group; a member already is
         done too."""
         account, client, chat_id = acc.account_id, acc.client, task.chat_id
-        method = "read" if read else "invite" if invite else "react" if emoji else "pin"
+        method = "click" if click else "read" if read else "invite" if invite else "react" if emoji else "pin"
 
         def call() -> Any:
+            if click:
+                return client.press_button(chat_id, msg_id, click)
             if read:
                 return client.read_history(chat_id, msg_id)
             if invite:

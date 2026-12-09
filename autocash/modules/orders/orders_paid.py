@@ -31,6 +31,7 @@ async def _keys(db: Any, start: Any, mark: Any) -> set[tuple[str, str]]:
         "(PARTITION BY k.kassa, orders_req_norm(w.requisites)) AS touched "
         "FROM orders_withdrawals w JOIN orders_kassas k ON k.chat_id = w.chat_id "
         "WHERE w.result = ANY($1::text[]) AND w.message_date >= $2 AND orders_req_norm(w.requisites) IS NOT NULL "
+        "AND w.msg_id = orders_ww_main(w.chat_id, w.msg_id) "
         "AND NOT EXISTS (SELECT 1 FROM orders_paid p WHERE p.chat_id = w.chat_id AND p.msg_id = w.msg_id)",
         list(orders_match.SUCCESS), start)
     if mark is None:

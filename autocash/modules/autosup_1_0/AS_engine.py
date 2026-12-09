@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
-import random
+import re
 import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 from autocash.core import logcard
 from autocash.core.outbox.OBX_tasks import OutboundDraft
-from autocash.modules.autosup_1_0 import AS_debug, AS_greet, AS_receipt, AS_search
+from autocash.modules.autosup_1_0 import AS_api, AS_debug, AS_greet, AS_receipt, AS_search, AS_variants
 from autocash.modules.autosup_1_0.AS_directory import Stage
 from autocash.modules.orders import orders_match
 from autocash.modules.ticket_system import TS_codes, TS_flags
@@ -68,10 +68,11 @@ class Engine:
         await self.mod.debug.journal(appeal_id, what, before, after, note)
 
     async def open(self, tg_id: int, account_id: int, first: str = "GREET", *, debug: bool = False,
-                   fields: dict[str, Any] | None = None) -> int:
+                   fields: dict[str, Any] | None = None, origin: str = "pool") -> int:
         appeal_id: int = await self.pool.fetchval(
-            "INSERT INTO as1_appeals (tg_id, account_id, stage, debug, fields) VALUES ($1, $2, $3, $4, $5::jsonb) "
-            "RETURNING id", tg_id, account_id, first, debug, json.dumps(fields or {}))
+            "INSERT INTO as1_appeals (tg_id, account_id, stage, debug, fields, origin) "
+            "VALUES ($1, $2, $3, $4, $5::jsonb, $6) RETURNING id", tg_id, account_id, first, debug,
+            json.dumps(fields or {}, ensure_ascii=False), origin)
         await self.journal(appeal_id, "status", None, "open")
         await self.notify(appeal_id, "открыто", logcard.INFO)
         return appeal_id
@@ -268,7 +269,7 @@ class Engine:
         f = fields_of(row)
         keep: dict[str, Any] = {k: f[k] for k in ("deposit_id", "found_by", "ww_chat", "ww_msg", "ww_code") if k in f}
         new_id = await self.open(int(row["tg_id"]), int(row["account_id"]), debug=bool(row["debug"]),
-                                 fields={**keep, "return_of": appeal_id})
+                                 fields={**keep, "return_of": appeal_id}, origin=row["origin"])
         await self.order_mark(await self.appeal(new_id), on=True)
         await self.jump(new_id, start, category, case_type, f"{why} (по обращению #{appeal_id})")
 
@@ -316,8 +317,9 @@ class Engine:
             return
         used = list(f.get("hold_used", []))
         pool = self.mod.directory.phrases.get(str(stage.params.get("pool", "RO")), [])
-        fresh = [p for p in pool if p not in used] or pool
-        phrase = random.choice(fresh) if fresh else ""
+        # Not twice in one appeal, nor again for this player while there are unseen ones (D-AS-43).
+        phrase = await AS_variants.pick(self.pool, int(row["tg_id"]), str(stage.params.get("pool", "RO")),
+                                        [p for p in pool if p not in used] or pool)
         n += 1
         await self.pool.execute(
             "UPDATE as1_appeals SET fields = (fields - 'hold_pending') || jsonb_build_object('hold_n', $2::int, "
@@ -385,13 +387,16 @@ class Engine:
         tags = " ".join(f"@{u}" for u in await orders_match.cashiers(self.pool, card["kassa"]))
         await self.mod.outbox(OutboundDraft(
             chat_id=int(card["chat"]), text=f"{tags}\n{text}" if tags else text, rule="as1.kassa", kind="notify",
-            reply_to=int(card["msg"]), dedup_key=f"as1:{appeal_id}:kassa:{k}"))
+            reply_to=int(card["msg"]), dedup_key=f"as1:{appeal_id}:kassa:{k}", priority=10 if row["debug"] else 5))
         await self.journal(appeal_id, "kassa", None, k, text.replace("\n", " "))
 
     # ---- withdrawals -------------------------------------------------------------------------------------------------
     async def withdrawal_state(self, f: dict[str, Any]) -> tuple[str, datetime | None]:
         """The state of the withdrawal of the appeal: paid (orders_paid: the requisites were paid in full) / success
-        (✅, with the moment of ✅) / rejected (❌) / open (no result yet) / gone."""
+        (✅, with the moment of ✅) / rejected (❌) / open (no result yet) / gone. A debug withdrawal (a card of
+        asdebug, D-BOT-6) - from its cards."""
+        if f.get("ww_debug"):
+            return await self.mod.debug.withdrawal_state(f)
         w = await self.pool.fetchrow(
             "SELECT result, coalesce(edit_date, message_date) AS at, "
             "EXISTS (SELECT 1 FROM orders_paid p WHERE p.chat_id = w.chat_id AND p.msg_id = w.msg_id) AS paid "
@@ -489,13 +494,28 @@ class Engine:
             return "yes" if "YES" in meant and "NO" not in meant else "reply"
         return "reply"
 
+    async def press(self, appeal_id: int, stage: str, result: str) -> bool:
+        """A ready answer of the player (a button of the bot, BS): the result of the stage `stage`, as if read from
+        his reply. False - the appeal is not open or is in another stage (an old button)."""
+        row = await self.appeal(appeal_id)
+        if row is None or row["status"] != "open" or row["stage"] != stage:
+            return False
+        await self.pool.execute("UPDATE as1_appeals SET reply_at = NULL, timer_at = NULL, timeout_at = NULL, "
+                                "updated_at = now() WHERE id = $1", appeal_id)
+        await self.journal(appeal_id, "press", stage, result)
+        try:
+            await self.result(appeal_id, result)
+        except Exception as exc:
+            await self.failed(appeal_id, exc, "enter")
+        return True
+
     # ---- transitions ----------------------------------------------------------------------------------------------
     async def result(self, appeal_id: int, result: str) -> None:
         d = self.mod.directory
         for _ in range(MAX_HOPS):
             row = await self.appeal(appeal_id)
             await self.journal(appeal_id, "result", row["stage"], result)
-            move = d.transition(row["stage"], result)
+            move = d.transition(row["stage"], result, row["origin"])
             if move is None:
                 await self.enter(appeal_id, "HANDOVER", note=f"нет перехода {row['stage']} → {result}")
                 return
@@ -554,9 +574,13 @@ class Engine:
         await self.journal(appeal_id, "status", row["status"], status, reason)
         kind = logcard.SUCCESS if how in ("done", "new_question") else logcard.INFO
         await self.notify(appeal_id, f"закрыто ({_CLOSE_RU.get(how, how)})", kind)
+        channel = AS_api.channel(row)
+        if channel is not None and row["status"] == "open":  # closed by Autosup itself, not by the operator
+            await channel.closed(await self.appeal(appeal_id), how)
         if how == "new_question":
             # The reply to the extra question is a new question: a new appeal begins with it.
-            new_id = await self.open(int(row["tg_id"]), int(row["account_id"]), debug=bool(row["debug"]))
+            new_id = await self.open(int(row["tg_id"]), int(row["account_id"]), debug=bool(row["debug"]),
+                                     origin=row["origin"])
             await self.pool.execute(
                 "INSERT INTO as1_messages (appeal_id, msg_id, msg_date, text, media_type, file_name) "
                 "SELECT $2, msg_id, msg_date, text, media_type, file_name FROM as1_messages "
@@ -597,7 +621,12 @@ class Engine:
             dedup_key=f"as1:{row['id']}:eyes"))
 
     async def say(self, row: Any, stage: Stage, text: str) -> None:
-        """A message to the player; the first of the day (or after the idle hours) starts with a greeting."""
+        """A message to the player; the first of the day (or after the idle hours) starts with a greeting. An appeal
+        of another channel (the bot, BS) is written by that channel: its buttons, no greeting."""
+        channel = AS_api.channel(row)
+        if channel is not None:
+            await channel.say(row, stage, text)
+            return
         cfg = self.mod.cfg()
         tg_id, account_id = int(row["tg_id"]), int(row["account_id"])
         key = f"as1:{row['id']}:{stage.code}:{int(datetime.now(UTC).timestamp() * 1000)}"
@@ -663,7 +692,8 @@ class Engine:
 
 
 _CLOSE_RU = {"done": "решено", "operator_start": "«Добрый день» — автосап заново",
-             "ignored": "игрок не ответил", "new_question": "новый вопрос — новое обращение"}
+             "ignored": "игрок не ответил", "new_question": "новый вопрос — новое обращение",
+             "back": "игрок нажал «Назад»", "menu": "игрок выбрал другой пункт меню"}
 
 
 # ---- actions --------------------------------------------------------------------------------------------------------
@@ -672,22 +702,35 @@ async def _wait(e: Engine, row: Any, stage: Stage) -> str | None:
 
 
 def _render(text: str, row: Any) -> str:
-    """{order} - the order the appeal returns to (RETURN-ASK)."""
-    return text.replace("{order}", str(fields_of(row).get("return_order", "")))
+    """{order} - the order the appeal returns to (RETURN-ASK) or the one offered to the player (the bot: «по заявке
+    …?»); {mel} - the MelID asked; {deposit} / {code} - the deposit / the withdrawal of the appeal."""
+    f = fields_of(row)
+    return (text.replace("{order}", str(f.get("return_order") or f.get("cand_text", "")))
+            .replace("{mel}", str(f.get("mel_ask", ""))).replace("{deposit}", str(f.get("deposit_id", "")))
+            .replace("{code}", str(f.get("ww_code", ""))))
+
+
+async def _text(e: Engine, row: Any, stage: Stage) -> str:
+    """The text of the stage for the player: its own (`params.text` / `params.texts`) and its variants
+    (as1_variants), one the player has not seen yet (AS_variants, D-AS-43); placeholders filled."""
+    own = stage.params.get("texts") or [stage.params["text"]]
+    text = await AS_variants.pick(e.pool, int(row["tg_id"]), stage.code,
+                                  [*map(str, own), *e.mod.directory.variants.get(stage.code, [])])
+    return _render(text, await e.appeal(int(row["id"])))
 
 
 async def _ask(e: Engine, row: Any, stage: Stage) -> str | None:
-    await e.say(row, stage, _render(str(stage.params["text"]), row))
+    await e.say(row, stage, await _text(e, row, stage))
     return None
 
 
 async def _send(e: Engine, row: Any, stage: Stage) -> str | None:
-    await e.say(row, stage, str(stage.params["text"]))
+    await e.say(row, stage, await _text(e, row, stage))
     return None if stage.wait_s or stage.expect else "sent"
 
 
 async def _farewell(e: Engine, row: Any, stage: Stage) -> str | None:
-    await e.say(row, stage, random.choice(list(stage.params["texts"])))
+    await e.say(row, stage, await _text(e, row, stage))
     return "sent"
 
 
@@ -700,10 +743,14 @@ async def _handover(e: Engine, row: Any, stage: Stage) -> str | None:
     reason = (why["note"] or f"нет сценария после стадии {why['before']}") if why is not None else None
     await e.notify(int(row["id"]), "требуется помощь оператора", logcard.IMPORTANT, reason=reason,
                    tags=e.mod.cfg().operator_tags)
+    channel = AS_api.channel(row)
     if row["debug"]:
-        await e.mod.debug.handover(row)
+        if channel is None:  # the bot tells the tester itself (its debug cards go to asdebug)
+            await e.mod.debug.handover(row)
     else:
         await e.kpi(await e.appeal(int(row["id"])))
+    if channel is not None:  # the bot (BS): the card to botincome, «передал оператору» to the player
+        await channel.handover(await e.appeal(int(row["id"])))
     return None
 
 
@@ -786,13 +833,14 @@ async def _deposit_status(e: Engine, row: Any, stage: Stage) -> str | None:
         return d.status
     if d.receipt_at is None:
         return "no_receipt_card"
-    minutes = float(stage.params.get("minutes", 30))
-    if datetime.now(UTC) - d.receipt_at >= timedelta(minutes=minutes):
+    # The regulation; the debug mode with fast timers shortens it (AS_debug.FAST_DOP_S, D-BOT-6).
+    limit = timedelta(seconds=e.mod.debug.timer(row, float(stage.params.get("minutes", 30)) * 60,
+                                                AS_debug.FAST_DOP_S) or 1800)
+    if datetime.now(UTC) - d.receipt_at >= limit:
         return "gt30"
     if stage.params.get("watch"):  # the regulation is watched: at its end the order is checked again (Engine.watch)
         await e.pool.execute("UPDATE as1_appeals SET fields = fields - 'watch_done' || jsonb_build_object("
-                             "'watch_at', $2::timestamptz) WHERE id = $1", row["id"],
-                             d.receipt_at + timedelta(minutes=minutes))
+                             "'watch_at', $2::timestamptz) WHERE id = $1", row["id"], d.receipt_at + limit)
     return "lt30"
 
 
@@ -805,6 +853,10 @@ async def _find_withdrawal(e: Engine, row: Any, stage: Stage) -> str | None:
     if not codes:
         return "no_code"
     st = e.mod.debug.of(row)
+    if row["debug"]:
+        dbg = await e.mod.debug.find_withdrawal(codes)
+        if dbg is not None:
+            return await _take_withdrawal(e, row, dbg)
     tg = st.as_tg if st is not None and st.as_tg is not None else int(row["tg_id"])
     w = await TS_codes.find(e.pool, tg, codes)
     if w is None:
@@ -825,12 +877,13 @@ async def _withdrawal_status(e: Engine, row: Any, stage: Stage) -> str | None:
     state, at = await e.withdrawal_state(f)
     if state != "success" or at is None:
         return state
-    hours = float(stage.params.get("hours", 48))
-    if datetime.now(UTC) - at >= timedelta(hours=hours):
+    limit = timedelta(seconds=e.mod.debug.timer(row, float(stage.params.get("hours", 48)) * 3600,
+                                                AS_debug.FAST_WW_S) or 172800)
+    if datetime.now(UTC) - at >= limit:
         return "gt48"
     if stage.params.get("watch"):
         await e.pool.execute("UPDATE as1_appeals SET fields = fields - 'watch_done' || jsonb_build_object("
-                             "'watch_at', $2::timestamptz) WHERE id = $1", row["id"], at + timedelta(hours=hours))
+                             "'watch_at', $2::timestamptz) WHERE id = $1", row["id"], at + limit)
     return "lt48"
 
 
@@ -839,7 +892,7 @@ async def _escalate(e: Engine, row: Any, stage: Stage) -> str | None:
     await e.pool.execute("UPDATE as1_appeals SET fields = (fields - 'hold_pending' - 'hold_used') || "
                          "jsonb_build_object('hold_n', 0, 'hold_last', $2::text) WHERE id = $1",
                          row["id"], datetime.now(UTC).isoformat())
-    await e.say(row, stage, str(stage.params["text"]))
+    await e.say(row, stage, await _text(e, row, stage))
     await e.kassa_push(await e.appeal(int(row["id"])), stage, 1)
     return "sent"
 
@@ -855,9 +908,11 @@ async def _hold(e: Engine, row: Any, stage: Stage) -> str | None:
 async def _send_open(e: Engine, row: Any, stage: Stage) -> str | None:
     """`params.text` in the working hours of the account; out of them - at their start (the result timer, the stage
     is entered again then)."""
-    nxt = None if row["debug"] else e.mod.opens_at(int(row["account_id"]), datetime.now(UTC))
-    if nxt is None:  # the debug mode does not wait for the morning
-        await e.say(row, stage, str(stage.params["text"]))
+    # The debug mode does not wait for the morning, the bot works round the clock (BS).
+    nxt = None if row["debug"] or AS_api.channel(row) is not None else e.mod.opens_at(int(row["account_id"]),
+                                                                                      datetime.now(UTC))
+    if nxt is None:
+        await e.say(row, stage, await _text(e, row, stage))
         return "sent"
     await e.pool.execute("UPDATE as1_appeals SET timer_at = $2 WHERE id = $1", row["id"], nxt)
     await e.journal(int(row["id"]), "deferred", None, nxt.isoformat(), "вне рабочего времени аккаунта")
@@ -889,7 +944,146 @@ async def _classify(e: Engine, row: Any, stage: Stage) -> str | None:
     return e.mod.directory.topic([(m["text"] or "", m["media_type"]) for m in msgs])
 
 
+# ---- the bot (botsup, D-BOT-6): the MelID, the order offered to the player ------------------------------------------
+_MEL = re.compile(r"(?<!\d)\d{6,12}(?!\d)")
+
+
+async def _mels(e: Engine, row: Any) -> list[str]:
+    st = e.mod.debug.of(row)
+    if st is not None and st.as_mel:
+        return [re.sub(r"\D", "", st.as_mel)]
+    return [str(r["mel_id"]) for r in await e.pool.fetch(
+        "SELECT mel_id FROM players_links WHERE tg_id = $1 AND state = 'active' ORDER BY last_seen DESC",
+        row["tg_id"])]
+
+
+async def _bs_mel(e: Engine, row: Any, stage: Stage) -> str | None:
+    """known - the player has a MelID (players, the newest): «Ваш ID — …?»; unknown - it is asked."""
+    mels = await _mels(e, row)
+    if not mels:
+        return "unknown"
+    await e.pool.execute("UPDATE as1_appeals SET fields = fields || jsonb_build_object('mel_ask', $2::text) "
+                         "WHERE id = $1", row["id"], mels[0])
+    return "known"
+
+
+async def _bs_mel_ok(e: Engine, row: Any, stage: Stage) -> str | None:
+    """The player said «да»: his MelID is the one asked. The result - the category (where the flow goes on)."""
+    f = fields_of(row)
+    await e.pool.execute("UPDATE as1_appeals SET fields = fields || jsonb_build_object('mel', $2::text) "
+                         "WHERE id = $1", row["id"], str(f.get("mel_ask", "")))
+    await e.journal(int(row["id"]), "mel", None, f.get("mel_ask"), "подтверждён игроком")
+    return str(row["category"])
+
+
+async def _bs_mel_save(e: Engine, row: Any, stage: Stage) -> str | None:
+    """The MelID from the reply of the player (6-12 digits) - into players (a debug appeal: only into the appeal);
+    bad - no such number in the reply (it is asked again)."""
+    msgs = await e.pool.fetch("SELECT text FROM as1_messages WHERE appeal_id = $1 AND taken_at >= $2 "
+                              "ORDER BY msg_date DESC, msg_id DESC", row["id"], row["stage_at"])
+    mel = next((m.group(0) for r in msgs for m in [_MEL.search(r["text"] or "")] if m), None)
+    if mel is None:
+        return "bad"
+    await e.pool.execute("UPDATE as1_appeals SET fields = fields || jsonb_build_object('mel', $2::text) "
+                         "WHERE id = $1", row["id"], mel)
+    note = "debug: в players не записан"
+    if not row["debug"]:
+        from autocash.modules.players import players_store
+
+        try:
+            await players_store.add_link(e.pool, int(row["tg_id"]), mel, source="botsup", ref=f"as1:{row['id']}")
+            note = "записан в players"
+        except Exception:
+            log.exception("AS1: the MelID %s of %s is not linked", mel, row["tg_id"])
+            note = "в players не записан: ошибка"
+    await e.journal(int(row["id"]), "mel", None, mel, note)
+    return str(row["category"])
+
+
+def _money(x: Any) -> str:
+    if x is None:
+        return ""
+    value = float(x)
+    return f" на {int(value):,} ₽".replace(",", " ") if value == int(value) else f" на {value:.2f} ₽"
+
+
+def _when(at: datetime | None) -> str:
+    return f" от {(at.astimezone(UTC) + timedelta(hours=3)).strftime('%d.%m %H:%M')}" if at else ""
+
+
+async def _bs_dop_candidate(e: Engine, row: Any, stage: Stage) -> str | None:
+    """The deposit the player most likely asks about (the newest he may complain about, AS_search.is_candidate, of
+    the last `hours`): offered «Обращаетесь по заявке …?»; none - the receipt is asked as in AS 1.0."""
+    cfg = e.mod.cfg()
+    now = datetime.now(UTC)
+    hours = float(stage.params.get("hours", 24))
+    cands = [d for d in await e.deposits(row, hours / 24) if AS_search.is_candidate(d, now, cfg.success_hours)]
+    if not cands:
+        return "none"
+    d = cands[0]
+    text = f"#{d.deposit_id}{_money(d.amount)}{_when(d.receipt_at or d.created_at)}"
+    await e.pool.execute("UPDATE as1_appeals SET fields = fields || jsonb_build_object('cand_dep', $2::bigint, "
+                         "'cand_text', $3::text) WHERE id = $1", row["id"], d.deposit_id, text)
+    return "found"
+
+
+async def _bs_ww_candidate(e: Engine, row: Any, stage: Stage) -> str | None:
+    """The newest withdrawal of the player of the last `days` (by his TGIDs and MelIDs; debug - the cards of
+    asdebug): offered «Обращаетесь по выводу …?»; none - the code is asked as in AS 1.0."""
+    days = float(stage.params.get("days", 7))
+    if row["debug"]:
+        w = await e.mod.debug.newest_withdrawal(days)
+        if w is None:
+            return "none"
+        cand = {"chat": w["chat"], "msg": w["msg"], "code": w["code"], "debug": True}
+        text = f"{w['code']}{_money(w['amount'])}{_when(w['created'])}"
+    else:
+        tgs, mels = await AS_search.player_ids(e.pool, int(row["tg_id"]))
+        f = fields_of(row)
+        if f.get("mel") and f["mel"] not in mels:
+            mels.append(str(f["mel"]))
+        r = await e.pool.fetchrow(
+            "SELECT chat_id, msg_id, code, amount, message_date FROM orders_withdrawals "
+            "WHERE (tg_id = ANY($1::bigint[]) OR mel_id = ANY($2::text[])) AND code IS NOT NULL "
+            "AND message_date > now() - make_interval(days => $3::int) ORDER BY message_date DESC LIMIT 1",
+            tgs, mels, int(days))
+        if r is None:
+            return "none"
+        cand = {"chat": int(r["chat_id"]), "msg": int(r["msg_id"]), "code": r["code"], "debug": False}
+        text = f"{r['code']}{_money(r['amount'])}{_when(r['message_date'])}"
+    await e.pool.execute("UPDATE as1_appeals SET fields = fields || jsonb_build_object('cand_ww', $2::jsonb, "
+                         "'cand_text', $3::text) WHERE id = $1", row["id"], json.dumps(cand), text)
+    return "found"
+
+
+async def _bs_take(e: Engine, row: Any, stage: Stage) -> str | None:
+    """«Да, по этой заявке»: the offered order is the order of the appeal (found)."""
+    f = fields_of(row)
+    appeal_id = int(row["id"])
+    if f.get("cand_ww"):
+        c = f["cand_ww"]
+        return await _take_withdrawal(e, row, {"chat": c["chat"], "msg": c["msg"], "code": c["code"],
+                                               "debug": c.get("debug", False), "by": "candidate"})
+    if f.get("cand_dep") is not None:
+        d = await e.deposit_by_id(row, int(f["cand_dep"]))
+        if d is not None:
+            return await _found(e, appeal_id, d, "candidate")
+    return "none"
+
+
+async def _take_withdrawal(e: Engine, row: Any, w: dict[str, Any]) -> str:
+    await e.pool.execute(
+        "UPDATE as1_appeals SET fields = fields || jsonb_build_object('ww_chat', $2::bigint, 'ww_msg', $3::bigint, "
+        "'ww_code', $4::text, 'found_by', $5::text, 'ww_debug', $6::boolean) WHERE id = $1",
+        row["id"], int(w["chat"]), int(w["msg"]), str(w["code"]), str(w.get("by", "code")), bool(w.get("debug")))
+    await e.journal(int(row["id"]), "withdrawal", None, w["code"], f"по {w.get('by', 'code')}")
+    await e.order_mark(await e.appeal(int(row["id"])), on=True)
+    return "found"
+
+
 ACTIONS = {"wait": _wait, "ask": _ask, "send": _send, "farewell": _farewell, "handover": _handover,
            "find_deposit": _find_deposit, "deposit_status": _deposit_status, "restore": _restore,
            "classify": _classify, "escalate": _escalate, HOLD: _hold, "send_open": _send_open,
-           "find_withdrawal": _find_withdrawal, "withdrawal_status": _withdrawal_status}
+           "find_withdrawal": _find_withdrawal, "withdrawal_status": _withdrawal_status,
+           "bs_mel": _bs_mel, "bs_mel_ok": _bs_mel_ok, "bs_mel_save": _bs_mel_save,
+           "bs_dop_candidate": _bs_dop_candidate, "bs_ww_candidate": _bs_ww_candidate, "bs_take": _bs_take}

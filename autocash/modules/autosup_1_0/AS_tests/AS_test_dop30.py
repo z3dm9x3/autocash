@@ -180,7 +180,8 @@ async def test_the_directory_is_whole(app_factory: AppFactory, fake: FakeTelegra
     d = mod.directory
     for code, stage in d.stages.items():
         if stage.action != "handover":
-            assert any(s == code for s, _ in d.transitions), f"no transition out of {code}"
+            assert any(s == code for s, _ in d.transitions) or any(s == code for s, _, _ in d.own), (
+                f"no transition out of {code}")
     general = {cat for cat, level, _ in d.case_types.values() if level == "general"}
     assert general == {"DOP", "WW", "PROMO", "BLOCK"}
-    assert set(d.categories) == {"N/A", "DOP", "WW", "PROMO", "BLOCK", "OTHER", "MONEY"}
+    assert set(d.categories) == {"N/A", "DOP", "WW", "PROMO", "BLOCK", "OTHER", "MONEY", "NONTARGET"}

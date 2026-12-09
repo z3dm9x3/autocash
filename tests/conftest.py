@@ -137,6 +137,18 @@ def fake() -> FakeTelegram:
     return make_fake()
 
 
+@pytest.fixture(autouse=True)
+def fixed_variants(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests find the messages of AS 1.0 / the bot by their text: the variants of a text (D-AS-43) give its own one.
+    AS_test_variants overrides this fixture to test the real choice."""
+    from autocash.modules.autosup_1_0 import AS_variants
+
+    async def first(db: Any, tg_id: int, pool: str, variants: Any) -> str:
+        return next((v for v in variants if v), "")
+
+    monkeypatch.setattr(AS_variants, "pick", first)
+
+
 @pytest.fixture
 def config() -> dict[str, Any]:
     return copy.deepcopy(BASE_CONFIG)

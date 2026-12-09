@@ -13,7 +13,10 @@ ChatKind = Literal["supergroup", "channel", "group", "private", "unknown"]
 # the draft hooks of the Gateway see it, it is never stored (D-QK2-1).
 # "reaction": the reactions of a message changed (msg_id, `reactions` - how many there are now); only the
 # reaction hooks of the Gateway see it, it is never stored (D-FC-2).
-EventKind = Literal["new", "edit", "delete", "joined", "left", "draft", "reaction"]
+# "callback": a press of a button under a message of a bot account (D-BOT-2): msg_id - that message, sender_id - who
+# pressed, text - the data of the button; Telegram is answered by the client at once; only the callback hooks of the
+# Gateway see it, it is never stored.
+EventKind = Literal["new", "edit", "delete", "joined", "left", "draft", "reaction", "callback"]
 T = TypeVar("T")
 
 
@@ -52,6 +55,9 @@ class RawEvent:
     # kind "reaction" (D-CK-6): the emoji the receiving account itself has on the message now (() - none); None -
     # Telegram did not say (a "min" update).
     my_reactions: tuple[str, ...] | None = None
+    # kind "reaction" (D-CK-7): every emoji on the message now with its count, whoever put it (() - none); None -
+    # not given. Telegram gives the counts in every update, "min" ones too.
+    emoji: tuple[tuple[str, int], ...] | None = None
     # The sender is a bot (Telegram's flag of the user, when the update carries the user): sender_role "bot" (D-AS-12).
     sender_bot: bool = False
 
@@ -112,11 +118,14 @@ class TelegramClient(Protocol):
     async def send_message(self, chat_id: int, text: str, *, random_id: int, reply_to: int | None = None,
                            clear_draft: bool = False, entities: list[dict[str, Any]] | None = None,
                            media_from: tuple[int, int] | None = None,
-                           file: tuple[str, str] | None = None) -> int:
+                           file: tuple[str, str] | None = None, markup: dict[str, Any] | None = None,
+                           path: str | None = None) -> int:
         """`clear_draft`: Telegram also empties the cloud draft of the chat (QuickCast2, D-QK2-2).
         `entities` (D-CBC-3): `text` is plain and goes with this formatting as is (no markdown).
         `media_from` (chat, message): the picture / file of that message goes with `text` as its caption.
-        `file` (name, UTF-8 text): a text document with this name goes with `text` as its caption (D-SS-13)."""
+        `file` (name, UTF-8 text): a text document with this name goes with `text` as its caption (D-SS-13).
+        `markup` (D-BOT-2, bot accounts only): buttons, see OutboundDraft.markup.
+        `path` (D-SVS-1): the file at this path of the machine goes as a document with its name, `text` - caption."""
         ...
 
     async def pin_message(self, chat_id: int, msg_id: int) -> None:
@@ -132,6 +141,10 @@ class TelegramClient(Protocol):
                               reply_to: int | None = None) -> int:
         """Forward one message of `from_chat_id` to `chat_id` (Outbox action "forward", D-CB-2); returns the
         id of the copy in `chat_id`. `reply_to`: the copy answers that message of `chat_id` (D-AS-9)."""
+        ...
+
+    async def press_button(self, chat_id: int, msg_id: int, data: str) -> None:
+        """Press the inline button with `data` under the message of a bot (Outbox action "click", D-BOT-6)."""
         ...
 
     async def send_reaction(self, chat_id: int, msg_id: int, emoji: str) -> None:

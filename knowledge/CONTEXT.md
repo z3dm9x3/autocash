@@ -63,7 +63,7 @@ Telegram (Telethon, пул 1–10 аккаунтов)
 | `extractor`, `buffer`, `uploader` | признаки, SQLite-буфер, пачки в PG (`messages`: текст, `media_type`, `file_name`, `forwarded`, версии правок) |
 | `sorter` | правила шаблонов: `sources` (старое), **`defaults.template_by_role`** (группы dop/ww → шаблон `kassa_cards`), `defaults.senders` (роли отправителей) |
 | `queue` | очереди модулей в памяти |
-| `outbox` (`OBX_*`) | задачи на запись: антифлуд (20 записей/мин на аккаунт, 1 в 2 с на чат), роутер, подтверждение, предохранитель FloodWait, экспресс-полоса. Действия: `send`, `pin`, `delete`, `forward` (в т. ч. `reply_to`), `edit`, **`react`**, **`invite`** (добавить пользователя в группу, D-OBX-11), **`read`** (прочитать личку до своего сообщения; флаг `read_after`, D-OBX-12); цепочки шагов `chain` на одном аккаунте |
+| `outbox` (`OBX_*`) | задачи на запись: антифлуд (20 записей/мин на аккаунт, 1 в 2 с на чат), роутер, подтверждение, предохранитель FloodWait (лимиты ×½ на 15 мин, повтор — до ×⅛, затем сами полные, D-OBX-14), экспресс-полоса. Действия: `send`, `pin`, `delete`, `forward` (в т. ч. `reply_to`), `edit`, **`react`**, **`invite`** (добавить пользователя в группу, D-OBX-11), **`read`** (прочитать личку до своего сообщения; флаг `read_after`, D-OBX-12); цепочки шагов `chain` на одном аккаунте |
 | `pool` | аккаунты, лимитер (20 чтений/мин), членство в чатах, опрос групп раз в 60 с, протокол `pool.account_added` |
 | `protocols` | `emit(conn, protocol, subject, data)` — одноразовые процессы с уникальной парой (protocol, subject), `protocol_runs`; модуль получает их в `on_protocol` |
 | `commands` | системные команды `/trace /stuck /retry /cancel /queue /accounts /coverage /status /reload /metrics /backfill /obx`; права `can_run`/`deny` (отказ — в logs) |
@@ -92,13 +92,13 @@ Telegram (Telethon, пул 1–10 аккаунтов)
 | `quickkast` | QK | триггер оператора в личке → шаблон (экспресс-полоса) | `/qk …` | `qk_settings`, `qk_profiles`, `qk_templates`, `qk_chat_state`, `qk_events` | — |
 | `quickcast2` | QK2 | шаблон по облачному черновику `ТРИГГЕР\` | `/qk2 on|off|stats` | `qk2_settings`, `qk2_events` | — |
 | `combinator` | CB | `/cb` — цепочка действий из аргументов (fwd, send, reply) | `/cb …` | `cb_runs` | — |
-| `combinator/CBC` | CBC | CB Content: пост канала в шаблон текста → боту по расписанию + команда рассылки; watcher — пост канала со словом → отправка (D-CBC-14); /cbc info — инструкции, CBC_guide.md — для операторов (D-CBC-15); перед отправкой предпросмотр и «Отправляем?», команда боту `/mailing` (D-CBC-16) | `/cbc …` (группы cbc/cbcdb) | схема `cbc` | — |
+| `combinator/CBC` | CBC | CB Content: пост канала в шаблон текста → боту по расписанию + команда рассылки; watcher — пост канала со словом → отправка (D-CBC-14); /cbc info — инструкции, CBC_guide.md — для операторов (D-CBC-15); перед отправкой предпросмотр и «Отправляем?» (D-CBC-16); конкурсы: рукеш 5 → рукеш 4 → бот, команда боту временно `/mailing1` (D-CBC-17) | `/cbc …` (группы cbc/cbcdb) | схема `cbc` | — |
 | `index` | IX | карточки `u` (юзер), `p` (игрок), `g` (группа) — без «/», экспресс-хук; только manager и выше; только чтение (D-IX-1…3) | `u|p|g <ID>` (группа index) | — | — |
 | `focus` | FC | тег аккаунта пула в любой группе → уведомление и табло в группе focus, время реакции (медиана) | `/fc close [N]`, `/fc add|del username`, `/fc list` (группа focus), `/fc off|on` (любая группа) | `fc_requests`, `fc_boards`, `fc_journal`, `fc_watch`, `fc_mute` | — |
 | `pdf_reader` | PDFR | конвертер PDF → текст для других модулей (Autosup читает чеки, D-PDFR-1); не модуль конвейера | — | — | — |
-| `cashcard` | CK | заявка, пересланная в группу sup / failcheck → карточка для кассы; 👀 аккаунта пула на заявке → в sup, сняли — удаляется (D-CK-6); ответ — причина, «+» (manager+) — закрыть; sup: табло 07–24 каждые 5 ч (закреплено одно), отчёт в 24:00 в ts (D-CK-1…5) | `/ck`, `/ck on\|off`, `/ck report` | `ck_cards`, `ck_trash`, `ck_boards`, `ck_reports`, `ck_groups`, `ck_journal` | — |
+| `cashcard` | CK | заявка, пересланная в группу sup / failcheck → карточка для кассы; 👀 аккаунта пула на заявке → в sup, сняли — удаляется (D-CK-6); ответ — причина, «+» (manager+) — закрыть; sup: табло 07–24 каждые 5 ч (закреплено одно), отчёт в 24:00 в ts (D-CK-1…5); 👍 / 👎 на `[ДЕПОЗИТ]` Top Pay по итогу (D-CK-12) | `/ck`, `/ck on\|off`, `/ck report` | `ck_cards`, `ck_trash`, `ck_boards`, `ck_reports`, `ck_groups`, `ck_journal`, `ck_topay` | — |
 
-Роли групп: `other` (по умолчанию, не читается), `tech`, `dop`, `ww` (читаются), `cbc`, `cbcdb` (берёт только CBC), `focus` (группа FC, не читается), `command` (все команды всех модулей работают, D-RM-24), `ts` (тикеты выводов, читается — пруфы), `sup`, `failcheck` (группы Cashcard, читаются: все сообщения — тип `cashcard.message`, D-CK-5), `bufferbox` (буфер пересылок Outbox, не читается), `wwlogs` (журнал закрытых выводов, пишет orders, D-ORDERS-17), `index` (карточки IX, не читается), `asdebug` (заявки debug-режима AS 1.0, читается без шаблона, D-AS-30), `polygon` (группы Полигона, читается как dop, D-RM-22). Роли пользователей: `user` (по умолчанию), `user_vip` (пока равна user, D-RM-20), `casher`, `casher_polygon` (кассир Полигона: персонал, но связи в PlayerID), `support`, `manager`, `admin`, `dev`. **Плеер — не роль**, а PlayerID модуля players (D-RM-18). Метка `rm_users.scamer` (D-RM-21): игрок scamer, если она у любого его TGID; снятие — со всего PlayerID.
+Роли групп: `other` (по умолчанию, не читается), `tech`, `dop`, `ww` (читаются), `cbc`, `cbcdb` (берёт только CBC), `focus` (группа FC, не читается), `command` (все команды всех модулей работают, D-RM-24), `ts` (тикеты выводов, читается — пруфы), `sup`, `failcheck` (группы Cashcard, читаются: все сообщения — тип `cashcard.message`, D-CK-5), `bufferbox` (буфер пересылок Outbox, не читается), `wwlogs` (журнал закрытых выводов, пишет orders, D-ORDERS-17), `index` (карточки IX, не читается), `asdebug` (заявки debug-режима AS 1.0, читается без шаблона, D-AS-30), `polygon` (группы Полигона, читается как dop, D-RM-22), `botincome`/`bothold`/`botsup`/`botlog` (бот поддержки, D-RM-27; справочник — `knowledge/roles.md`). Роли пользователей: `user` (по умолчанию), `user_vip` (пока равна user, D-RM-20), `casher`, `casher_polygon` (кассир Полигона: персонал, но связи в PlayerID), `support`, `manager`, `admin`, `dev`. **Плеер — не роль**, а PlayerID модуля players (D-RM-18). Метка `rm_users.scamer` (D-RM-21): игрок scamer, если она у любого его TGID; снятие — со всего PlayerID.
 
 В БД на 2026-12-01: группы — ww 71, dop 45 (остальные DOP-группы SS нашёл по названию), cbcdb 2, cbc 1, tech 1, focus 1; пользователи — user 32 454, casher 595, manager 1, dev 1.
 
@@ -177,7 +177,7 @@ Telegram (Telethon, пул 1–10 аккаунтов)
 
 ## 6. Миграции
 
-Ядро — `autocash/core/storage/migrations/` (последняя `022_outbox_file.sql`). Модули — `<модуль>/<ПРЕФИКС>_migrations/` (orders — до `012_appeal_flag.sql`, SS — `008_scan_reply.sql`, AS — `010_as_operator_start.sql`, TS — `016_ts_order_marks.sql`, RM — `021_rm_kpi.sql`, AS 1.0 — `007_as1_ww.sql`, FC — `003_fc_mute.sql`, CK — `002_ck_eyes.sql`). Применяются при старте Autocash; новая миграция — только новым файлом, старые не правятся.
+Ядро — `autocash/core/storage/migrations/` (последняя `022_outbox_file.sql`). Модули — `<модуль>/<ПРЕФИКС>_migrations/` (orders — до `012_appeal_flag.sql`, SS — `008_scan_reply.sql`, AS — `010_as_operator_start.sql`, TS — `016_ts_order_marks.sql`, RM — `023_rm_drop_kpi.sql`, AS 1.0 — `007_as1_ww.sql`, FC — `003_fc_mute.sql`, CK — `004_ck_topay.sql`). Применяются при старте Autocash; новая миграция — только новым файлом, старые не правятся.
 
 ## 7. Состояние и открытые задачи (2026-12-01)
 
@@ -198,6 +198,7 @@ Telegram (Telethon, пул 1–10 аккаунтов)
 | ТЗ | `knowledge/TZ.md` |
 | Почему сделано так | `knowledge/decisions.md` (D-RM, D-AS, D-TS, D-ORDERS, D-SS, D-PLAYERS, D-OBX, D-CB, D-CBC, D-QK, D-FC, D-INDEP) |
 | Открытые вопросы и дефолты | `knowledge/open_questions.md` |
+| Все роли пользователей и групп | `knowledge/roles.md` |
 | Кейсы обращений: категории, классы, этапы, карточка кейса, словарь действий | `knowledge/cases.md` (D-CASE-1) |
 | Форматы сообщений касс | `knowledge/deposits.md`, `withdrawals.md`, `cashiers.md`, `tickets.md` |
 | Эксплуатация сервера | `knowledge/ops.md` |
