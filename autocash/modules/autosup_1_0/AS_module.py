@@ -24,7 +24,7 @@ from autocash.core import logcard
 from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.modules.api import Context, Event, Module, Services
 from autocash.modules.autosup import AS_accounts
-from autocash.modules.autosup_1_0 import AS_api, AS_debug, AS_directory, AS_drive
+from autocash.modules.autosup_1_0 import AS_api, AS_debug, AS_directory, AS_drive, AS_receipt
 from autocash.modules.autosup_1_0.AS_engine import Engine
 from autocash.modules.role_manager.RM_module import SERVICE_USERS
 
@@ -287,6 +287,17 @@ class Autosup10Module(Module):
         async with self._lock:
             appeal_id = await pool.fetchval("SELECT id FROM as1_appeals WHERE tg_id = $1 AND account_id = $2 "
                                             "AND status <> 'closed'", rec.chat_id, rec.account_id)
+            card = None
+            if appeal_id is not None and not debug and AS_receipt.order_numbers(rec.text or ""):
+                card = await pool.fetchval("SELECT status FROM as1_appeals WHERE id = $1", appeal_id)
+            if card == "operator" and not await self.operator_busy(rec.chat_id, rec.account_id, rec.msg_id):
+                # The card of the order from the player while the operator is silent (D-AS-43): Autosup takes it.
+                await self.engine.close(int(appeal_id), "card")
+                appeal_id = await self.engine.open(rec.chat_id, rec.account_id, "GREET", debug=False)
+                await self.engine.take(int(appeal_id), rec.msg_id, at, rec.text or "", None, None)
+                await self.engine.result(int(appeal_id), "DOP")
+                await self.debug.flush()
+                return
             if appeal_id is None and not debug and await self.operator_busy(rec.chat_id, rec.account_id, rec.msg_id):
                 return  # the operator leads this dialog himself (D-AS-40); «Добрый день» hands it to Autosup
             if appeal_id is None:

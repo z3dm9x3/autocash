@@ -185,3 +185,37 @@ async def test_the_directory_is_whole(app_factory: AppFactory, fake: FakeTelegra
     general = {cat for cat, level, _ in d.case_types.values() if level == "general"}
     assert general == {"DOP", "WW", "PROMO", "BLOCK"}
     assert set(d.categories) == {"N/A", "DOP", "WW", "PROMO", "BLOCK", "OTHER", "MONEY", "NONTARGET"}
+
+
+CREDITED = "Депозит по заявке 1537300 зачислен"
+
+
+async def test_not_came_after_the_term_rechecks_the_same_order(app_factory: AppFactory, fake: FakeTelegram,
+                                                               cfg: dict[str, Any]) -> None:
+    """D-AS-43 (#197/#198): «денег так и не поступило» after the answer about the term - the same order again, no
+    new appeal; credited - «зачислен»."""
+    app, mod = await as1_app(app_factory, fake, cfg)
+    await fast(app, mod, DOP_30_FACT=(0.5, None))
+    await deposit(app, 1537300, minutes=5, file="check_3.pdf")
+    fake.post(PLAYER, PLAYER, "депозит не пришёл")
+    fake.post(PLAYER, PLAYER, "", media_type="pdf", file_name="check_3.pdf")
+    await wait_for(lambda: said(fake, PLAYER, MORE), timeout=30, what="the extra question")
+    first = (await last(app))["id"]
+    await app.db.pool.execute("UPDATE orders_deposits SET status = 'success' WHERE deposit_id = 1537300")
+    fake.post(PLAYER, PLAYER, "Но денег так и не поступило")
+    await wait_for(lambda: said(fake, PLAYER, CREDITED), timeout=30, what="«зачислен»")
+    assert (await last(app))["id"] == first
+
+
+async def test_the_card_of_the_order_takes_the_appeal_back_from_the_operator(
+        app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any]) -> None:
+    """D-AS-43: the player sends the card «Заявка #… создана» while the appeal is at the silent operator."""
+    app, _ = await as1_app(app_factory, fake, cfg)
+    await deposit(app, 1537400, minutes=5)
+    fake.post(PLAYER, PLAYER, "здравствуйте, пополнить или вывести?? и бонус")
+    await wait_for(lambda: is_(app, status="operator"), timeout=30, what="mixed -> the operator")
+    first = (await last(app))["id"]
+    fake.post(PLAYER, PLAYER, "Заявка #1\xa0537\xa0400 создана.\nID: 5550001234\nОжидайте выдачи реквизитов")
+    await wait_for(lambda: said(fake, PLAYER, FACT), timeout=30, what="the factage by the card")
+    rows = await appeals(app)
+    assert rows[0]["id"] == first and rows[0]["close_reason"] == "card" and rows[-1]["case_type"] == "DOP<30"

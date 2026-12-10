@@ -467,6 +467,15 @@ class Engine:
             else:
                 await self.resume(appeal_id, "повтор после зависания")
 
+    def recheck(self, row: Any, texts: list[str]) -> str | None:
+        """The player says the money of the order of the appeal has not come: recheck_dop / recheck_ww, else None."""
+        f = fields_of(row)
+        if not any(NOT_CAME.search(t.lower()) for t in texts):
+            return None
+        if f.get("deposit_id") is not None:
+            return "recheck_dop"
+        return "recheck_ww" if f.get("ww_code") else None
+
     async def read_reply(self, row: Any, stage: Stage) -> str:
         msgs = await self.pool.fetch(
             "SELECT text, media_type FROM as1_messages WHERE appeal_id = $1 AND taken_at >= $2 ORDER BY msg_date, "
@@ -476,6 +485,9 @@ class Engine:
             if got == "mixed" and stage.step == 1 and fields_of(row).get("forced"):
                 return "none"  # started by «Добрый день» (D-AS-41): «Какой у вас вопрос?», not the operator
             return got
+        recheck = self.recheck(row, [m["text"] or "" for m in msgs])
+        if recheck is not None and stage.expect in ("more", "done"):
+            return recheck  # «не пришло» after the answer about its term: the same order again (D-AS-43)
         if stage.expect == "more":
             # The extra question (D-AS-33): «не выходит / не получается» - the question is back; «нет, спасибо» -
             # nothing more; «да» - he has a question: both go to the operator. Anything else - a new question.
@@ -691,7 +703,13 @@ class Engine:
         self.mod.svc.notify(c, dedup_key=f"as1:log:{appeal_id}:{what}:{row['stage']}")
 
 
-_CLOSE_RU = {"done": "решено", "operator_start": "«Добрый день» — автосап заново",
+# «не пришло / не поступило / денег нет / так и нет» (D-AS-43)
+NOT_CAME = re.compile(r"(?<![а-яё])(не|ни)\s*(приш|прих|поступ|зачисл|получ|упал)|нет\s+(денег|средств|зачисл)"
+                      r"|(деньг\w*|денег|средств\w*)\s+(так\s+и\s+)?нет|так\s+и\s+нет|до\s+сих\s+пор\s+нет"
+                      r"|(48|30)\s*(час|мин)\w*\s+(уже\s+)?(прошл|прош[её]л|истек)|(прошл|прош[её]л)\w*\s+(уже\s+)?(48|30)")
+
+_CLOSE_RU = {"card": "игрок прислал карточку заявки — автосап заново",
+             "done": "решено", "operator_start": "«Добрый день» — автосап заново",
              "ignored": "игрок не ответил", "new_question": "новый вопрос — новое обращение",
              "back": "игрок нажал «Назад»", "menu": "игрок выбрал другой пункт меню"}
 
