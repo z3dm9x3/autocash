@@ -1,0 +1,9 @@
+# Line endings by kind (TZ-11): shell scripts and units must stay LF for Linux, PowerShell / cmd - CRLF for Windows.
+*.sh       text eol=lf
+*.service  text eol=lf
+*.py       text eol=lf
+*.sql      text eol=lf
+*.ps1      text eol=crlf
+*.cmd      text eol=crlf
+*.md       text
+*.yaml     text

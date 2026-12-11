@@ -22,6 +22,7 @@ from typing import ClassVar
 
 from pydantic import BaseModel
 
+from autocash import platform
 from autocash.core import logcard
 from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.modules.api import Context, Event, Module, Services
@@ -30,7 +31,6 @@ log = logging.getLogger(__name__)
 
 NAME = "saved_sync"
 PREFIX = "SVS"
-ROOT = Path(__file__).resolve().parents[3] / "data" / "accounts"
 FILE_KINDS = ("photo", "document", "pdf")  # media of a message that is a file (not a link preview, a poll...)
 TMP = ".svs_tmp"
 _SESSION = re.compile(r"^(?:acc|bot)_\d+\s*")
@@ -122,7 +122,7 @@ class SavedSyncModule(Module):
         if cached is not None:
             return cached
         cfg = self.cfg()
-        root = Path(cfg.root) if cfg.root else ROOT
+        root = Path(cfg.root) if cfg.root else platform.data_dir() / "accounts"  # under --data (TZ-11)
         name = await self.svc.db.pool.fetchval("SELECT name FROM accounts WHERE account_id = $1", account)
         name = _SESSION.sub("", str(name or "")).strip()  # the name of the session file: «acc_<id> Имя»
 

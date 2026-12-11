@@ -1,0 +1,15 @@
+# Machine-specific settings (TZ-11, D-PLT-1): the files of config/ are merged in name order, so 90-host.yaml comes
+# last and overrides autocash.yaml. autocash.yaml is the same on every machine; only this file differs.
+# Windows (the machine of development and work): copy to config/90-host.yaml and fix the paths.
+pool:
+  sessions_dir: C:\Users\user\remote-project\secrets\AutoCash Secrets\sessions
+web:
+  host: 127.0.0.1
+  port: 8088
+modules:
+  silent_seeker:
+    config:
+      memory_dir: ""       # empty: <--data>/ss_cache
+  saved_sync:
+    config:
+      root: ""             # empty: <--data>/accounts

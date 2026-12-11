@@ -132,6 +132,7 @@ Gateway → Extractor → SQLite (буфер) → Uploader → PostgreSQL → С
    - новый модуль явно указывает `retry_safe` (D-QUEUE-1): `True` — только если все записи `handle()` идут через `ctx` или идемпотентны (`ON CONFLICT`, функции владельца); иначе `False` (1 автоповтор вместо 3);
    - исключение по решению заказчика (D-PLAYERS-5): у модулей `players` и `orders` префикс — полное имя модуля (`players_store.py`, `orders_readme.md`), без сокращения.
 12. **Записи модуля (D-CTX-1).** В `handle`: записи, результат которых нужно прочитать (номер созданной строки), — в `async with ctx.tx() as conn:` (одна на `handle`, без обращений к Telegram внутри); остальные — `ctx.execute`; исходящие — `ctx.reply` / `ctx.send` (не `svc.outbox`), чтобы действовал фильтр истории. Вне `handle` (periodic, протоколы, фон): прямые записи только идемпотентные — уникальный ключ объекта + `ON CONFLICT DO NOTHING / UPDATE`, связанные записи — в одной транзакции модуля.
+13. **Платформа — только через `autocash.platform`** (D-PLT-1): перезапуск, папка данных (`--data`), сигналы менеджеру служб, блокировка файла. Вне `autocash/platform/` нет `sys.platform`, `os.name`, `msvcrt`, `fcntl`, `powershell` (сторож — `tests/unit/test_platform.py`); процесс пишет файлы только под `--data`; пути, зависящие от машины, — в `config/90-host.yaml`.
 
 ## Известные поправки к ТЗ
 

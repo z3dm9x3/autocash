@@ -20,7 +20,6 @@ import json
 import logging
 import os
 import secrets
-import sys
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -28,6 +27,7 @@ from typing import Any
 
 import pyaes
 
+from autocash import platform
 from autocash.core.pool.pool import AccountPool, PoolFull
 from autocash.core.telegram.api import TelegramClient
 
@@ -132,17 +132,7 @@ class SessionLock:
 
     def acquire(self) -> bool:
         fh = open(self.path, "a+b")  # noqa: SIM115 - held for the lifetime of the account
-        try:
-            if sys.platform == "win32":
-                import msvcrt
-
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        if not platform.lock_file(fh):  # the OS lock of the platform layer (TZ-11)
             fh.close()
             return False
         self._fh = fh

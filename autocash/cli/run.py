@@ -20,10 +20,10 @@ import contextlib
 import logging
 import os
 import signal
-import subprocess
 from functools import partial
 from pathlib import Path
 
+from autocash import platform
 from autocash.bot.BOT_module import BotModule
 from autocash.core import logcard
 from autocash.core.app import App
@@ -81,21 +81,14 @@ def client_from_session(data: SessionData) -> TelegramClient:
     return TelethonClient.from_string(data.session, data.api_id, data.api_hash, data.bot_token)
 
 
-RAC_MARK = "rac.mark"
-WATCH = ROOT / "deploy" / "windows" / "autocash-watch.ps1"
+RAC_MARK = platform.RAC_MARK
 
 
 def restart(stop: asyncio.Event, data: Path, who: str) -> None:
-    """/rac: a detached PowerShell waits for this process to end and runs the watchdog, which starts Autocash."""
-    (data / RAC_MARK).write_text(who, encoding="utf-8")
-    script = (f"Wait-Process -Id {os.getpid()},{os.getppid()} -Timeout 120 -ErrorAction SilentlyContinue; "
-              f"& '{WATCH}'")
-    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    subprocess.Popen(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                      "-WindowStyle", "Hidden", "-Command", script], cwd=ROOT, creationflags=flags,
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    """/rac: the platform layer restarts the process (TZ-11): Windows - the watchdog after the exit; Linux - the
+    exit, systemd starts it again."""
     log.warning("/rac: restarting (%s)", who)
-    stop.set()
+    platform.restart(stop, who)
 
 
 async def run(config: Path, data: Path) -> int:
@@ -103,6 +96,7 @@ async def run(config: Path, data: Path) -> int:
     if not dsn:
         log.error("AUTOCASH_PG_DSN is not set")
         return 2
+    platform.set_data_dir(data)  # every file the process writes is under --data (TZ-11)
     try:
         app = App(config_path=config, sqlite_path=data / "buffer.sqlite", pg_dsn=dsn, modules=[],
                   client_factory=client_from_session)

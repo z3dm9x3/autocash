@@ -13,9 +13,11 @@ from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import asyncpg
 
+from autocash import platform
 from autocash.actions.entities import expire_states, shutdown_executor
 from autocash.core import logcard
 from autocash.core.alerts import Alerts
@@ -42,7 +44,6 @@ from autocash.core.storage.writer import BatchWriter
 from autocash.core.telegram.api import RawEvent, TelegramClient, TelegramError
 from autocash.core.trace.monitor import TraceMonitor
 from autocash.core.uploader.uploader import Uploader
-from autocash.core.watchdog import SystemdNotifier
 from autocash.modules.api import Module, Services
 from autocash.web.server import WebAdmin
 
@@ -89,6 +90,8 @@ class App:
         maintenance_interval_s: float = 60.0,
     ) -> None:
         self.store = ConfigStore(config_path)
+        self._data_dir = Path(sqlite_path).parent  # data/: the buffer, the error journal file, backup.status.json
+        self._backup_seen: set[str] = set()  # failures of backups already put into `logs`
         cfg = self.store.current.config
         # Users, groups and rights (D-RM-7): the local snapshot first, so the gateway and the rights
         # work before PostgreSQL is reachable; Role Manager refreshes it from rm_* at start (the only
@@ -147,7 +150,7 @@ class App:
         self.gateway.on_command = self.commands.emergency
         self.monitor = TraceMonitor(self.store, self.db, self._buffer_backlog, self.alerts.alarm)
         self.backfill = Backfill(self.store, self.db, self.pool, self.scheduler, self._pipeline_backlog)
-        self.notifier = SystemdNotifier()
+        self.notifier = platform.notifier()  # systemd on Linux, nothing on Windows (TZ-11)
         self.web = WebAdmin(self)  # stage 5: started when `web.enabled`
         self.sorter = Sorter(self.store, self.db, self.writer, self.queues.dispatch, self.queues.subscribers,
                              self.alerts.debug)
@@ -246,6 +249,7 @@ class App:
                                                        name=f"periodic-{module.name}"))
         self._tasks.append(asyncio.create_task(self._maintenance(), name="maintenance"))
         self._tasks.append(asyncio.create_task(self.daily_report.run(), name="daily-report"))
+        self._tasks.append(asyncio.create_task(self._backup_watch(), name="backup-watch"))
         if self.store.current.config.web.enabled:
             try:
                 await self.web.start()
@@ -528,6 +532,45 @@ class App:
             self.alerts.alarm(logcard.card("Ядро", "Буфер SQLite достиг лимита", logcard.ERROR)
                               .row("файл", f"{mb} МБ").row("ждут выгрузки", str(pending))
                               .row("", "принимаются только источники высшего приоритета"))
+
+    # ---- backups of PostgreSQL (TZ-01, D-OPS-1) -----------------------------------------------------------------
+    BACKUP_CHECK_S = 600.0
+
+    async def _backup_watch(self) -> None:
+        while True:
+            try:
+                self.backup_check()
+            except Exception:
+                log.exception("backup: the status file is not read")
+            await asyncio.sleep(self.BACKUP_CHECK_S)
+
+    def backup_check(self) -> bool:
+        """`data/backup.status.json` of deploy/windows/autocash-backup.ps1: a failure -> one card in `logs` per failure
+        (the key is its time). True when a card was made."""
+        path = self._data_dir / "backup.status.json"
+        if not path.exists():
+            return False
+        status = json.loads(path.read_text(encoding="utf-8-sig"))
+        if status.get("ok", True):
+            return False
+        verify = status.get("what") == "verify"
+        at = str(status.get("at") or "")
+        key = f"backup:{status.get('what')}:{at}"
+        if key in self._backup_seen:
+            return False
+        self._backup_seen.add(key)
+        try:
+            tz = ZoneInfo(self.store.current.config.report_timezone)
+            shown = datetime.fromisoformat(at.replace("Z", "+00:00")).astimezone(tz).strftime("%d.%m %H:%M")
+        except ValueError:
+            shown = at
+        c = (logcard.card("Бекап", "Проверка восстановления" if verify else "Бекап не создан",
+                          logcard.FAIL if verify else logcard.ERROR)
+             .row("вид", str(status.get("kind") or status.get("file") or ""))
+             .row("ошибка", logcard.Code(str(status.get("error") or "")[:300]))
+             .row("время", shown))
+        self.alerts.logs(c, dedup_key=key)
+        return True
 
     # ---- the health of the buffer thread (TZ-07, D-BUF-1) -------------------------------------------------------
     async def _buffer_watch(self) -> None:

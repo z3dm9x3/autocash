@@ -19,14 +19,40 @@ import os
 from pathlib import Path
 from typing import Any
 
+from autocash import platform
+
 log = logging.getLogger(__name__)
 
-DEFAULT_DIR = Path(__file__).parent / "SS_cache"
+OLD_DIR = Path(__file__).parent / "SS_cache"  # before TZ-11: in the folder of the module
 PREFIX = "SS_memory_"
+_moved = False
 
 
 def folder(configured: str | None) -> Path:
-    return Path(configured) if configured else DEFAULT_DIR
+    """`silent_seeker.memory_dir`, else `<data>/ss_cache` (TZ-11: the process writes only under `--data`). The memory
+    of a scan left in the old folder of the module is moved there once (a scan going on continues)."""
+    if configured:
+        return Path(configured)
+    base = platform.data_dir() / "ss_cache"
+    _move_old(base)
+    return base
+
+
+def _move_old(base: Path) -> None:
+    global _moved
+    if _moved:
+        return
+    _moved = True
+    try:
+        old = sorted(OLD_DIR.glob(f"{PREFIX}*.json")) if OLD_DIR.is_dir() else []
+        if not old or (base.is_dir() and any(base.glob(f"{PREFIX}*.json"))):
+            return
+        base.mkdir(parents=True, exist_ok=True)
+        for f in old:
+            os.replace(f, base / f.name)
+        log.warning("SS: the memory of the scan moved to %s: %d files", base, len(old))
+    except OSError:
+        log.exception("SS: the memory of the scan was not moved from %s", OLD_DIR)
 
 
 def _path(base: Path, chat_id: int) -> Path:

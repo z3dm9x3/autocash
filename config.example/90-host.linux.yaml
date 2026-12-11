@@ -1,0 +1,14 @@
+# Machine-specific settings (TZ-11, D-PLT-1), Linux server: /etc/autocash/90-host.yaml next to autocash.yaml
+# (or config/90-host.yaml). Data: /var/lib/autocash (--data), sessions: /var/lib/autocash/sessions (0700, autocash).
+pool:
+  sessions_dir: /var/lib/autocash/sessions
+web:
+  host: 127.0.0.1
+  port: 8088
+modules:
+  silent_seeker:
+    config:
+      memory_dir: ""       # empty: <--data>/ss_cache
+  saved_sync:
+    config:
+      root: ""             # empty: <--data>/accounts
