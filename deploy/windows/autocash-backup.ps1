@@ -136,8 +136,17 @@ function Invoke-Verify {
     try {
         & (Join-Path $PgBin "initdb.exe") -D "$tmp\data" -U verify -A trust -E UTF8 --locale=C 2>&1 | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "initdb exit code $LASTEXITCODE" }
-        & $pgctl -D "$tmp\data" -o "-p $port -c listen_addresses=127.0.0.1" -l "$tmp\pg.log" -w start | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "the temporary server did not start" }
+        # Detached, without a pipe: the server inherits the handles of pg_ctl, a pipe would never close (the same as
+        # autocash-pg.ps1). Ready - by pg_isready.
+        Start-Process -FilePath $pgctl -WindowStyle Hidden -ArgumentList @("-D", "`"$tmp\data`"", "-l", "`"$tmp\pg.log`"",
+            "-o", "`"-p $port -c listen_addresses=127.0.0.1`"", "start")
+        $ready = $false
+        for ($i = 0; $i -lt 60; $i++) {
+            & (Join-Path $PgBin "pg_isready.exe") -h 127.0.0.1 -p $port -q
+            if ($LASTEXITCODE -eq 0) { $ready = $true; break }
+            Start-Sleep -Seconds 1
+        }
+        if (-not $ready) { throw "the temporary server did not start" }
         $env:PGHOST = "127.0.0.1"; $env:PGPORT = "$port"; $env:PGUSER = "verify"; $env:PGDATABASE = "postgres"
         & (Join-Path $PgBin "createdb.exe") autocash_verify
         if ($LASTEXITCODE -ne 0) { throw "createdb exit code $LASTEXITCODE" }
@@ -152,7 +161,9 @@ function Invoke-Verify {
         }
         if ($short.Count -gt 0) { throw ("restored less than dumped: " + ($short -join "; ")) }
     } finally {
-        & $pgctl -D "$tmp\data" -m immediate -w stop 2>&1 | Out-Null
+        if (Test-Path "$tmp\data\postmaster.pid") {
+            Start-Process -FilePath $pgctl -WindowStyle Hidden -Wait -ArgumentList @("-D", "`"$tmp\data`"", "-m", "immediate", "-w", "stop")
+        }
         Clear-PgEnv
         Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
     }
