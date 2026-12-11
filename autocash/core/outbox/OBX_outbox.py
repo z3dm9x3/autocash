@@ -62,7 +62,7 @@ from autocash.core.pool.scheduler import SEND, Scheduler
 from autocash.core.pool.state import BLOCKED, CHAT_GONE, WAIT_REASON, WRITE_FORBIDDEN, AccountState
 from autocash.core.storage.pg import Database, is_connection_error
 from autocash.core.storage.writer import BatchWriter
-from autocash.core.telegram.api import FloodWait, RandomIdDuplicate, TelegramError
+from autocash.core.telegram.api import CLEAR_REACTION, FloodWait, RandomIdDuplicate, TelegramError
 from autocash.core.trace.codes import Reason, Status
 
 log = logging.getLogger(__name__)
@@ -1022,7 +1022,9 @@ class Outbox:
             self._release(task)
             return
         except TelegramError as exc:
-            if not (invite and exc.code == "USER_ALREADY_PARTICIPANT"):
+            # Nothing to take back (D-CK-18): the account had no reaction there - done, not retried.
+            if not (invite and exc.code == "USER_ALREADY_PARTICIPANT") and not (
+                    emoji == CLEAR_REACTION and exc.code in ("REACTION_EMPTY", "MESSAGE_NOT_MODIFIED")):
                 await self._on_error(acc, task, exc.code, attempts, cfg.max_attempts, cfg.retry_base_s)
                 return
         except (OSError, TimeoutError) as exc:

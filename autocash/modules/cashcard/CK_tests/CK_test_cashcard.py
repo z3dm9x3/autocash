@@ -5,6 +5,8 @@ from __future__ import annotations
 from typing import Any
 
 from autocash.core.app import App
+from autocash.core.telegram.api import RawEvent
+from autocash.modules.cashcard import CK_eyes
 from autocash.modules.cashcard.CK_module import CashcardModule
 from autocash.modules.orders.orders_module import OrdersModule
 from autocash.modules.players.players_module import PlayersModule
@@ -255,6 +257,12 @@ async def test_broken_heart_on_a_deposit_makes_one_failcheck_card(
     await wait_for(lambda: card_of(fake, FAILCHECK, 61) is not None, timeout=30, what="the failcheck card")
     await app.idle()
     card_msg, text = card_of(fake, FAILCHECK, 61) or (0, "")
+    # A late update of another account, without the 💔 yet: it takes off only its own mark (1561416, D-CK-17).
+    mod = next(m for m in app.modules if isinstance(m, CashcardModule))
+    await CK_eyes.on_reaction(mod, RawEvent(kind="reaction", account_id=ACCOUNT + 1, msg_id=triangle.id_for(ACCOUNT),
+                                            chat_id=DOP, chat_kind="supergroup", reactions=0, emoji=()))
+    await app.idle()
+    assert not deleted(fake, FAILCHECK, card_msg)
     assert "Касса: Favorit Cash" in text and text.endswith("Причина: Не прикрепил чек в течение 15 минут")
     assert sum(1 for _, c, t, _ in fake.sent if c == FAILCHECK and "Заявка: 61" in t) == 1
     assert card_of(fake, SUP, 61) is None  # 💔 is not 👀

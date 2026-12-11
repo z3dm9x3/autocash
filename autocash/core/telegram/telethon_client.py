@@ -26,6 +26,7 @@ from telethon.extensions import markdown
 from telethon.sessions import StringSession
 
 from autocash.core.telegram.api import (
+    CLEAR_REACTION,
     ChatKind,
     DialogInfo,
     Difference,
@@ -398,7 +399,8 @@ class TelethonClient:
         if count is not None and event.chat_id is not None and event.chat_id < 0:
             await self._emit(RawEvent(kind="reaction", account_id=self.account_id, msg_id=int(event.message.id),
                                       chat_id=int(event.chat_id), chat_kind=chat_kind(event.message),
-                                      reactions=count, emoji=emoji_counts(reactions)))
+                                      reactions=count, my_reactions=my_reactions(reactions),
+                                      emoji=emoji_counts(reactions)))  # the own ones too: 👌 (D-CK-18)
 
     async def _on_delete(self, event: Any) -> None:
         # Telegram reports the chat only for channels and supergroups.
@@ -568,7 +570,8 @@ class TelethonClient:
 
     async def _react(self, chat_id: int, msg_id: int, emoji: str) -> Any:
         return await self._client(functions.messages.SendReactionRequest(
-            peer=await self._peer(chat_id), msg_id=msg_id, reaction=[types.ReactionEmoji(emoticon=emoji)]))
+            peer=await self._peer(chat_id), msg_id=msg_id,
+            reaction=[] if emoji == CLEAR_REACTION else [types.ReactionEmoji(emoticon=emoji)]))
 
     async def download_media(self, chat_id: int, msg_id: int, path: str) -> str | None:
         return await self._call("upload.getFile", self._download(chat_id, msg_id, path))

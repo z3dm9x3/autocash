@@ -109,3 +109,31 @@ async def test_eyes_on_the_twins_of_a_basic_group_make_one_card(
     assert not deleted(fake, SUP, msg_id)  # the other copy still has 👀
     fake.set_reactions(two, 0, NONE, emoji={})
     await wait_for(lambda: deleted(fake, SUP, msg_id), timeout=30, what="the card deleted")
+
+
+async def test_ok_of_a_pool_account_takes_back_the_reactions_then_itself(
+        app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any]) -> None:
+    """👌 of an account of the pool on a request: the reactions of the pool on every message of the request are taken
+    back with the lowest priority, the 👌 itself last (D-CK-18)."""
+    app = await ck_app(app_factory, fake, config)
+    fake.add_chat(DOP, "supergroup", "Kassa DOP", members=(ACCOUNT,))
+    triangle = fake.post(DOP, BOT, "[ДЕПОЗИТ ТРЕУГОЛЬНИК] 1537001")
+    receipt = fake.post(DOP, BOT, "[ДЕПОЗИТ] 1537001 чек")
+    pool = app.db.pool
+    await pool.execute("INSERT INTO orders_deposits (deposit_id, chat_id, status, amount, mel_id, tg_id, method) "
+                       "VALUES (1537001, $1, 'receipt', 2500, '1881400183', 8955323130, 'Pulpy')", DOP)
+    for msg, kind in ((triangle, "request"), (receipt, "receipt")):
+        await pool.execute(
+            "INSERT INTO orders_deposit_messages (chat_id, msg_id, deposit_id, kind, message_date, fields, source) "
+            "VALUES ($1, $2, 1537001, $3, $4, '{}', 'test')", DOP, msg.id_for(ACCOUNT), kind, datetime.now(UTC))
+    fake.set_reactions(triangle, 1, EYES)
+    await wait_for(lambda: card_of(fake, SUP, 1537001) is not None, timeout=30, what="the card in sup")
+
+    fake.set_reactions(receipt, 1, {ACCOUNT: ("👌",)})
+    t, r = triangle.id_for(ACCOUNT), receipt.id_for(ACCOUNT)
+    await wait_for(lambda: (ACCOUNT, DOP, r, "-") in fake.reactions, timeout=30, what="the 👌 taken back")
+    assert fake.reactions == [(ACCOUNT, DOP, t, "-"), (ACCOUNT, DOP, r, "-")]
+    assert await pool.fetchval("SELECT max(priority) FROM outbound_tasks WHERE rule = 'ck.ok'") == 20
+    # Telegram says nothing of the reactions taken back by the account itself: the card goes anyway (G4bH).
+    card_msg = (card_of(fake, SUP, 1537001) or (0, ""))[0]
+    await wait_for(lambda: deleted(fake, SUP, card_msg), timeout=30, what="the card deleted")

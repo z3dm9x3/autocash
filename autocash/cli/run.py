@@ -51,6 +51,7 @@ from autocash.modules.quickkast.QK_module import QuickKastModule
 from autocash.modules.role_manager.RM_module import RoleManagerModule
 from autocash.modules.saved_sync.SVS_module import SavedSyncModule
 from autocash.modules.silent_seeker.SS_module import SilentSeekerModule
+from autocash.modules.temp.TEMP_module import TempModule  # TEMP: delete with the module
 from autocash.modules.ticket_system.TS_module import TicketSystemModule
 
 log = logging.getLogger("autocash")
@@ -67,7 +68,8 @@ AVAILABLE: dict[str, type[Module]] = {"role_manager": RoleManagerModule, "autosu
                                       "cbc": CBContentModule, "focus": FocusModule,
                                       "index": IndexModule, "cashcard": CashcardModule, "away": AwayModule,
                                       "endwork": EndworkModule, "autosup_1_0": Autosup10Module,
-                                      "bot": BotModule, "saved_sync": SavedSyncModule}
+                                      "bot": BotModule, "saved_sync": SavedSyncModule,
+                                      "temp": TempModule}  # TEMP: delete with the module
 
 
 def build_modules(app_config_modules: dict[str, object]) -> list[Module]:

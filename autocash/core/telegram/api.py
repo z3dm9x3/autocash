@@ -16,6 +16,9 @@ ChatKind = Literal["supergroup", "channel", "group", "private", "unknown"]
 # "callback": a press of a button under a message of a bot account (D-BOT-2): msg_id - that message, sender_id - who
 # pressed, text - the data of the button; Telegram is answered by the client at once; only the callback hooks of the
 # Gateway see it, it is never stored.
+# The text of an outbound "react" that takes back every reaction of the account on the message (D-CK-18).
+CLEAR_REACTION = "-"
+
 EventKind = Literal["new", "edit", "delete", "joined", "left", "draft", "reaction", "callback"]
 T = TypeVar("T")
 

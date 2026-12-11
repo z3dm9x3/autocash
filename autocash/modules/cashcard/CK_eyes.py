@@ -65,7 +65,9 @@ async def order_of(pool: Any, chat_id: int, msg_id: int) -> tuple[str, str] | No
 
 ANYONE = 0  # the mark of a 👀 counted from the emoji of the message, whoever put it (D-CK-7)
 HEART = "💔"  # on a deposit card: a failcheck (D-CK-15)
-HEARTS = -1  # the mark of a 💔 (whoever put it); its order key is f:<deposit_id>
+# The mark of a 💔 (whoever put it) is -<the account that saw it>, its order key f:<deposit_id>: an account takes off
+# only its own mark, the card goes when no account sees a 💔 (an update of another account may come late, without
+# the 💔 yet: 1561416, 2026-12-10, D-CK-17).
 FAILCHECK = "failcheck"
 
 
@@ -93,8 +95,8 @@ async def on_reaction(mod: CashcardModule, ev: RawEvent) -> None:
                     "INSERT INTO ck_eyes_marks (chat_id, msg_id, account_id, order_key) VALUES ($1, $2, $3, $4) "
                     "ON CONFLICT DO NOTHING", ev.chat_id, ev.msg_id, ANYONE, key)
             else:  # no 👀 on the message at all: every mark of 👀 goes
-                await pool.execute("DELETE FROM ck_eyes_marks WHERE chat_id = $1 AND msg_id = $2 AND account_id <> $3",
-                                   ev.chat_id, ev.msg_id, HEARTS)
+                await pool.execute("DELETE FROM ck_eyes_marks WHERE chat_id = $1 AND msg_id = $2 AND account_id >= 0",
+                                   ev.chat_id, ev.msg_id)
         elif ev.my_reactions is not None and EYES in ev.my_reactions:
             await pool.execute(
                 "INSERT INTO ck_eyes_marks (chat_id, msg_id, account_id, order_key) VALUES ($1, $2, $3, $4) "
@@ -116,10 +118,10 @@ async def _heart(mod: CashcardModule, ev: RawEvent, key: str) -> None:
         if any(e == HEART and n > 0 for e, n in ev.emoji):
             await pool.execute(
                 "INSERT INTO ck_eyes_marks (chat_id, msg_id, account_id, order_key) VALUES ($1, $2, $3, $4) "
-                "ON CONFLICT DO NOTHING", ev.chat_id, ev.msg_id, HEARTS, key)
+                "ON CONFLICT DO NOTHING", ev.chat_id, ev.msg_id, -ev.account_id, key)
         else:
             await pool.execute("DELETE FROM ck_eyes_marks WHERE chat_id = $1 AND msg_id = $2 AND account_id = $3",
-                               ev.chat_id, ev.msg_id, HEARTS)
+                               ev.chat_id, ev.msg_id, -ev.account_id)
         marks = int(await pool.fetchval("SELECT count(*) FROM ck_eyes_marks WHERE order_key = $1", key) or 0)
         row = await pool.fetchrow("SELECT * FROM ck_eyes WHERE order_key = $1", key)
         alive = row is not None and row["removed_at"] is None
