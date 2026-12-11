@@ -491,13 +491,16 @@ class Engine:
         if stage.expect == "more":
             # The extra question (D-AS-33): «не выходит / не получается» - the question is back; «нет, спасибо» -
             # nothing more; «да» - he has a question: both go to the operator. Anything else - a new question.
+            # Strict (D-AS-44): «да» only as the whole answer; «да, …» with more words is that question (a new
+            # appeal); «нет / пока нет …» without a question in the rest is «nothing more».
             texts = [m["text"] for m in msgs if m["text"]]
-            meant = {self.mod.directory.meaning(t) for t in texts}
+            d = self.mod.directory
+            meant = {d.meaning(t) for t in texts}
             if "TROUBLE" in meant:
                 return "trouble"
-            if texts and all(self.mod.directory.is_done(t) for t in texts):
+            if texts and all(d.is_done(t) or d.is_no(t) for t in texts):
                 return "done"
-            return "yes" if "YES" in meant and "NO" not in meant else "reply"
+            return "yes" if texts and all(d.is_yes(t) for t in texts) else "reply"
         if stage.expect == "done":
             texts = [m["text"] for m in msgs if m["text"]]
             return "done" if texts and all(self.mod.directory.is_done(t) for t in texts) else "reply"

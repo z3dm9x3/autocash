@@ -123,6 +123,24 @@ class Directory:
         return None
 
 
+    def is_yes(self, text: str) -> bool:
+        """The whole answer is a «да» (D-AS-44): «да», «да есть вопрос»; not «да. насчёт другого пополнения»."""
+        return self.words.get(normal(text)) == "YES"
+
+    def is_no(self, text: str) -> bool:
+        """An answer «nothing more» that starts with «нет» (D-AS-44): «нет», «пока нет, ожидаю зачисления»; not when
+        the rest asks something (a «?», a category of a question, the word «вопрос»)."""
+        words = normal(text).split()
+        if words[:2] == ["пока", "нет"]:
+            rest = words[2:]
+        elif words and self.words.get(words[0]) == "NO" and words[0] != "не":
+            rest = words[1:]
+        else:
+            return False
+        tail = " ".join(rest)
+        return "?" not in text and "вопрос" not in tail and not self.categories_of(tail, None)
+
+
 def _rx(value: str | None) -> re.Pattern[str] | None:
     return re.compile(value) if value else None
 

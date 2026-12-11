@@ -232,3 +232,30 @@ async def test_good_day_on_a_mixed_question_asks_the_topic(app_factory: AppFacto
     await wait_for(lambda: app.db.pool.fetchval(
         "SELECT stage = 'ASK-TOPIC' FROM as1_appeals WHERE tg_id = $1 ORDER BY id DESC LIMIT 1", PLAYER),
         timeout=30, what="«Какой у вас вопрос?»")
+
+
+async def test_no_with_waiting_on_the_extra_question_is_nothing_more(app_factory: AppFactory, fake: FakeTelegram,
+                                                                     cfg: dict[str, Any]) -> None:
+    """D-AS-44 (11.12, 8620647717): «Пока нет, ожидаю зачисления» - nothing more, the farewell, no new appeal."""
+    app, _ = await as1_app(app_factory, fake, cfg)
+    fake.post(PLAYER, PLAYER, "как пополнить?")
+    await wait_for(lambda: said(fake, MORE), timeout=30, what="the extra question")
+    first = (await last(app))["id"]
+    fake.post(PLAYER, PLAYER, "Пока нет, ожидаю зачисления")
+    await wait_for(lambda: status_is(app, "closed"), timeout=30, what="closed")
+    row = await last(app)
+    assert (row["id"], row["close_reason"]) == (first, "done")
+    assert any(t.endswith(FAREWELLS) for t in to(fake))
+
+
+async def test_yes_with_a_question_on_the_extra_question_is_a_new_appeal(
+        app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any]) -> None:
+    """D-AS-44 (11.12, 8075122861): «Да. Насчет другого пополнения на 2000» - that question, not the operator."""
+    app, _ = await as1_app(app_factory, fake, cfg)
+    fake.post(PLAYER, PLAYER, "как пополнить?")
+    await wait_for(lambda: said(fake, MORE), timeout=30, what="the extra question")
+    first = (await last(app))["id"]
+    fake.post(PLAYER, PLAYER, "Да. Насчет другого пополнения на 2000, не пришло")
+    await wait_for(lambda: said(fake, RECEIPT), timeout=30, what="the deposit flow of the new question")
+    old = await app.db.pool.fetchrow("SELECT close_reason FROM as1_appeals WHERE id = $1", first)
+    assert old["close_reason"] == "new_question" and not said(fake, HELP)
