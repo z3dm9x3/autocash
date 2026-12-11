@@ -29,9 +29,11 @@ _SHARED: dict[int, tuple[object, Catalog]] = {}
 def shared(pool: object) -> Catalog:
     """The one catalog of a database (D-QK2-3): QuickKast and QuickCast2 resolve the same templates, and a
     change of `/qk` is seen by both at once. Keyed by the pool, so every App (and test) has its own."""
-    entry = _SHARED.get(id(pool))
-    if entry is None or entry[0] is not pool:
-        entry = _SHARED[id(pool)] = (pool, Catalog())
+    # Every module has a pool of its own (TZ-10): the key is the Database behind it, the same for QK and QK2.
+    key = getattr(pool, "db", pool)
+    entry = _SHARED.get(id(key))
+    if entry is None or entry[0] is not key:
+        entry = _SHARED[id(key)] = (key, Catalog())
     return entry[1]
 
 

@@ -68,7 +68,7 @@ Telegram (Telethon, пул 1–10 аккаунтов)
 | `protocols` | `emit(conn, protocol, subject, data)` — одноразовые процессы с уникальной парой (protocol, subject), `protocol_runs`; модуль получает их в `on_protocol` |
 | `commands` | системные команды `/trace /stuck /retry /cancel /queue /accounts /coverage /status /reload /metrics /backfill /obx`; права `can_run`/`deny` (отказ — в logs) |
 | `directory` | роли пользователей/групп в памяти (из RM), `USER`, `STAFF = casher, support, manager, admin, dev` |
-| `storage` | `Database` (asyncpg), пакетный писатель, миграции ядра `core/storage/migrations/NNN_*.sql` |
+| `storage` | `Database` (asyncpg): пулы ядро 6 / модули 10 (≤ 4 на модуль, `ModulePool`) / отчёты 2 (D-DB-1), пакетный писатель, миграции ядра `core/storage/migrations/NNN_*.sql` |
 | `telegram` | абстракция клиента `api.py` + `telethon_client.py`; фейковый Telegram для тестов — `tests/fake_telegram/server.py` |
 | `errors` | журнал ошибок `errors` (`errors.record`, модулям — `Services.error`; без PG — `data\errors.pending.jsonl`) и ежедневный отчёт 00:00 в `logs` «Ошибок нет / Ошибок: X» (`DailyReport`, `daily_reports`, D-ERR-1) |
 | `reactions`, `trace`, `web` | правила-реакции (старое), трассы, веб-админка (выключена) |

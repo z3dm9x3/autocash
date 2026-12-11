@@ -400,7 +400,7 @@ async def set_stage(db: Any, appeal_id: int, stage: str, *, expect: tuple[str | 
 @asynccontextmanager
 async def _tx(db: Any) -> AsyncIterator[Any]:
     """A transaction on `db`: a pool gives a connection of its own; a connection is used as it is."""
-    if isinstance(db, asyncpg.Pool):
+    if isinstance(db, asyncpg.Pool) or hasattr(db, "acquire"):  # a pool, also the limited pool of a module (TZ-10)
         async with db.acquire() as conn, conn.transaction():
             yield conn
     else:

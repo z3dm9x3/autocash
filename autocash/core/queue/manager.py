@@ -472,7 +472,9 @@ class QueueManager:
         module = runner.module
         rt = self._store.current
         mcfg = rt.config.modules.get(module.name)
-        ctx = Context(Event(rec), module.name, self._db, mcfg.config if mcfg else {}, rt.version)
+        # Reads of the context go through the module's own pool (TZ-10); the commit is the core's (one transaction).
+        db = module.services.db if module.services is not None else self._db
+        ctx = Context(Event(rec), module.name, db, mcfg.config if mcfg else {}, rt.version)
         queued_at = time.time() - (time.monotonic() - runner.mq.pending.get(rec.ingest_id, time.monotonic()))
         started = time.time()
         failure: tuple[Reason, str] | None = None

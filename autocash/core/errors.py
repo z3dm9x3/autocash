@@ -259,6 +259,7 @@ class DailyReport:
         self._send = send
         self._enqueue = enqueue
         self.sections: list[Section] = []
+        self.after_send: list[Callable[[], None]] = []  # e.g. counters of the day start again (TZ-10)
 
     def bounds(self, now: datetime | None = None) -> tuple[date, datetime, datetime]:
         tz = ZoneInfo(self._tz())
@@ -304,6 +305,8 @@ class DailyReport:
             task_id = await self._send(conn, card, f"daily_report:{day.isoformat()}")
         if task_id:
             self._enqueue([task_id])
+        for hook in self.after_send:
+            hook()
         log.info("daily report for %s sent: %d errors", day, total)
         return True
 

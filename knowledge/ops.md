@@ -127,6 +127,17 @@ SELECT traceback FROM errors WHERE id = 123;
 SELECT day, errors, sent_at FROM daily_reports ORDER BY day DESC LIMIT 7;
 ```
 
+## Соединения PostgreSQL (ТЗ-10, D-DB-1)
+
+Три пула: **ядро** 6 (`db.core_pool_size`: Uploader, пакетный писатель, сортировщик, очереди, Outbox, протоколы,
+трассы), **модули** 10 (`db.modules_pool_size`; модуль — не больше 4 соединений одновременно, `db.per_module_max`),
+**отчёты** 2 (`reports.pool_size`, `statement_timeout`). Всего 18 из `max_connections = 100`. Модули получают свой пул
+через `Services.db` и `ctx.fetch*`; запись результата обработки (`ctx.execute`, метка «обработано») — в транзакции ядра.
+
+Ожидание соединения дольше 1 с (`db.wait_warn_s`) — строка WARNING `БД: ожидание соединения N с — модуль X, пул
+modules` в `run.log`; больше 20 таких за сутки (`db.wait_report_min`) — графа «Ожидание БД: N (модуль — число, …)» в
+отчёте 00:00 (это не ошибка, в «Ошибок: X» не входит). Разбор — задача T-1 в `knowledge/tasks.md`.
+
 ## Лимиты аккаунтов (Outbox)
 
 20 записей и 20 чтений в минуту на каждый аккаунт. Чтения общие: живая работа (опрос групп раз в 60 с) идёт первой, скан SS берёт долю `silent_seeker.share` (0,45) из остатка — на практике около 10 страниц по 100 сообщений в минуту. FloodWait — лимиты аккаунта вдвое до ручного сброса, сообщение в `logs`. В группе tech: `/obx` — лимиты и нагрузка, `/obx reset <ID | all>` — вернуть полные. Подробно — `autocash/core/outbox/OBX_readme.md`.

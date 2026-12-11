@@ -104,8 +104,9 @@ class App:
             soft_limit_mb=cfg.buffer.soft_limit_mb, hard_limit_mb=cfg.buffer.hard_limit_mb,
             top_priority=cfg.buffer.top_priority,
         )
-        self.db = Database(pg_dsn, reports_timeout_ms=cfg.reports.statement_timeout_ms,
-                           reports_size=cfg.reports.pool_size)
+        self.db = Database(pg_dsn, max_size=cfg.db.core_pool_size, reports_timeout_ms=cfg.reports.statement_timeout_ms,
+                           reports_size=cfg.reports.pool_size, modules_size=cfg.db.modules_pool_size,
+                           per_module_max=cfg.db.per_module_max, wait_warn_s=cfg.db.wait_warn_s)
         self.writer = BatchWriter(self.db, flush_interval_ms=cfg.writer.flush_interval_ms,
                                   batch_max=cfg.writer.batch_max)
         self.own = OwnMessages()
@@ -120,6 +121,8 @@ class App:
         self.daily_report = DailyReport(lambda: self.store.current.config.report_timezone, self.db,
                                         lambda conn, c, key: self.alerts.insert(conn, c, dedup_key=key, priority=10),
                                         self.outbox.enqueue)
+        self.daily_report.sections.append(self._db_waits)
+        self.daily_report.after_send.append(self.db.waits.clear)
         self.protocols = Protocols(self.db, lambda: self.modules, self.alerts.logs,  # D-RM-12
                                    self._module_enabled)
         self.outbox.on_failure = self.alerts.logs  # OBX_Finalized: final failures (D-OBX-4)
@@ -296,7 +299,8 @@ class App:
         """Register a module before start: queue, reconcile hook, services, /trace resolver."""
         self.queues.register(module)
         self.pool.reconcilers.append(module.reconcile)
-        module.bind(Services(self.db, self._reread, self.alerts.logs, lambda: self.store.current,
+        # A module works with its own limited pool of connections (TZ-10), never with those of the core.
+        module.bind(Services(self.db.module_db(module.name), self._reread, self.alerts.logs, lambda: self.store.current,
                              self.outbox.enqueue, lambda account_id: str(self.pool.state(account_id)),
                              self.protocols.wake, self._create_outbound,
                              self._read_dialog,
@@ -323,6 +327,16 @@ class App:
         if resolver is not None:
             self.commands.resolvers.append(resolver)
         self.modules.append(module)
+
+    async def _db_waits(self, start: datetime, end: datetime) -> list[tuple[str, str]]:
+        """The line «Ожидание БД» of the daily report (TZ-10): waits for a connection over `db.wait_warn_s` since the
+        last report, when there were more than `db.wait_report_min`. Not an error: not in «Ошибок: X»."""
+        waits = dict(self.db.waits)
+        total = sum(waits.values())
+        if total <= self.store.current.config.db.wait_report_min:
+            return []
+        parts = ", ".join(f"{m} {n}" for m, n in sorted(waits.items(), key=lambda mn: (-mn[1], mn[0])))
+        return [("Ожидание БД", f"{total} ({parts})")]
 
     def _module_error(self, module: str, kind: str, **kwargs: Any) -> str:
         """Services.error of a module: the journal record with the module filled in (TZ-00)."""

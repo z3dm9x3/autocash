@@ -272,6 +272,16 @@ class TraceCfg(Strict):
     purge_interval_s: float = 3600.0
 
 
+class DbCfg(Strict):
+    """PostgreSQL connections (TZ-10, D-DB-1): the core, the modules and the reports have pools of their own."""
+
+    core_pool_size: int = 6
+    modules_pool_size: int = 10
+    per_module_max: int = 4  # connections one module may hold at once
+    wait_warn_s: float = 1.0  # a wait for a connection over this goes to run.log and counts for the daily report
+    wait_report_min: int = 20  # more waits a day than this -> the line «Ожидание БД» in the report 00:00
+
+
 class ReportsCfg(Strict):
     # NFT-15: reports and read commands use their own connections with a statement timeout.
     statement_timeout_ms: int = 1000
@@ -346,6 +356,7 @@ class Config(Strict):
     commands: OperatorCommandsCfg = OperatorCommandsCfg()
     trace: TraceCfg = TraceCfg()
     reports: ReportsCfg = ReportsCfg()
+    db: DbCfg = DbCfg()
     reactions: ReactionsCfg = ReactionsCfg()
     backfill: BackfillCfg = BackfillCfg()
     web: WebCfg = WebCfg()

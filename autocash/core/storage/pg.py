@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import asyncpg
 
@@ -41,9 +42,18 @@ def is_connection_error(exc: BaseException) -> bool:
 
 class Database:
     def __init__(self, dsn: str, *, max_size: int = 6, command_timeout: float = 10.0,
-                 reports_timeout_ms: int = 1000, reports_size: int = 2) -> None:
+                 reports_timeout_ms: int = 1000, reports_size: int = 2, modules_size: int = 10,
+                 per_module_max: int = 4, wait_warn_s: float = 1.0) -> None:
         self._dsn = dsn
         self._max_size = max_size
+        # The modules have their own connections (TZ-10, D-DB-1): a module never takes a connection of the core,
+        # and one module holds at most `per_module_max` of them.
+        self._modules: asyncpg.Pool | None = None
+        self._modules_size = modules_size
+        self.per_module_max = per_module_max
+        self.wait_warn_s = wait_warn_s
+        self._module_pools: dict[str, ModulePool] = {}
+        self.waits: dict[str, int] = {}  # module -> waits for a connection over wait_warn_s (since the last report)
         self._command_timeout = command_timeout
         self._pool: asyncpg.Pool | None = None
         # NFT-15: reports and read commands have their own connections and a statement timeout,
@@ -71,6 +81,11 @@ class Database:
         else:
             async with self._pool.acquire(timeout=3.0) as conn:
                 await conn.execute("SELECT 1")
+        if self._modules is None:
+            self._modules = await asyncpg.create_pool(
+                self._dsn, min_size=1, max_size=self._modules_size, command_timeout=self._command_timeout,
+                timeout=3.0, server_settings={"application_name": "autocash-modules"},
+            )
         if self._reports is None:
             self._reports = await asyncpg.create_pool(
                 self._dsn, min_size=1, max_size=self._reports_size, timeout=3.0,
@@ -80,6 +95,28 @@ class Database:
         self.mark_up()
 
     @property
+    def modules(self) -> asyncpg.Pool:
+        """The connections of the modules (TZ-10): every module goes through its ModulePool (`module_pool`)."""
+        if self._modules is None:
+            raise DbUnavailable("PostgreSQL modules pool is not created")
+        return self._modules
+
+    def module_pool(self, name: str) -> ModulePool:
+        pool = self._module_pools.get(name)
+        if pool is None:
+            pool = self._module_pools[name] = ModulePool(self, name)
+        return pool
+
+    def module_db(self, name: str) -> Database:
+        """What a module gets as `Services.db`: the same Database, but `.pool` is the module's own limited pool."""
+        return cast(Database, ModuleDb(self, name))
+
+    def note_wait(self, module: str, pool: str, seconds: float) -> None:
+        if seconds > self.wait_warn_s:
+            self.waits[module] = self.waits.get(module, 0) + 1
+            log.warning("БД: ожидание соединения %.1f с — модуль %s, пул %s", seconds, module, pool)
+
+    @property
     def reports(self) -> asyncpg.Pool:
         """Connections for reports and read commands (statement_timeout applies)."""
         if self._reports is None:
@@ -87,6 +124,12 @@ class Database:
         return self._reports
 
     async def close(self) -> None:
+        if self._modules is not None:
+            modules, self._modules = self._modules, None
+            try:
+                await asyncio.wait_for(modules.close(), 3.0)
+            except Exception:
+                modules.terminate()
         if self._reports is not None:
             reports, self._reports = self._reports, None
             try:
@@ -192,3 +235,86 @@ async def detach_old_partitions(conn: asyncpg.Connection, before: datetime) -> l
             await conn.execute(f"DROP TABLE {name}")
             dropped.append(name)
     return dropped
+
+
+class _Acquire:
+    """`async with pool.acquire() as conn` of a module: its semaphore first, then a connection of the modules pool."""
+
+    def __init__(self, owner: ModulePool) -> None:
+        self._owner = owner
+        self._conn: Any = None
+        self._ctx: Any = None
+
+    async def __aenter__(self) -> Any:
+        owner = self._owner
+        started = time.monotonic()
+        await owner.sem.acquire()
+        try:
+            self._ctx = owner.db.modules.acquire()
+            self._conn = await self._ctx.__aenter__()
+        except BaseException:
+            owner.sem.release()
+            raise
+        owner.used += 1
+        owner.max_used = max(owner.max_used, owner.used)
+        owner.db.note_wait(owner.name, "modules", time.monotonic() - started)
+        return self._conn
+
+    async def __aexit__(self, *exc: Any) -> None:
+        owner = self._owner
+        try:
+            await self._ctx.__aexit__(*exc)
+        finally:
+            owner.used -= 1
+            owner.sem.release()
+
+
+class ModulePool:
+    """The connections of one module (TZ-10, D-DB-1): the modules pool through a semaphore of `per_module_max`.
+    The methods of asyncpg.Pool a module uses: acquire, fetch, fetchrow, fetchval, execute, executemany."""
+
+    def __init__(self, db: Database, name: str) -> None:
+        self.db = db
+        self.name = name
+        self.sem = asyncio.Semaphore(db.per_module_max)
+        self.used = 0
+        self.max_used = 0
+
+    def acquire(self, **_: Any) -> _Acquire:
+        return _Acquire(self)
+
+    async def fetch(self, query: str, *args: Any, **kw: Any) -> list[Any]:
+        async with self.acquire() as conn:
+            rows: list[Any] = await conn.fetch(query, *args, **kw)
+            return rows
+
+    async def fetchrow(self, query: str, *args: Any, **kw: Any) -> Any:
+        async with self.acquire() as conn:
+            return await conn.fetchrow(query, *args, **kw)
+
+    async def fetchval(self, query: str, *args: Any, **kw: Any) -> Any:
+        async with self.acquire() as conn:
+            return await conn.fetchval(query, *args, **kw)
+
+    async def execute(self, query: str, *args: Any, **kw: Any) -> str:
+        async with self.acquire() as conn:
+            return str(await conn.execute(query, *args, **kw))
+
+    async def executemany(self, query: str, args: Any, **kw: Any) -> None:
+        async with self.acquire() as conn:
+            await conn.executemany(query, args, **kw)
+
+
+class ModuleDb:
+    """`Services.db` of a module: `.pool` is its ModulePool; everything else is the Database of the App."""
+
+    def __init__(self, db: Database, name: str) -> None:
+        self._db = db
+        self._name = name
+
+    @property
+    def pool(self) -> asyncpg.Pool:
+        return cast(asyncpg.Pool, self._db.module_pool(self._name))
+
+    def __getattr__(self, attr: str) -> Any:
+        return getattr(self._db, attr)
