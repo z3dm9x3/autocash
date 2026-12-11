@@ -362,8 +362,8 @@ class QueueManager:
                 results.append(exc)
         return results
 
-    @staticmethod
-    async def _commit_group(conn: asyncpg.Connection, entries: list[_Commit]) -> list[Any]:
+    @classmethod
+    async def _commit_group(cls, conn: asyncpg.Connection, entries: list[_Commit]) -> list[Any]:
         """The mark, the module's writes and its outbound tasks in one transaction (FT-8.3)."""
         marks = [{"trace_id": e.trace_id, "module": e.module, "ingest_id": e.ingest_id,
                   "queued_at": e.queued_at, "started_at": e.started_at} for e in entries]
@@ -371,6 +371,13 @@ class QueueManager:
         fresh_keys = {(r["trace_id"], r["module"]) for r in rows}
         # An entry that is not "fresh" was already processed before a crash: nothing is repeated.
         fresh = [e for e in entries if (e.trace_id, e.module) in fresh_keys]
+        ids = await cls._apply(conn, fresh)
+        by_key = {(e.trace_id, e.module): i for e, i in zip(fresh, ids, strict=True)}
+        return [by_key.get((e.trace_id, e.module), []) for e in entries]
+
+    @staticmethod
+    async def _apply(conn: asyncpg.Connection, fresh: list[_Commit]) -> list[list[int]]:
+        """For entries whose mark is fresh: the deferred writes, the outbound tasks, the final statuses."""
         for pos in range(max((len(e.ops) for e in fresh), default=0)):
             grouped: dict[str, list[tuple[Any, ...]]] = {}
             for e in fresh:
@@ -402,7 +409,7 @@ class QueueManager:
                 [(t, s, r) for t, _, s, r in args])
         if fresh:
             await conn.execute(_INBOUND_DONE, [e.trace_id for e in fresh])
-        return [ids.get((e.trace_id, e.module), []) for e in entries]
+        return [ids.get((e.trace_id, e.module), []) for e in fresh]
 
     async def start(self) -> None:
         await self._db.wait_available()
@@ -477,6 +484,12 @@ class QueueManager:
         ctx = Context(Event(rec), module.name, db, mcfg.config if mcfg else {}, rt.version)
         queued_at = time.time() - (time.monotonic() - runner.mq.pending.get(rec.ingest_id, time.monotonic()))
         started = time.time()
+        ctx.core = self._db  # ctx.tx(): the transaction of the core (TZ-12)
+
+        async def commit(conn: asyncpg.Connection, c: Context) -> list[int] | None:
+            return await self._tx_commit(conn, runner, rec, c, queued_at, started)
+
+        ctx.commit_hook = commit
         failure: tuple[Reason, str] | None = None
         try:
             await asyncio.wait_for(module.handle(ctx.event, ctx), runner.timeout_s)
@@ -528,6 +541,35 @@ class QueueManager:
             raise
         await self._finish(runner, rec, ctx, queued_at, started, failure)
 
+    @staticmethod
+    def _history_filter(rec: MessageRecord, ctx: Context, module: str, version: str) -> None:
+        """History gets internal actions only (FT-8.8): no module may send anything for it."""
+        if rec.source != "backfill" or not ctx.drafts:
+            return
+        skipped = [{"chat_id": d.chat_id, "kind": d.kind, "rule": d.rule} for d in ctx.drafts]
+        ctx.drafts.clear()
+        ctx.execute(
+            "INSERT INTO rule_log (trace_id, module, rule, config_version, input, actions) "
+            "VALUES ($1::uuid, $2, 'backfill.external_skipped', $3, '{}'::jsonb, $4::jsonb)",
+            rec.trace_id, module, version, json.dumps(skipped, ensure_ascii=False))
+
+    async def _tx_commit(self, conn: asyncpg.Connection, runner: _Runner, rec: MessageRecord, ctx: Context,
+                         queued_at: float, started: float) -> list[int] | None:
+        """The end of ctx.tx() (TZ-12): the mark, the deferred writes, the drafts and the final status in the open
+        transaction of the module. None: the event was processed before - the caller rolls everything back."""
+        rt = self._store.current
+        self._history_filter(rec, ctx, runner.module.name, rt.version)
+        entry = _Commit(rec.trace_id, runner.module.name, rec.ingest_id, queued_at, started, ctx.ops, ctx.drafts,
+                        rt.config.outbox.ttl_s, rt.version, ctx.final)
+        crashpoints.hit("module_before_commit")
+        mark = await conn.fetch(_DONE, json.dumps([{"trace_id": entry.trace_id, "module": entry.module,
+                                                    "ingest_id": entry.ingest_id, "queued_at": queued_at,
+                                                    "started_at": started}]))
+        if not mark:
+            return None
+        ids: list[int] = (await self._apply(conn, [entry]))[0]
+        return ids
+
     async def _record(
         self, runner: _Runner, rec: MessageRecord, ctx: Context, queued_at: float, started: float,
         failure: tuple[Reason, str] | None,
@@ -535,14 +577,16 @@ class QueueManager:
         """Commit the result. A failure with a repeat left returns the pause before it (TZ-04), else None."""
         module = runner.module
         rt = self._store.current
-        if failure is None and rec.source == "backfill" and ctx.drafts:
-            # History gets internal actions only (FT-8.8): no module may send anything for it.
-            skipped = [{"chat_id": d.chat_id, "kind": d.kind, "rule": d.rule} for d in ctx.drafts]
-            ctx.drafts.clear()
-            ctx.execute(
-                "INSERT INTO rule_log (trace_id, module, rule, config_version, input, actions) "
-                "VALUES ($1::uuid, $2, 'backfill.external_skipped', $3, '{}'::jsonb, $4::jsonb)",
-                rec.trace_id, module.name, rt.version, json.dumps(skipped, ensure_ascii=False))
+        if failure is None and ctx.tx_state in ("committed", "duplicate"):
+            # ctx.tx() committed the mark with the writes of the module (TZ-12); a repeat changed nothing.
+            crashpoints.hit("module_after_commit")
+            runner.processed += 1
+            runner.retries.pop(rec.trace_id, None)
+            if ctx.tx_ids:
+                self._on_outbound(ctx.tx_ids)
+            return None
+        if failure is None:
+            self._history_filter(rec, ctx, module.name, rt.version)
         if failure is None:
             entry = _Commit(rec.trace_id, module.name, rec.ingest_id, queued_at, started, ctx.ops, ctx.drafts,
                             rt.config.outbox.ttl_s, rt.version, ctx.final)

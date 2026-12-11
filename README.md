@@ -21,7 +21,7 @@
 | Ключ шифрования сессий | `Documents\AutoCash Secrets\session.key` | отдельно от сессий (менеджер паролей, флешка) |
 | Зашифрованные сессии | `Documents\AutoCash Secrets\sessions\*.session.enc` | любым способом: без ключа не читаются |
 | Рабочая конфигурация | `config/` (пример — `config.example/`) | создать заново из примера |
-| Папки прототипа `accounts/<имя>/` | `account.env`, `session.session` — **незашифрованы** | не переносить; нужны только для `--import-folder` |
+| Данные аккаунтов `account.env` (API ID / hash, телефон) | `AutoCash Secrets\accounts\<папка аккаунта>\account.env` | вместе с секретами; в проекте — только `accounts/<папка>/account.yaml` (часы работы), D-SEC-1 |
 
 Одну сессию нельзя запускать в двух процессах или на двух машинах одновременно: перед запуском на новой машине остановите Autocash на старой.
 
@@ -51,7 +51,7 @@ python -m venv .venv
    `deploy/systemd/autocash.service`). `main.py` — старый прототип, не для работы.
 6. Админка (по желанию): `python -m autocash.cli.webuser set <Telegram ID>`, затем http://127.0.0.1:8088.
 
-Новый аккаунт без прототипа: `python -m autocash.cli.login --sessions <каталог сессий> --name <имя>`.
+Новый аккаунт — только `python -m autocash.cli.login --sessions <каталог сессий> --name <имя>` (или `--from-account <папка>`: API ID / hash и телефон из `account.env` в секретах). Сразу пишется зашифрованный `.session.enc`; открытых сессий и секретов в проекте нет (ТЗ-02, D-SEC-1).
 
 ## Модули
 

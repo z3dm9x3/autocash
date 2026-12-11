@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import json
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -65,6 +66,11 @@ class Context:
         self.ops: list[tuple[str, tuple[Any, ...]]] = []
         self.drafts: list[OutboundDraft] = []
         self.final: tuple[str, str] | None = None
+        # The processing transaction (TZ-12, D-CTX-1): set by the queue manager.
+        self.core: Database | None = None  # the database of the core: the transaction holds the mark of the core
+        self.commit_hook: Callable[[Any, Context], Awaitable[list[int] | None]] | None = None
+        self.tx_state: str | None = None  # None: no tx; "committed"; "duplicate" (processed before: rolled back)
+        self.tx_ids: list[int] = []  # outbound tasks made by the committed tx
 
     def finish(self, status: str, reason: str) -> None:
         """End the task with a status other than "processed" (e.g. cancelled + ACCESS_DENIED)."""
@@ -99,6 +105,36 @@ class Context:
         via = rec.account_id if rec.chat_id > 0 else None
         return self.send(rec.chat_id, text, rule=rule, kind=kind, reply_to=rec.msg_id, rule_version=rule_version,
                          via_account=via)
+
+    # ---- the processing transaction (TZ-12, D-CTX-1) --------------------------------------
+    @asynccontextmanager
+    async def tx(self) -> AsyncIterator[Any]:
+        """`async with ctx.tx() as conn:` - writes of the module that read their results (RETURNING) in an open
+        transaction of the core. On a clean exit the core, in the SAME transaction, marks the event processed, applies
+        the deferred `ctx.execute`, stores `ctx.reply/send` drafts and the final status, then commits; an event already
+        processed (a repeat) rolls everything back. An exception (or the timeout of handle) rolls back: nothing is
+        written, the processing is a failure (TZ-04 repeats it). One tx per handle; no calls to Telegram inside."""
+        if self.core is None or self.commit_hook is None:
+            raise RuntimeError("ctx.tx() is available only inside handle()")
+        if self.tx_state is not None:
+            raise RuntimeError("one ctx.tx() per handle()")
+        self.tx_state = "open"
+        async with self.core.pool.acquire() as conn:
+            tr = conn.transaction()
+            await tr.start()
+            try:
+                yield conn
+                ids = await self.commit_hook(conn, self)
+            except BaseException:
+                await tr.rollback()
+                self.tx_state = None
+                raise
+            if ids is None:
+                await tr.rollback()
+                self.tx_state = "duplicate"
+            else:
+                await tr.commit()
+                self.tx_state, self.tx_ids = "committed", ids
 
     # ---- reads ---------------------------------------------------------------------------
     async def fetch(self, sql: str, *args: Any) -> list[Any]:

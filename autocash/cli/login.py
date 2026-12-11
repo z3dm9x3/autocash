@@ -1,12 +1,14 @@
 """Log in to a Telegram account and write its encrypted session file (FT-1.2, FT-1.9).
 
     python -m autocash.cli.login --sessions <dir> --name <account name>
-    python -m autocash.cli.login --sessions <dir> --import-folder "accounts/<folder>"
+    python -m autocash.cli.login --sessions <dir> --from-account "<folder>"   # API ID / hash, phone from account.env
     python -m autocash.cli.login --new-key
 
 The confirmation code and the two-step password are asked in the console by Telethon. The
 result is `<dir>/<name>.session.enc`; putting it into the directory watched by the running
-Autocash adds the account to the pool without a restart.
+Autocash adds the account to the pool without a restart. Nothing is written in the clear: the old way (a session
+file and secrets in the folder of the account) is gone (TZ-02, D-SEC-1); `account.env` lives in the secrets
+(`autocash.accounts.ACCOUNTS_DIR`).
 
 NOT verified against live Telegram: logging in needs a real account.
 """
@@ -52,7 +54,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Autocash: вход в аккаунт Telegram")
     parser.add_argument("--sessions", type=Path, help="каталог зашифрованных сессий")
     parser.add_argument("--name", help="имя аккаунта (имя файла сессии)")
-    parser.add_argument("--import-folder", help="папка прототипа accounts/<имя> с account.env и session.session")
+    parser.add_argument("--from-account", help="папка аккаунта в секретах: API ID / hash и телефон из её account.env")
     parser.add_argument("--new-key", action="store_true", help="напечатать новый ключ шифрования сессий")
     args = parser.parse_args()
 
@@ -64,10 +66,10 @@ def main() -> None:
         parser.error("--sessions is required")
     key = load_key()
 
-    if args.import_folder:
-        account = find_account(Path(args.import_folder).name)
+    if args.from_account:
+        account = find_account(Path(args.from_account).name)
         data = asyncio.run(_login(args.name or account.name, account.kind, account.api_id, account.api_hash,
-                                  account.phone, account.bot_token, account.session_path))
+                                  account.phone, account.bot_token, StringSession()))
     else:
         name = args.name or _ask("Имя аккаунта: ")
         kind = "bot" if _ask("Тип (user/bot) [user]: ").lower().startswith("b") else "user"

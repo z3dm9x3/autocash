@@ -1,9 +1,18 @@
+"""API ID / hash, phone and token of the accounts: `<ACCOUNTS_DIR>/<folder>/account.env` (TZ-02, D-SEC-1).
+
+The files live with the other secrets, out of the project and of git: `AUTOCASH_ACCOUNTS_DIR`, else
+`<parent of the project>/secrets/AutoCash Secrets/accounts`. `accounts/<folder>/account.yaml` (the working hours) stays
+in the project. The sessions themselves are `.session.enc` in the sessions directory of the pool.
+"""
+
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
 from dotenv import dotenv_values
 
-ACCOUNTS_DIR = Path(__file__).resolve().parent.parent / "accounts"
+ACCOUNTS_DIR = Path(os.environ.get("AUTOCASH_ACCOUNTS_DIR") or (
+    Path(__file__).resolve().parent.parent.parent / "secrets" / "AutoCash Secrets" / "accounts"))
 ENV_FILE = "account.env"
 TEMPLATE_DIR = "account_example"
 
@@ -18,13 +27,11 @@ class Account:
     phone: str
     bot_token: str
 
-    @property
-    def session_path(self) -> str:
-        return str(self.folder / "session")
-
 
 def load_accounts(root: Path = ACCOUNTS_DIR) -> list[Account]:
-    accounts = []
+    accounts: list[Account] = []
+    if not root.is_dir():
+        return accounts
     for folder in sorted(root.iterdir()):
         if not folder.is_dir() or folder.name.startswith(("_", ".")) or folder.name == TEMPLATE_DIR:
             continue

@@ -1614,3 +1614,58 @@ pin_after_send, chain (в `_send` строка задачи подменяетс
 **Номер.** В ТЗ — D-AS-44, он занят (2026-12-11, строгое «да / нет»); D-AS-45/46 зарезервированы ТЗ-13.
 **Развилка.** Тик, прерванный таймаутом, может оставить частичные записи (как и раньше при падении); стадия
 вернётся в `due()` на следующем круге. После ТЗ-13 ключ замка — номер обращения TS (дополнение ТЗ-06).
+
+## D-CTX-1. «Транзакция обработки» `ctx.tx()` и ревизия записей модулей (2026-12-11, ТЗ-12)
+
+**Что.** `Context.tx()` — `async with ctx.tx() as conn`: соединение пула **ядра** (метка ядра — в той же транзакции),
+открытая транзакция. На выходе без исключения `QueueManager._tx_commit`: фильтр истории (FT-8.8), `_DONE`; метка не
+свежая (событие обработано раньше) → откат всего (`tx_state = duplicate`); иначе `_apply` (отложенные `ctx.execute`,
+`insert_outbound` для `ctx.drafts`, финальный статус, `trace_inbound`) → `COMMIT`; `_record` не делает своего коммита,
+только передаёт исходящие в Outbox. Исключение / таймаут `handle` → `ROLLBACK`, сбой обработки (повтор ТЗ-04). Один
+`ctx.tx()` на `handle`; вне `handle` — `RuntimeError`. `_commit_group` разделён на отметку и `_apply` (общая часть).
+
+**Ревизия модулей (шаг 3).** Скан графа вызовов `handle` в файле модуля (`self.*`), плюс известные зависимости.
+«Прямые записи» — `execute / INSERT / UPDATE / DELETE` мимо `ctx`.
+
+| Модуль | Прямые записи в `handle` | Вне `handle` | `svc.outbox` из `handle` | Повтор безопасен | `retry_safe` |
+|---|---|---|---|---|---|
+| autosup_1_0 | да, весь движок (`AS_engine`, ~70) | periodic, сторожа | да (`Engine.say`, KPI, 👀) | нет: ответ игроку с ключом по времени → дубль | False → перевод ТЗ-13 (D-CTX-2) |
+| cbc | да (`_new_post`, `_new_watch`, `_del_*`, `_answer`) | расписание, конкурсы | да (`_outbox`, `_drop_card`) | частично (`ON CONFLICT` 12) | False |
+| combinator | да (`cb_runs`) | цепочки | да | нет | False |
+| role_manager | да (`/grole`, `/urole`, sup, bot): `rm_history`, карточки | — | нет (ответ — `ctx.reply`) | запись контакта — да (`ON CONFLICT`), команды — нет (двойная строка истории / карточка) | False |
+| cashcard | да (карточки, табло, журнал, trash) | табло, отчёт | да | частично; табло — по `task_id` | False |
+| silent_seeker | да (`/ss scan` — запуск) | скан | нет | старт скана — нет | False |
+| focus | да (обращения, табло, mute/watch) | табло | да | частично | False |
+| orders | через SQL-функции (`orders_take_card` и др., идемпотентны) | 💯, wwlogs | да (`/stat`) | приём карточек — да, `/stat` — нет | False |
+| players | функции `players_store` | — | нет | вероятно да, не проверено построчно | False |
+| ticket_system | нет в `handle` модуля | `TS_api` (вызывается AS 0.5) | нет | — | False |
+| quickkast / quickcast2 | команды (`qk_*`, `qk2_settings`) | экспресс-хук | нет | команды — нет | False |
+| index | нет (экспресс-хук) | — | — | да | **True** |
+| saved_sync | да (`svs_files`) | — | — | частично | False |
+| away / endwork | `as_away` / отчёты | расписание | да | нет | False |
+| bot | да (`bot_*`) | — | да | нет | False |
+| demo | только `ctx` | — | — | да | **True** |
+
+Итог: `retry_safe = True` пока только у `index` и `demo`; остальные — после перевода на `ctx.tx()` по порядку
+ТЗ-12 (AS1 → cbc/combinator → role_manager, cashcard, silent_seeker, focus → остальные).
+
+## D-CTX-2. Перевод AS 1.0 на `ctx.tx()` — вместе с ТЗ-13 (2026-12-11)
+
+**Что.** Шаг 4.1 ТЗ-12 (AS1 первым) выполняется в ТЗ-13, Часть 3, а не отдельно. **Почему.** Движок AS1 пишет через
+`Engine.pool` (~70 мест), отправляет через `svc.outbox`, отладочный журнал и флаги TS — через свои соединения; в одной
+транзакции они не увидели бы незакоммиченное обращение. ТЗ-13 переносит хранение обращений в TS с API, где все
+функции принимают `conn` («транзакция вызывающего, `ctx.tx()` ТЗ-12»), — то есть переписывает те же записи. Делать
+перевод дважды — двойная работа и двойной риск. **До ТЗ-13** AS1 остаётся `retry_safe = False` (1 повтор).
+
+## D-SEC-1. Секреты аккаунтов — только в «AutoCash Secrets» (2026-12-11, ТЗ-02)
+
+**Проверка (только чтение, 2026-12-11).** Ключи авторизации `accounts/acc_8052249908 Alex Support/session.session` и
+`accounts/acc_8201927395 Dmitry RUCASH/session.session` — **те же**, что в рабочих `.session.enc` (отдельных
+устройств в Telegram нет); `TG_API_ID` в `account.env` совпадает с `api_id` в `.session.enc`. Читатели `account.env`:
+`autocash/bot/BOT_config.py` (`load_credentials` бота), `autocash/cli/login.py` (`--import-folder`).
+**Что.** Удалены `session.session` обоих аккаунтов и `secrets.txt` Alex Support (заказчик: без карантина).
+`account.env` → `AutoCash Secrets\accounts\<папка аккаунта>\account.env`: `autocash.accounts.ACCOUNTS_DIR` указывает
+туда (`AUTOCASH_ACCOUNTS_DIR` переопределяет), `BOT_config` не менялся — берёт тот же `ACCOUNTS_DIR`. Перенос файлов —
+при выкатке (живой процесс со старым кодом читает старое место). Удалён старый способ входа; `cli.login --from-account`
+берёт API ID / hash и телефон из `account.env` и входит заново (`StringSession`), открытого файла сессии не бывает.
+`autocash/accounts.py` оставлен: нужен для чтения `account.env`.

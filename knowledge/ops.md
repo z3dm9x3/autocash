@@ -12,7 +12,7 @@
 | `/etc/autocash/backup.env` | `AUTOCASH_BACKUP_DIR`, `AUTOCASH_DB`, `AUTOCASH_KEEP` | `600` |
 | `/var/lib/autocash` | буфер SQLite, каталог сессий | `700`, владелец `autocash` |
 
-Сессии хранятся зашифрованными, вне git, доступны только пользователю `autocash` (ФТ-1.9). Вход в новый аккаунт — `python -m autocash.cli.login`, результат — файл сессии в каталоге сессий (`pool.sessions_dir`); появление файла добавляет аккаунт в пул без рестарта.
+Сессии хранятся зашифрованными, вне git, доступны только пользователю `autocash` (ФТ-1.9). Вход в новый аккаунт — только `python -m autocash.cli.login` (старый способ `accounts/login.py`, `add_account.py` удалён, D-SEC-1), результат — зашифрованный файл сессии в каталоге сессий (`pool.sessions_dir`); появление файла добавляет аккаунт в пул без рестарта. API ID / hash и телефон аккаунтов — `account.env` в `AutoCash Secrets\accounts\<папка аккаунта>\` (`AUTOCASH_ACCOUNTS_DIR`); в проекте `accounts/<папка>/` — только `account.yaml` (часы работы).
 
 ## systemd и watchdog (НФТ-16, НФТ-17)
 
