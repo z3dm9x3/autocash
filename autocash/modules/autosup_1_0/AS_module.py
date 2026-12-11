@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import tempfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -26,7 +27,7 @@ from autocash.core.outbox.OBX_internal import FAILED_PROTOCOL
 from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.modules.api import Context, Event, Module, Services
 from autocash.modules.autosup import AS_accounts
-from autocash.modules.autosup_1_0 import AS_api, AS_debug, AS_directory, AS_drive, AS_receipt
+from autocash.modules.autosup_1_0 import AS_api, AS_debug, AS_directory, AS_drive, AS_locks, AS_receipt
 from autocash.modules.autosup_1_0.AS_engine import Engine
 from autocash.modules.role_manager.RM_module import SERVICE_USERS
 
@@ -36,6 +37,7 @@ NAME = "autosup_1_0"
 PLAYER_ROLES = ("guest", "user", "user_vip")  # the only roles Autosup answers (customer, 2026-12-01)
 BOT_ROLES = ("bot", "kassa_bot")  # sender roles of bots (Telegram's flag; defaults.senders)
 WATCH_EVERY_S = 5.0  # the watching of DOP<30 and of hanging appeals
+PRUNE_EVERY_MIN = 10  # free locks of dialogs are dropped this often (TZ-06)
 
 
 class AS10Config(BaseModel):
@@ -67,6 +69,7 @@ class AS10Config(BaseModel):
     start_hours: float = 24.0
     # The test drive (AS_drive, D-AS-34): accounts that may write to each other through as1_drive (AS_cli say);
     # the first is the test player: its side of these dialogs is never led by Autosup.
+    tick_timeout_s: float = 30.0  # one appeal in `periodic`: its tick / watcher at most this long (TZ-06)
     drive_accounts: list[int] = []  # the folders of the accounts with account.yaml: the working hours (D-AS-32)
 
 
@@ -76,6 +79,7 @@ class Autosup10Module(Module):
     config_model: ClassVar[type[BaseModel] | None] = AS10Config
     migrations: ClassVar[Path | None] = Path(__file__).parent / "AS_migrations"
     periodic_s: ClassVar[float | None] = 1.0
+    timeout_s: ClassVar[float] = 15.0  # handle(): a dialog waits for its own lock only (TZ-06)
     # A message to the player that the Outbox could not send at all (TZ-09): the appeal goes to the operator.
     protocols: ClassVar[list[str]] = [FAILED_PROTOCOL]
     commands: ClassVar[list[str]] = list(AS_debug.COMMANDS)  # /asd - the debug mode, in private dialogs (D-AS-30)
@@ -84,7 +88,11 @@ class Autosup10Module(Module):
         self.directory = AS_directory.Directory()
         self.engine = Engine(self)
         self.debug = AS_debug.Debug(self)
-        self._lock = asyncio.Lock()
+        # A lock per dialog (tg_id, account) instead of one of the module (TZ-06, D-AS-45); the PDF of a receipt is
+        # read outside of them.
+        self.locks = AS_locks.DialogLocks()
+        self.pdf = AS_locks.PdfCache(self._read_pdf)
+        self._pruned_at = datetime.min.replace(tzinfo=UTC)
         self._watch_at = datetime.min.replace(tzinfo=UTC)
 
     @property
@@ -138,9 +146,10 @@ class Autosup10Module(Module):
         log.warning("AS1: catch-up since %s: %s dialogs taken", since, taken)
 
     @asynccontextmanager
-    async def session(self) -> AsyncIterator[Engine]:
-        """The engine for another module (the bot, BS): under the lock of the module, the debug journal flushed."""
-        async with self._lock:
+    async def session(self, tg_id: int, account_id: int) -> AsyncIterator[Engine]:
+        """The engine for another module (the bot, BS): under the lock of the dialog (player, bot), the debug journal
+        flushed (TZ-06)."""
+        async with self.locks.of(tg_id, account_id):
             try:
                 yield self.engine
             finally:
@@ -156,7 +165,10 @@ class Autosup10Module(Module):
         if m is None:
             return
         appeal_id = int(m.group(1))
-        async with self._lock:
+        first = await self.engine.appeal(appeal_id)
+        if first is None:
+            return
+        async with self.locks.row(first):
             try:
                 row = await self.engine.appeal(appeal_id)
                 if row is None or row["status"] in ("closed", "operator"):
@@ -198,7 +210,7 @@ class Autosup10Module(Module):
     async def _take_backlog(self, chat: int, acc: int, msgs: list[Any]) -> int:
         """The messages of the player (rows of `messages`) open a new appeal, taken as if they came now."""
         now = datetime.now(UTC)
-        async with self._lock:
+        async with self.locks.of(chat, acc):
             try:
                 back = await self.engine.returning(chat, acc, debug=False)
                 # Started by the operator (D-AS-41): a mixed question is asked, not handed back to him.
@@ -224,7 +236,7 @@ class Autosup10Module(Module):
             self._card(f"«Добрый день» в диалоге {chat}: обращение #{row['id']} уже в работе автосапа")
             return
         if row is not None:
-            async with self._lock:
+            async with self.locks.of(chat, acc):
                 await self.engine.close(int(row["id"]), "operator_start")
         # By the number of the message: the numbers of a private dialog go in order, the seconds may be equal.
         last = await pool.fetchval("SELECT max(msg_id) FROM messages WHERE chat_id = $1 AND account_id = $2 "
@@ -288,7 +300,7 @@ class Autosup10Module(Module):
             rec.origin == "human" and rec.sender_id != rec.account_id and rec.sender_id in self.cfg().drive_accounts)
         if event.msg_type in AS_debug.COMMAND_TYPES and (own or (rec.sender_id == rec.chat_id
                                                                  and external)):
-            async with self._lock:
+            async with self.locks.of(rec.chat_id, rec.account_id):  # the dialog of the tester
                 await self.debug.command(rec, ctx, own=own)
                 await self.debug.flush()
             return
@@ -310,7 +322,9 @@ class Autosup10Module(Module):
                                   "AND account_id = $3 ORDER BY version DESC LIMIT 1", rec.chat_id, rec.msg_id,
                                   rec.account_id)
         at = datetime.fromtimestamp(rec.msg_date, UTC)
-        async with self._lock:
+        if row is not None and row["media_type"] == "pdf":
+            self.pdf.start(rec.account_id, rec.chat_id, rec.msg_id)  # read in the background, outside the lock
+        async with self.locks.of(rec.chat_id, rec.account_id):
             appeal_id = await pool.fetchval("SELECT id FROM as1_appeals WHERE tg_id = $1 AND account_id = $2 "
                                             "AND status <> 'closed'", rec.chat_id, rec.account_id)
             card = None
@@ -342,30 +356,62 @@ class Autosup10Module(Module):
 
     # ---- the waiting of the stages -----------------------------------------------------------------------------
     async def periodic(self) -> None:
+        """Ticks and watchers without a lock of the module (TZ-06): every appeal under the lock of its dialog, at most
+        `tick_timeout_s`; a tick that hangs is left for the next round, the others go on."""
         if self.cfg().drive_accounts:  # the test drive every tick: the test player answers the bot in time (D-BOT-6)
             try:
                 await AS_drive.drive(self)
             except Exception:
                 log.exception("AS1: the drive")
-        async with self._lock:
-            for appeal_id in await self.engine.due():
+        limit = self.cfg().tick_timeout_s
+        for appeal_id in await self.engine.due():
+            await self.under_lock(appeal_id, lambda a=appeal_id: self.engine.tick(a), limit, "tick")
+        now = datetime.now(UTC)
+        # The watchers (D-AS-31): DOP<30 at the end of its regulation; appeals that hang. Each appeal under its lock.
+        if now >= self._watch_at:
+            self._watch_at = now + timedelta(seconds=WATCH_EVERY_S)
+            for job in (self.engine.watch, self.engine.stuck, self.engine.stale):
                 try:
-                    await self.engine.tick(appeal_id)
+                    await job()
                 except Exception:
-                    log.exception("AS1: appeal #%s", appeal_id)
-            now = datetime.now(UTC)
-            # The watchers (D-AS-31): DOP<30 at the end of its regulation; appeals that hang.
-            if now >= self._watch_at:
-                self._watch_at = now + timedelta(seconds=WATCH_EVERY_S)
-                for job in (self.engine.watch, self.engine.stuck, self.engine.stale):
-                    try:
-                        await job()
-                    except Exception:
-                        log.exception("AS1: %s", job.__name__)
-            idle = now - timedelta(hours=self.cfg().operator_idle_hours)
-            for r in await self.svc.db.pool.fetch(
-                    "SELECT id FROM as1_appeals WHERE status = 'operator' AND origin = 'pool' "
-                    "AND coalesce(last_msg_at, stage_at) < $1",
-                    idle):
-                await self.engine.close(int(r["id"]), "ignored", silent=True)
-            await self.debug.flush()
+                    log.exception("AS1: %s", job.__name__)
+        idle = now - timedelta(hours=self.cfg().operator_idle_hours)
+        for r in await self.svc.db.pool.fetch(
+                "SELECT id FROM as1_appeals WHERE status = 'operator' AND origin = 'pool' "
+                "AND coalesce(last_msg_at, stage_at) < $1",
+                idle):
+            await self.under_lock(int(r["id"]), lambda a=int(r["id"]): self._close_idle(a, idle), limit, "idle")
+        if now - self._pruned_at > timedelta(minutes=PRUNE_EVERY_MIN):
+            self._pruned_at = now
+            self.locks.prune()
+        await self.debug.flush()
+
+    async def _close_idle(self, appeal_id: int, idle: datetime) -> None:
+        row = await self.engine.appeal(appeal_id)
+        if row is not None and row["status"] == "operator" and (row["last_msg_at"] or row["stage_at"]) < idle:
+            await self.engine.close(appeal_id, "ignored", silent=True)
+
+    async def under_lock(self, appeal_id: int, work: Any, timeout_s: float, what: str) -> None:
+        """`work()` for one appeal under the lock of its dialog, at most `timeout_s` (TZ-06)."""
+        row = await self.engine.appeal(appeal_id)
+        if row is None:
+            return
+        try:
+            async with self.locks.row(row):
+                await asyncio.wait_for(work(), timeout_s)
+        except TimeoutError:
+            log.warning("AS1: appeal #%s %s timeout", appeal_id, what)
+        except Exception:
+            log.exception("AS1: appeal #%s, %s", appeal_id, what)
+
+    async def _read_pdf(self, account_id: int, tg_id: int, msg_id: int) -> str | None:
+        """The text of the PDF of the player (downloaded by the account of the dialog, PDFR); None: not read. Runs in
+        the background (AS_locks.PdfCache), never under the lock of a dialog (TZ-06)."""
+        from autocash.modules.pdf_reader import PDFR_reader
+
+        download = self.svc.download
+        if download is None:
+            return None
+        with tempfile.TemporaryDirectory(prefix="as1_receipt_") as folder:
+            path = await download(account_id, tg_id, msg_id, str(Path(folder) / "receipt.pdf"), urgent=True)
+            return None if path is None else await PDFR_reader.to_text(path)

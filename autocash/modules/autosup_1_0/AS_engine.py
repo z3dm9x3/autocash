@@ -8,17 +8,18 @@ directory: the next stage, the category and the case type to set, or the close o
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
-import tempfile
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from autocash.core import logcard
 from autocash.core.outbox.OBX_tasks import OutboundDraft
-from autocash.modules.autosup_1_0 import AS_api, AS_debug, AS_greet, AS_receipt, AS_search, AS_variants
+from autocash.modules.autosup_1_0 import AS_api, AS_debug, AS_greet, AS_locks, AS_receipt, AS_search, AS_variants
 from autocash.modules.autosup_1_0.AS_directory import Stage
 from autocash.modules.orders import orders_match
 from autocash.modules.ticket_system import TS_codes, TS_flags
@@ -33,6 +34,7 @@ PREFIX = "AS1"
 PDF = "pdf"
 MAX_HOPS = 20  # the results given at once in a row: more is a loop in the directory
 RETRIES = 3  # a stage that fails (or hangs) this many times in a row goes to the operator (D-AS-31)
+PDF_WAIT_S = 2.0  # the PDF of the receipt is still being read: the stage is entered again this soon (TZ-06)
 RETRY_S = 60.0  # the pause before a failed stage is tried again
 STUCK_S = 60.0  # an open appeal with nothing to wait for this long hangs
 HOLD = "hold"  # the action of a hold stage (РО): it waits for an event outside the dialog, it never hangs
@@ -181,6 +183,17 @@ class Engine:
     def _retry_s(self, row: Any) -> float:
         return self.mod.debug.timer(row, RETRY_S, AS_debug.FAST_WAIT_S) or RETRY_S
 
+    @asynccontextmanager
+    async def locked(self, appeal_id: int) -> AsyncIterator[Any]:
+        """The appeal read again under the lock of its dialog, at most `tick_timeout_s` (TZ-06): the watchers run
+        without a lock of the module. None: the appeal is gone."""
+        row = await self.appeal(appeal_id)
+        if row is None:
+            yield None
+            return
+        async with self.mod.locks.row(row), asyncio.timeout(self.mod.cfg().tick_timeout_s):
+            yield await self.appeal(appeal_id)
+
     async def watch(self) -> None:
         """DOP<30 is watched (D-AS-31): when 30 min from the receipt are over, the order is checked again. Credited -
         the watching ends; not credited, refused or cancelled - «требуется помощь оператора» in logs and an appeal
@@ -189,28 +202,36 @@ class Engine:
                 "SELECT * FROM as1_appeals WHERE fields ? 'watch_at' AND NOT fields ? 'watch_done' "
                 "AND (fields->>'watch_at')::timestamptz <= now() "
                 "AND (status <> 'closed' OR closed_at > now() - interval '24 hours') ORDER BY id"):
-            appeal_id = int(row["id"])
-            f = fields_of(row)
-            if f.get("ww_chat") is not None:
-                await self._watch_withdrawal(row, f)
-                continue
-            deposit = f.get("deposit_id")
-            d = await self.deposit_by_id(row, int(deposit)) if deposit is not None else None
-            state = "gone" if d is None else "success" if d.status == "success" else d.status
-            await self.pool.execute("UPDATE as1_appeals SET fields = fields || jsonb_build_object('watch_done', "
-                                    "$2::text) WHERE id = $1", appeal_id, state)
-            await self.journal(appeal_id, "watch", None, state)
-            if state in ("success", "gone"):
-                continue
-            if state not in ("rejected", "cancelled"):
-                await self.to_dop30plus(row)  # 30 min from the receipt, no ✅: the case DOP>30 (D-AS-32)
-                continue
-            why = {"rejected": "заявка отклонена кассой (❌)", "cancelled": "заявка отменена"}[state]
-            if row["status"] == "open":
-                await self.enter(appeal_id, "HANDOVER", note=f"слежение DOP<30: {why}")
-            else:
-                await self.notify(appeal_id, "требуется помощь оператора", logcard.IMPORTANT,
-                                  reason=f"слежение DOP<30: {why}")
+            try:
+                async with self.locked(int(row["id"])) as fresh:
+                    if fresh is None or "watch_done" in fields_of(fresh):
+                        continue
+                    row = fresh
+                    appeal_id = int(row["id"])
+                    f = fields_of(row)
+                    if f.get("ww_chat") is not None:
+                        await self._watch_withdrawal(row, f)
+                        continue
+                    deposit = f.get("deposit_id")
+                    d = await self.deposit_by_id(row, int(deposit)) if deposit is not None else None
+                    state = "gone" if d is None else "success" if d.status == "success" else d.status
+                    await self.pool.execute("UPDATE as1_appeals SET fields = fields "
+                                            "|| jsonb_build_object('watch_done', $2::text) WHERE id = $1",
+                                            appeal_id, state)
+                    await self.journal(appeal_id, "watch", None, state)
+                    if state in ("success", "gone"):
+                        continue
+                    if state not in ("rejected", "cancelled"):
+                        await self.to_dop30plus(row)  # 30 min from the receipt, no ✅: the case DOP>30 (D-AS-32)
+                        continue
+                    why = {"rejected": "заявка отклонена кассой (❌)", "cancelled": "заявка отменена"}[state]
+                    if row["status"] == "open":
+                        await self.enter(appeal_id, "HANDOVER", note=f"слежение DOP<30: {why}")
+                    else:
+                        await self.notify(appeal_id, "требуется помощь оператора", logcard.IMPORTANT,
+                                          reason=f"слежение DOP<30: {why}")
+            except TimeoutError:
+                log.warning("AS1: appeal #%s watch timeout", row["id"])
         await self.watch_holds()
 
     async def watch_holds(self) -> None:
@@ -219,23 +240,32 @@ class Engine:
         holds = [code for code, st in self.mod.directory.stages.items() if st.action == HOLD]
         for row in await self.pool.fetch("SELECT * FROM as1_appeals WHERE status = 'open' AND stage = ANY($1)",
                                          holds):
-            f = fields_of(row)
-            if f.get("ww_chat") is not None:
-                state, _ = await self.withdrawal_state(f)
-                result = {"paid": "success", "rejected": "rejected", "gone": "cancelled"}.get(state)
-            else:
-                deposit = f.get("deposit_id")
-                d = await self.deposit_by_id(row, int(deposit)) if deposit is not None else None
-                result = d.status if d is not None and d.status in ("success", "rejected", "cancelled") else None
-            if result is None:
-                continue
-            appeal_id = int(row["id"])
-            await self.pool.execute("UPDATE as1_appeals SET reply_at = NULL, timer_at = NULL, timeout_at = NULL, "
-                                    "fields = fields - 'hold_pending' WHERE id = $1", appeal_id)
             try:
-                await self.result(appeal_id, result)
-            except Exception as exc:
-                await self.failed(appeal_id, exc, "enter")
+                async with self.locked(int(row["id"])) as fresh:
+                    if fresh is None or fresh["status"] != "open" or fresh["stage"] != row["stage"]:
+                        continue
+                    row = fresh
+                    f = fields_of(row)
+                    if f.get("ww_chat") is not None:
+                        state, _ = await self.withdrawal_state(f)
+                        result = {"paid": "success", "rejected": "rejected", "gone": "cancelled"}.get(state)
+                    else:
+                        deposit = f.get("deposit_id")
+                        d = await self.deposit_by_id(row, int(deposit)) if deposit is not None else None
+                        done = d is not None and d.status in ("success", "rejected", "cancelled")
+                        result = d.status if done and d is not None else None
+                    if result is None:
+                        continue
+                    appeal_id = int(row["id"])
+                    await self.pool.execute("UPDATE as1_appeals SET reply_at = NULL, timer_at = NULL, "
+                                            "timeout_at = NULL, fields = fields - 'hold_pending' WHERE id = $1",
+                                            appeal_id)
+                    try:
+                        await self.result(appeal_id, result)
+                    except Exception as exc:
+                        await self.failed(appeal_id, exc, "enter")
+            except TimeoutError:
+                log.warning("AS1: appeal #%s watch_holds timeout", row["id"])
 
     async def _watch_withdrawal(self, row: Any, f: dict[str, Any]) -> None:
         """WW<48 at the end of its 48 h from ✅: paid - the watching ends; else the case WW>48 (D-AS-35)."""
@@ -435,11 +465,18 @@ class Engine:
                 "AND t.dialog_account_id = a.account_id AND t.module = 'autosup_1_0' AND t.status = 'expired' "
                 "AND t.created_at >= a.opened_at AND t.rule LIKE 'as1.%' "
                 "WHERE a.status = 'open' AND NOT a.debug AND NOT (a.fields ? 'stale')"):
-            appeal_id = int(row["id"])
-            await self.pool.execute("UPDATE as1_appeals SET fields = fields || '{\"stale\": true}' WHERE id = $1",
-                                    appeal_id)
-            await self.enter(appeal_id, "HANDOVER",
-                             note=f"ответ {row['rule']} не ушёл за {_span(self.mod.cfg().reply_ttl_s)} — устарел")
+            try:
+                async with self.locked(int(row["id"])) as fresh:
+                    if fresh is None or fresh["status"] != "open" or "stale" in fields_of(fresh):
+                        continue
+                    row = {**dict(fresh), "rule": row["rule"]}
+                    appeal_id = int(row["id"])
+                    await self.pool.execute(
+                        "UPDATE as1_appeals SET fields = fields || '{\"stale\": true}' WHERE id = $1", appeal_id)
+                    ttl = _span(self.mod.cfg().reply_ttl_s)
+                    await self.enter(appeal_id, "HANDOVER", note=f"ответ {row['rule']} не ушёл за {ttl} — устарел")
+            except TimeoutError:
+                log.warning("AS1: appeal #%s stale timeout", row["id"])
 
     async def stuck(self) -> None:
         """An open appeal waiting for nothing (no reply, timer or timeout ahead) longer than STUCK_S hangs: a card
@@ -448,24 +485,33 @@ class Engine:
         for row in await self.pool.fetch(
                 "SELECT * FROM as1_appeals WHERE status = 'open' AND reply_at IS NULL AND timer_at IS NULL "
                 "AND timeout_at IS NULL AND updated_at < now() - make_interval(secs => $1::float8)", STUCK_S):
-            appeal_id = int(row["id"])
-            stage = self.mod.directory.stages.get(row["stage"])
-            if stage is not None and stage.action == HOLD:
-                continue  # the hold waits for the kassa, not for a timer
-            n = int(fields_of(row).get("stuck_n", 0)) + 1
-            await self.pool.execute("UPDATE as1_appeals SET fields = fields || jsonb_build_object('stuck_n', $2::int), "
-                                    "updated_at = now() WHERE id = $1", appeal_id, n)
-            idle = (datetime.now(UTC) - row["updated_at"]).total_seconds()
-            last = n >= RETRIES or stage is None
-            await self.notify(appeal_id, f"обработка зависла, {n} из {RETRIES}", logcard.NOTICE,
-                              reason=f"{_span(idle)} без ожидания и без действия — "
-                              + ("передаю оператору" if last else "продолжаю"))
-            if last:
-                await self.enter(appeal_id, "HANDOVER", note=f"зависла стадия {row['stage']}")
-            elif stage is not None and stage.expect is not None:
-                await self.pool.execute("UPDATE as1_appeals SET reply_at = now() WHERE id = $1", appeal_id)
-            else:
-                await self.resume(appeal_id, "повтор после зависания")
+            try:
+                async with self.locked(int(row["id"])) as fresh:
+                    if fresh is None or fresh["status"] != "open" or any(
+                            fresh[k] is not None for k in ("reply_at", "timer_at", "timeout_at")):
+                        continue
+                    row = fresh
+                    appeal_id = int(row["id"])
+                    stage = self.mod.directory.stages.get(row["stage"])
+                    if stage is not None and stage.action == HOLD:
+                        continue  # the hold waits for the kassa, not for a timer
+                    n = int(fields_of(row).get("stuck_n", 0)) + 1
+                    await self.pool.execute("UPDATE as1_appeals SET fields = fields "
+                                            "|| jsonb_build_object('stuck_n', $2::int), updated_at = now() "
+                                            "WHERE id = $1", appeal_id, n)
+                    idle = (datetime.now(UTC) - row["updated_at"]).total_seconds()
+                    last = n >= RETRIES or stage is None
+                    await self.notify(appeal_id, f"обработка зависла, {n} из {RETRIES}", logcard.NOTICE,
+                                      reason=f"{_span(idle)} без ожидания и без действия — "
+                                      + ("передаю оператору" if last else "продолжаю"))
+                    if last:
+                        await self.enter(appeal_id, "HANDOVER", note=f"зависла стадия {row['stage']}")
+                    elif stage is not None and stage.expect is not None:
+                        await self.pool.execute("UPDATE as1_appeals SET reply_at = now() WHERE id = $1", appeal_id)
+                    else:
+                        await self.resume(appeal_id, "повтор после зависания")
+            except TimeoutError:
+                log.warning("AS1: appeal #%s stuck timeout", row["id"])
 
     def recheck(self, row: Any, texts: list[str]) -> str | None:
         """The player says the money of the order of the appeal has not come: recheck_dop / recheck_ww, else None."""
@@ -803,7 +849,14 @@ async def _find_deposit(e: Engine, row: Any, stage: Stage) -> str | None:
     cands = [d for d in await e.deposits(row, cfg.candidate_days) if AS_search.is_candidate(d, now, cfg.success_hours)]
     if not cands:
         return "not_found"
-    text = await _pdf_text(e, row, int(pdf["msg_id"]))
+    # The text of the PDF is read in the background, outside the lock of the dialog (TZ-06): not read yet - the stage
+    # is entered again in PDF_WAIT_S, nothing else changes.
+    text = e.mod.pdf.get(int(row["account_id"]), int(row["tg_id"]), int(pdf["msg_id"]))
+    if text is AS_locks.PENDING:
+        await e.pool.execute("UPDATE as1_appeals SET fields = fields || '{\"retry\": \"enter\"}', "
+                             "timer_at = now() + make_interval(secs => $2::float8), updated_at = now() WHERE id = $1",
+                             appeal_id, PDF_WAIT_S)
+        return None
     facts = AS_receipt.facts(text) if text else None
     hits = AS_receipt.match(facts, cands) if facts is not None and not facts.empty() else []
     if len(hits) == 1:
@@ -824,23 +877,6 @@ async def _found(e: Engine, appeal_id: int, d: AS_search.Deposit, by: str) -> st
     await e.journal(appeal_id, "deposit", None, d.deposit_id, by)
     await e.order_mark(await e.appeal(appeal_id), on=True)
     return "found"
-
-
-async def _pdf_text(e: Engine, row: Any, msg_id: int) -> str | None:
-    """The text of the PDF of the player (downloaded by the account of the dialog, PDFR); None: not read."""
-    from autocash.modules.pdf_reader import PDFR_reader
-
-    download = e.mod.svc.download
-    if download is None:
-        return None
-    try:
-        with tempfile.TemporaryDirectory(prefix="as1_receipt_") as folder:
-            path = await download(int(row["account_id"]), int(row["tg_id"]), msg_id,
-                                  str(Path(folder) / "receipt.pdf"), urgent=True)
-            return None if path is None else await PDFR_reader.to_text(path)
-    except Exception as exc:  # a receipt that cannot be read only means: no text
-        log.info("AS1: the PDF %s of %s is not read: %r", msg_id, row["tg_id"], exc)
-        return None
 
 
 async def _deposit_status(e: Engine, row: Any, stage: Stage) -> str | None:

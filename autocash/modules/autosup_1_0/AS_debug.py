@@ -13,6 +13,7 @@ Commands: /asd (on), /asd off, restart, info, ticket, manifest, trace, fast, as,
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -82,6 +83,7 @@ class Debug:
         self._lines: dict[int, list[str]] = {}  # appeal -> trace lines not sent yet
         self._dirty: set[int] = set()  # debug appeals changed since the last flush
         self._who: dict[int, tuple[int, int, bool]] = {}  # appeal -> (tester, account, debug)
+        self._flush_lock = asyncio.Lock()  # one flush at a time: the dialogs have locks of their own (TZ-06)
 
     @property
     def pool(self) -> Any:
@@ -150,6 +152,10 @@ class Debug:
 
     async def flush(self) -> None:
         """Send the trace lines gathered; refresh the tickets of the debug appeals that changed."""
+        async with self._flush_lock:
+            await self._flush()
+
+    async def _flush(self) -> None:
         dirty, self._dirty = self._dirty, set()
         for appeal_id in dirty:
             try:

@@ -174,7 +174,7 @@ async def start(msg: BotMessage, button: BotButton, parent: BotButton | None) ->
     if mod is None:
         await msg.send(msg.texts.unavailable, rule="bs.unavailable")
         return
-    async with mod.session() as engine:
+    async with mod.session(msg.user.tg_id, msg.bot_id) as engine:
         current = await AS_api.active_bot(msg.pool, msg.user.tg_id, msg.bot_id)
         if current is not None and current["status"] == "operator":
             await msg.send(msg.texts.appeal_exists, rule="bot.appeal.exists")
@@ -196,7 +196,7 @@ async def press(msg: BotMessage) -> bool:
     mod = AS_api.bound()
     if mod is None:
         return True
-    async with mod.session() as engine:
+    async with mod.session(msg.user.tg_id, msg.bot_id) as engine:
         row = await engine.appeal(appeal_id)
         if (row is None or int(row["tg_id"]) != msg.user.tg_id or row["origin"] != ORIGIN
                 or row["status"] != "open"):
@@ -233,7 +233,7 @@ async def operator(msg: BotMessage, appeal: Any) -> None:
     mod = AS_api.bound()
     if mod is None:
         return
-    async with mod.session() as engine:
+    async with mod.session(msg.user.tg_id, msg.bot_id) as engine:
         row = await engine.appeal(int(appeal["id"]))
         if row is not None and row["status"] == "open":
             await engine.enter(int(row["id"]), HANDOVER, note="кнопка «Позвать оператора»")
@@ -244,7 +244,7 @@ async def drop(msg: BotMessage, appeal: Any) -> None:
     mod = AS_api.bound()
     if mod is None:
         return
-    async with mod.session() as engine:
+    async with mod.session(msg.user.tg_id, msg.bot_id) as engine:
         row = await engine.appeal(int(appeal["id"]))
         if row is not None and row["status"] == "open":
             await engine.close(int(row["id"]), "menu")
@@ -255,5 +255,5 @@ async def take(msg: BotMessage, appeal: Any) -> None:
     mod = AS_api.bound()
     if mod is None:
         return
-    async with mod.session() as engine:
+    async with mod.session(msg.user.tg_id, msg.bot_id) as engine:
         await engine.take(int(appeal["id"]), msg.msg_id, msg.at, msg.text, msg.media_type, msg.file_name)

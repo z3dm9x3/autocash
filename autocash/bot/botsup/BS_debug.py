@@ -38,7 +38,7 @@ async def command(user: BotUser, bot_id: int, args: list[str], send: Send) -> No
     tg = user.tg_id
     debug = mod.debug
     key = f"bsd:{word}"
-    async with mod.session():
+    async with mod.session(tg, bot_id):
         st = debug.state(tg, bot_id)
         if word == "on":
             if st is None:
