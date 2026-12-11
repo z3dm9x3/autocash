@@ -28,7 +28,7 @@ from autocash.bot.BOT_config import BotButton, BotConfig
 from autocash.bot.BOT_router import BotMessage
 from autocash.core import logcard
 from autocash.core.outbox.OBX_tasks import OutboundDraft
-from autocash.modules.autosup import AS_accounts
+from autocash.core.pool import hours as AS_accounts
 from autocash.modules.autosup_1_0 import AS_api, AS_variants
 from autocash.modules.autosup_1_0.AS_engine import fields_of
 

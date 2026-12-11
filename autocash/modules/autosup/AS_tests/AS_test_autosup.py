@@ -12,7 +12,7 @@ import pytest
 from autocash.core.app import App
 from autocash.modules.autosup import AS_accounts
 from autocash.modules.autosup.AS_module import AutosupModule
-from autocash.modules.autosup.AW.AW_module import AwayModule, AWConfig
+from autocash.modules.autosup_1_0.AW.AW_module import AwayModule, AWConfig
 from autocash.modules.players import players_store
 from autocash.modules.players.players_module import PlayersModule
 from autocash.modules.role_manager.RM_module import RoleManagerModule

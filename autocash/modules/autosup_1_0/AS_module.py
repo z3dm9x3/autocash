@@ -25,8 +25,8 @@ from pydantic import BaseModel
 from autocash.core import logcard
 from autocash.core.outbox.OBX_internal import FAILED_PROTOCOL
 from autocash.core.outbox.OBX_tasks import OutboundDraft
+from autocash.core.pool import hours as AS_accounts
 from autocash.modules.api import Context, Event, Module, Services
-from autocash.modules.autosup import AS_accounts
 from autocash.modules.autosup_1_0 import AS_api, AS_debug, AS_directory, AS_drive, AS_locks, AS_receipt
 from autocash.modules.autosup_1_0.AS_engine import Engine
 from autocash.modules.role_manager.RM_module import SERVICE_USERS
@@ -55,7 +55,7 @@ class AS10Config(BaseModel):
     kpi_roles: list[str] = ["focus"]  # the groups of the KPI line (customer 2026-12-08: the group focus)
     kpi_text: str = "игроку {user} ({tg}) нужна помощь в обращении #{appeal} с кейсом {case}"
     kpi_unknown_text: str = "игроку {user} ({tg}) нужна помощь в обращении #{appeal} с неизвестным кейсом"
-    accounts_dir: str = "accounts"
+    accounts_dir: str = ""  # deprecated: pool.accounts_dir (TZ-13 part 1); set - wins
     # One-shot catch-up at start (customer 2026-12-08): the dialogs of `accounts` where the player wrote since this UTC
     # moment and the account has not answered after him are taken as if the messages came now. None - off.
     catchup_since: datetime | None = None
@@ -194,7 +194,8 @@ class Autosup10Module(Module):
         """None - the account works at `at` (account.yaml, as Autosup 0.5 and away read it); else the start of its
         next working hours. A broken file - the default hours."""
         try:
-            schedule, _ = AS_accounts.load(Path(self.cfg().accounts_dir), account_id)
+            schedule, _ = AS_accounts.load(AS_accounts.accounts_dir(self.svc.runtime(), self.cfg().accounts_dir),
+                                           account_id)
         except AS_accounts.ScheduleError:
             log.warning("AS1: account.yaml of %s is broken, the default hours", account_id)
             schedule = AS_accounts.DEFAULT

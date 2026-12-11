@@ -18,10 +18,10 @@ from typing import Any, ClassVar
 from pydantic import BaseModel
 
 from autocash.core.outbox.OBX_tasks import OutboundDraft
+from autocash.core.pool import hours as AS_accounts
+from autocash.core.pool.hours import Schedule, ScheduleError
 from autocash.core.pool.pool import ACCOUNT_ADDED
 from autocash.modules.api import Context, Event, Module, Services
-from autocash.modules.autosup import AS_accounts
-from autocash.modules.autosup.AS_accounts import Schedule, ScheduleError
 from autocash.modules.role_manager.RM_module import SERVICE_USERS
 
 log = logging.getLogger(__name__)
@@ -36,7 +36,7 @@ BOT_ROLES = ("bot", "kassa_bot")
 class AWConfig(BaseModel):
     # Out of the working hours of the account, once per non-working period (customer, 2026-11-27).
     away_text: str = "Здравствуйте! Сейчас нерабочее время. Мы ответим вам в рабочие часы."
-    # The folders of the accounts with account.yaml; None: the one of Autosup (`modules.autosup.config`).
+    # The folders of the accounts with account.yaml; None: `pool.accounts_dir` (TZ-13 part 1; the key is deprecated).
     accounts_dir: str | None = None
     # Accounts that never send the away reply (a test account brought into the pool, D-AW-2, 2026-12-08).
     skip_accounts: list[int] = []
@@ -44,6 +44,7 @@ class AWConfig(BaseModel):
 
 class AwayModule(Module):
     name: ClassVar[str] = NAME
+    migrations: ClassVar[Path | None] = Path(__file__).parent / "AW_migrations"  # as1_away (TZ-13 part 2.1)
     protocols: ClassVar[list[str]] = [ACCOUNT_ADDED]
     private_dialogs: ClassVar[bool] = True
     config_model: ClassVar[type[BaseModel] | None] = AWConfig
@@ -62,15 +63,9 @@ class AwayModule(Module):
         return AWConfig.model_validate(mod.config if mod is not None else {})
 
     def _dir(self) -> Path:
-        own = self.cfg().accounts_dir
-        if own:
-            return Path(own)
-        autosup = self.svc.runtime().config.modules.get("autosup")
-        return Path(str((autosup.config if autosup is not None else {}).get("accounts_dir") or "accounts"))
+        return AS_accounts.accounts_dir(self.svc.runtime(), self.cfg().accounts_dir)
 
     async def start(self) -> None:
-        if await self.svc.db.pool.fetchval("SELECT to_regclass('as_away') IS NULL"):
-            raise RuntimeError("AW needs the table as_away of Autosup: add `autosup` to `modules` of the configuration")
         for account_id in AS_accounts.account_ids(self._dir()):
             self._read(account_id)
 
@@ -126,8 +121,8 @@ class AwayModule(Module):
             return  # the dialog is in the debug mode of Autosup 1.0 (/asd): no away reply
         since = schedule.closed_since(at)
         first = await self.svc.db.pool.fetchval(
-            "INSERT INTO as_away (tg_id, account_id, sent_at) VALUES ($1, $2, $3) ON CONFLICT (tg_id, account_id) "
-            "DO UPDATE SET sent_at = EXCLUDED.sent_at WHERE as_away.sent_at < $4 RETURNING 1",
+            "INSERT INTO as1_away (tg_id, account_id, sent_at) VALUES ($1, $2, $3) ON CONFLICT (tg_id, account_id) "
+            "DO UPDATE SET sent_at = EXCLUDED.sent_at WHERE as1_away.sent_at < $4 RETURNING 1",
             tg_id, rec.account_id, at, since)
         if not first:
             return  # already answered in this non-working period

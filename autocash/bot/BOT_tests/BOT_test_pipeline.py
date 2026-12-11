@@ -11,8 +11,8 @@ from autocash.bot.BOT_config import BotTexts
 from autocash.bot.BOT_module import BotModule
 from autocash.core.app import App
 from autocash.core.storage.pg import Database
-from autocash.modules.autosup.AW.AW_module import AwayModule
 from autocash.modules.autosup_1_0.AS_module import Autosup10Module
+from autocash.modules.autosup_1_0.AW.AW_module import AwayModule
 from autocash.modules.players.players_module import PlayersModule
 from autocash.modules.role_manager.RM_ids import bare
 from autocash.modules.role_manager.RM_module import RoleManagerModule

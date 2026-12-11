@@ -33,10 +33,10 @@ from pydantic import BaseModel, Field
 
 from autocash.core.commands.rights import deny
 from autocash.core.outbox.OBX_tasks import OutboundDraft
+from autocash.core.pool import hours as AS_accounts
+from autocash.core.pool.hours import Schedule, ScheduleError
 from autocash.core.trace.codes import Reason, Status
 from autocash.modules.api import Context, Event, Module, Services
-from autocash.modules.autosup import AS_accounts
-from autocash.modules.autosup.AS_accounts import Schedule, ScheduleError
 
 log = logging.getLogger(__name__)
 
@@ -45,7 +45,7 @@ NAME = "endwork"
 COMMAND = "endwork"
 MSK = ZoneInfo("Europe/Moscow")
 ROLES = ("manager", "admin", "dev")  # who may run /endwork (customer 2026-12-03)
-OPERATOR_MODULES = ("autosup", "quickkast", "quickcast2")  # writes that answer the player
+OPERATOR_MODULES = ("autosup", "autosup_1_0", "quickkast", "quickcast2")  # writes that answer the player
 
 
 class Slot(BaseModel):
@@ -91,9 +91,7 @@ class EndworkModule(Module):
 
     # ---- the counts ----------------------------------------------------------------------------------
     def _schedule(self, account_id: int) -> Schedule:
-        own = self.cfg().accounts_dir
-        autosup = self.svc.runtime().config.modules.get("autosup")
-        folder = Path(own or str((autosup.config if autosup is not None else {}).get("accounts_dir") or "accounts"))
+        folder = AS_accounts.accounts_dir(self.svc.runtime(), self.cfg().accounts_dir)
         try:
             return AS_accounts.load(folder, account_id)[0]
         except ScheduleError:
@@ -129,6 +127,15 @@ class EndworkModule(Module):
             if not schedule.is_open(at):
                 out.night += 1
         out.unresolved = len(set(first) - pairs)
+        if await pool.fetchval("SELECT to_regclass('as1_appeals') IS NOT NULL"):
+            # The appeals of Autosup 1.0 (pool and bot), not of 0.5 (off since 07.12): a temporary source until TS
+            # keeps the appeals (TZ-13 part 2.2 -> part 3, ts_v_appeals). Debug appeals and «how to» do not count.
+            row = await pool.fetchrow(
+                "SELECT count(*) AS n, count(*) FILTER (WHERE fields ? 'deposit_id' OR fields ? 'ww_chat') AS found "
+                "FROM as1_appeals WHERE opened_at >= $1 AND opened_at < $2 AND NOT debug "
+                "AND category IN ('DOP', 'WW') AND coalesce(case_type, '') NOT LIKE 'HOW2%'", start, end)
+            out.orders, out.found = int(row["n"]), int(row["found"])
+            return out
         if await pool.fetchval("SELECT to_regclass('ts_appeals') IS NULL"):
             return out  # no ticket_system: no orders to count
         row = await pool.fetchrow(

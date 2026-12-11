@@ -34,9 +34,9 @@ from autocash.core.telegram.api import TelegramClient
 from autocash.core.telegram.telethon_client import TelethonClient
 from autocash.modules.api import Module
 from autocash.modules.autosup.AS_module import AutosupModule
-from autocash.modules.autosup.AW.AW_module import AwayModule
-from autocash.modules.autosup.EW.EW_module import EndworkModule
 from autocash.modules.autosup_1_0.AS_module import Autosup10Module
+from autocash.modules.autosup_1_0.AW.AW_module import AwayModule
+from autocash.modules.autosup_1_0.EW.EW_module import EndworkModule
 from autocash.modules.cashcard.CK_module import CashcardModule
 from autocash.modules.combinator.CB_module import CombinatorModule
 from autocash.modules.combinator.CBC.CBC_module import CBContentModule

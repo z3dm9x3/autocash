@@ -18,7 +18,7 @@ import pytest
 from autocash.core.app import App
 from autocash.modules.autosup import AS_accounts, AS_flow, AS_greet, AS_open
 from autocash.modules.autosup.AS_module import ASConfig, AutosupModule
-from autocash.modules.autosup.AW.AW_module import AwayModule, AWConfig
+from autocash.modules.autosup_1_0.AW.AW_module import AwayModule, AWConfig
 from autocash.modules.orders.orders_module import OrdersModule
 from autocash.modules.players import players_store
 from autocash.modules.players.players_module import PlayersModule

@@ -64,7 +64,7 @@ async def test_each_account_leads_its_own_appeal_of_the_player(app_factory: AppF
     """D-TS-15: the player writes to two accounts; Autosup is off on the first, on on the second - two appeals, and
     the second account handles its own at once, with no «Добрый день»."""
     from autocash.modules.autosup.AS_module import AutosupModule
-    from autocash.modules.autosup.AW.AW_module import AwayModule
+    from autocash.modules.autosup_1_0.AW.AW_module import AwayModule
     from autocash.modules.orders.orders_module import OrdersModule
     from autocash.modules.players import players_store
     from autocash.modules.players.players_module import PlayersModule

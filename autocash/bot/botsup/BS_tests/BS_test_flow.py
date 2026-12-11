@@ -13,8 +13,8 @@ from autocash.bot.BOT_module import BotModule
 from autocash.bot.botsup import BS_flow
 from autocash.core.app import App
 from autocash.core.storage.pg import Database
-from autocash.modules.autosup.AW.AW_module import AwayModule
 from autocash.modules.autosup_1_0.AS_module import Autosup10Module
+from autocash.modules.autosup_1_0.AW.AW_module import AwayModule
 from autocash.modules.orders.orders_module import OrdersModule
 from autocash.modules.players import players_store
 from autocash.modules.players.players_module import PlayersModule

@@ -7,8 +7,7 @@ from typing import Any
 
 import pytest
 
-from autocash.modules.autosup.AS_module import AutosupModule
-from autocash.modules.autosup.EW.EW_module import EndworkModule, _diff
+from autocash.modules.autosup_1_0.EW.EW_module import EndworkModule, _diff
 from autocash.modules.players.players_module import PlayersModule
 from autocash.modules.role_manager.RM_module import RoleManagerModule
 from tests.conftest import ACCOUNT, LOGS, AppFactory
@@ -23,9 +22,8 @@ def cfg(config: dict[str, Any], tmp_path: Path) -> dict[str, Any]:
     folder = tmp_path / "accounts" / f"acc_{ACCOUNT} test"
     folder.mkdir(parents=True)
     (folder / "account.yaml").write_text('work_hours: "00:00-24:00"\n', encoding="utf-8")
-    config["modules"] = {"role_manager": {}, "players": {},
-                         "autosup": {"config": {"accounts_dir": str(tmp_path / "accounts")}},
-                         "endwork": {"config": {"reports": []}}}
+    config["modules"] = {"role_manager": {}, "players": {}, "endwork": {"config": {"reports": []}}}
+    config.setdefault("pool", {})["accounts_dir"] = str(tmp_path / "accounts")
     return config
 
 
@@ -34,7 +32,7 @@ async def test_endwork_counts_the_answered_and_the_unanswered_chats(app_factory:
     for player in (PLAYER1, PLAYER2):
         fake.add_chat(player, "private", f"player {player}", members=(ACCOUNT,))
     rm = RoleManagerModule({MANAGER: "manager", USER1: "user"})
-    app = await started(app_factory(cfg=cfg, modules=[rm, PlayersModule(), AutosupModule(), EndworkModule()]))
+    app = await started(app_factory(cfg=cfg, modules=[rm, PlayersModule(), EndworkModule()]))
     fake.post(PLAYER1, PLAYER1, "где мой вывод")
     fake.post(PLAYER1, ACCOUNT, "Сейчас посмотрю")  # the operator answers
     fake.post(PLAYER2, PLAYER2, "здравствуйте")  # nobody answers

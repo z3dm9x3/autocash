@@ -16,7 +16,7 @@ from autocash.modules.api import Context, Event, Module
 from autocash.modules.role_manager.RM_module import RoleManagerModule
 from tests.conftest import ACCOUNT, AppFactory
 from tests.fake_telegram.server import FakeMessage, FakeTelegram
-from tests.helpers import started
+from tests.helpers import started, wait_for
 
 ADMIN = 8001
 NEW = 9101  # writes for the first time ever
@@ -74,6 +74,8 @@ async def test_new_person_is_registered_without_protocols(app_factory: AppFactor
     await app.idle()
     await app.protocols.run_pending()
     assert recorder.calls == [] and await runs(app) == []
+    await wait_for(lambda: app.db.pool.fetchval("SELECT count(*) = 2 FROM rm_users WHERE tg_id = ANY($1)",
+                                                [NEW, OLD]), what="both registered")
     rows = await app.db.pool.fetch("SELECT tg_id, role, source, had_dm FROM rm_users WHERE tg_id = ANY($1) "
                                    "ORDER BY tg_id", [NEW, OLD])
     assert [dict(r) for r in rows] == [{"tg_id": t, "role": "user", "source": "dm", "had_dm": True}

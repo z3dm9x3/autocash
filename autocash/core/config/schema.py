@@ -180,6 +180,8 @@ class AntifloodCfg(Strict):
 class PoolCfg(Strict):
     # Directory with encrypted session files; a file appearing or vanishing adds / removes an account.
     sessions_dir: str | None = None
+    # The folders of the accounts with account.yaml - their working hours (core/pool/hours.py, TZ-13 part 1).
+    accounts_dir: str = "accounts"
     scan_interval_s: float = 2.0
     api_concurrency: int = Field(default=1, ge=1, le=2)  # FT-10.1
     # Active API calls per second by account kind. Telegram publishes no limits for user
