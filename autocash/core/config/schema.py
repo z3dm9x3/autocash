@@ -128,6 +128,10 @@ class BufferCfg(Strict):
     hard_limit_mb: int = 1024
     # Sources with priority <= this value are still accepted at the hard limit (FT-4.6).
     top_priority: int = 1
+    # The health of the buffer thread (TZ-07, D-BUF-1): a ping this often, an answer within the timeout; two failures
+    # in a row -> an alarm and the exit of the process with code 3 (the watchdog / systemd starts it again).
+    health_interval_s: float = 10.0
+    health_timeout_s: float = 5.0
 
 
 class UploaderCfg(Strict):

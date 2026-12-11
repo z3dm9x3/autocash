@@ -219,3 +219,22 @@ async def test_the_card_of_the_order_takes_the_appeal_back_from_the_operator(
     await wait_for(lambda: said(fake, PLAYER, FACT), timeout=30, what="the factage by the card")
     rows = await appeals(app)
     assert rows[0]["id"] == first and rows[0]["close_reason"] == "card" and rows[-1]["case_type"] == "DOP<30"
+
+
+async def test_outbox_failed_message_of_an_appeal_goes_to_the_operator(
+        app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any]) -> None:
+    """TZ-09: a message of the appeal the Outbox could not send at all (outbox.failed) - the operator takes it."""
+    app, mod = await as1_app(app_factory, fake, cfg)
+    fake.post(PLAYER, PLAYER, "Здравствуйте, депозит не пришёл")
+    await wait_for(lambda: app.db.pool.fetchval("SELECT 1 FROM as1_appeals WHERE tg_id = $1", PLAYER), timeout=30,
+                   what="the appeal")
+    appeal = await app.db.pool.fetchval("SELECT id FROM as1_appeals WHERE tg_id = $1", PLAYER)
+    data = {"dedup_key": f"as1:{appeal}:GREET:1", "reason": "INTERNAL_ERROR", "rule": "as1.GREET"}
+    await mod.on_protocol("outbox.failed", 777, data)
+    assert await app.db.pool.fetchval("SELECT status FROM as1_appeals WHERE id = $1", appeal) == "operator"
+    journal = await app.db.pool.fetchval("SELECT count(*) FROM as1_journal WHERE appeal_id = $1 AND field = 'outbox'",
+                                         appeal)
+    await mod.on_protocol("outbox.failed", 777, data)  # again: the appeal is with the operator already
+    assert await app.db.pool.fetchval("SELECT count(*) FROM as1_journal WHERE appeal_id = $1 AND field = 'outbox'",
+                                      appeal) == journal == 1
+    await mod.on_protocol("outbox.failed", 778, {"dedup_key": "cashcard:x"})  # not an appeal: nothing

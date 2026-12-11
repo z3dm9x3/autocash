@@ -50,16 +50,18 @@ import asyncpg
 from autocash.core import crashpoints, logcard
 from autocash.core.config.loader import ConfigStore
 from autocash.core.gateway.gateway import OwnMessages
-from autocash.core.outbox import OBX_bufferbox
+from autocash.core.outbox import OBX_bufferbox, OBX_internal
 from autocash.core.outbox.OBX_antiflood import Antiflood
 from autocash.core.outbox.OBX_express import Express
 from autocash.core.outbox.OBX_fuse import Fuse
+from autocash.core.outbox.OBX_internal import FAILED_PROTOCOL
 from autocash.core.outbox.OBX_router import Decision, choose, choose_reader
 from autocash.core.outbox.OBX_tasks import OutboundDraft, insert_outbound, next_step
 from autocash.core.pool.limiter import CLIENT_REPLY, COMMAND_REPLY, NOTIFY
 from autocash.core.pool.pool import Account, AccountPool
 from autocash.core.pool.scheduler import SEND, Scheduler
 from autocash.core.pool.state import BLOCKED, CHAT_GONE, WAIT_REASON, WRITE_FORBIDDEN, AccountState
+from autocash.core.protocols import emit
 from autocash.core.storage.pg import Database, is_connection_error
 from autocash.core.storage.writer import BatchWriter
 from autocash.core.telegram.api import CLEAR_REACTION, FloodWait, RandomIdDuplicate, TelegramError
@@ -164,6 +166,9 @@ class _Task:
     relay_task: int | None = None  # a forward through bufferbox (D-OBX-10): its relay task
     relay_for: int | None = None  # a relay task: the forward it serves
     relay_msg: int | None = None  # the copy in bufferbox is made: the forward takes it
+    counted: bool = False  # this attempt is already counted in outbound_tasks.attempts (the send started)
+    attempts: int = 0
+    simplified: list[str] | None = None  # sent without these optional parts (TZ-09)
 
 
 class Outbox:
@@ -193,6 +198,9 @@ class Outbox:
         self._started = False
         # Final failures go to the group logs (set by the App), throttled; never about the logs themselves.
         self.on_failure: Callable[..., None] | None = None
+        # The error journal (TZ-00) and the wake of the protocol dispatcher (outbox.failed, TZ-09); set by the App.
+        self.on_error: Callable[..., str] | None = None
+        self.wake_protocols: Callable[[], None] = lambda: None
         self._failure_last = 0.0
         self._failure_count = 0
         self.delivered = 0
@@ -379,10 +387,10 @@ class Outbox:
                 if is_connection_error(exc):
                     self._db.mark_down(exc)
                     await self._db.wait_available()
+                    self.enqueue([task_id])
                 else:
-                    log.exception("output: routing of task %s failed", task_id)
-                    await asyncio.sleep(1.0)
-                self.enqueue([task_id])
+                    # Our own error (TZ-09): an attempt with a pause; the router takes the next task at once.
+                    await self._internal_safe(task_id, exc, routing=True)
             finally:
                 self._routing -= 1
 
@@ -642,10 +650,10 @@ class Outbox:
                 if is_connection_error(exc):
                     self._db.mark_down(exc)
                     await self._db.wait_available()
+                    self._release(task)
                 else:
-                    log.exception("output: task %s failed", task_id)
-                    await asyncio.sleep(1.0)
-                self._release(task)
+                    self._release(task)
+                    await self._internal_safe(task_id, exc, routing=False)
             finally:
                 task.sending = False
                 self._sending -= 1
@@ -681,15 +689,26 @@ class Outbox:
 
     async def _finish(self, task: _Task, stage: str | None, status: Status, reason: str | None,
                       msg_id: int | None = None, attempt: tuple[Any, ...] | None = None,
-                      follow: list[OutboundDraft] | None = None) -> None:
+                      follow: list[OutboundDraft] | None = None, failed_protocol: bool = False) -> None:
         waited, task.waited_ms = task.waited_ms, 0
 
         relayed: list[int] = []
+        emitted: list[bool] = []
 
         async def fn(conn: asyncpg.Connection) -> list[int]:
-            await conn.execute(_FINISH, task.id, stage, str(status), reason, msg_id, waited)
+            done = await conn.fetchval(_FINISH + " RETURNING module", task.id, stage, str(status), reason, msg_id,
+                                       waited) if failed_protocol else None
+            if not failed_protocol:
+                await conn.execute(_FINISH, task.id, stage, str(status), reason, msg_id, waited)
             if attempt is not None:
                 await conn.execute(_ATTEMPT, *attempt)
+            if failed_protocol and done is not None:
+                # The owner module hears of it once, in the transaction of the final status (TZ-09).
+                info = await conn.fetchrow("SELECT chat_id, action, rule, dedup_key FROM outbound_tasks WHERE id = $1",
+                                           task.id)
+                emitted.append(await emit(conn, FAILED_PROTOCOL, task.id, {
+                    "_to": done, "module": done, "chat_id": info["chat_id"], "action": info["action"],
+                    "rule": info["rule"], "dedup_key": info["dedup_key"], "reason": reason}))
             if task.relay_for is not None and status == Status.DELIVERED and msg_id is not None:
                 # The copy is in bufferbox: the forward takes it (D-OBX-10).
                 forward = await conn.fetchval(_RELAYED, task.id, task.chat_id, msg_id)
@@ -715,6 +734,11 @@ class Outbox:
 
         follow_ids = await self._writer.submit_sync(fn)
         self._forget(task)
+        if any(emitted):
+            self.wake_protocols()
+        if status == Status.DELIVERED and task.simplified is not None and self.on_error is not None:
+            self.on_error("outbox_simplified", "outbox", task_id=task.id, chat_id=task.chat_id,
+                          details=f"убрано: {', '.join(task.simplified) or 'нечего'}")
         if follow_ids:
             self.enqueue(follow_ids)
         if relayed:
@@ -751,10 +775,11 @@ class Outbox:
 
     async def _send(self, acc: Account, task: _Task) -> None:
         cfg = self._store.current.config.outbox
+        task.counted = False
         row = await self._db.pool.fetchrow(
             "SELECT text, random_id, reply_to, finished_at, pin_msg_id, pin_after_send, target_msg_id, "
             "delete_after_s, fwd_chat_id, fwd_msg_id, chain, entities, media_chat_id, media_msg_id, "
-            "file_name, file_text, file_path, markup, relay_chat, relay_msg, relay_reacted, read_after, "
+            "file_name, file_text, file_path, markup, relay_chat, relay_msg, relay_reacted, read_after, simplified, "
             "(expires_at IS NOT NULL AND expires_at < now()) AS expired FROM outbound_tasks "
             "WHERE id = $1", task.id,
         )
@@ -767,10 +792,17 @@ class Outbox:
             return
         account, client, chat_id = acc.account_id, acc.client, task.chat_id
         timeout_s = cfg.confirm_timeout_s
+        if row["simplified"]:
+            # A send that failed in our own code goes without its optional parts (TZ-09, D-OBX-15).
+            task.simplified = OBX_internal.dropped(row)
+            row = {**dict(row), "entities": None, "markup": None, "media_chat_id": None, "media_msg_id": None,
+                   "file_name": None, "file_text": None, "file_path": None, "reply_to": None,
+                   "pin_after_send": False, "chain": None}
         attempts = await self._write(_SENDING, task.id, account)
         if attempts is None:
             self._forget(task)
             return
+        task.counted, task.attempts = True, int(attempts)
         crashpoints.hit("output_before_send")
         if task.action == "pin":
             await self._pin(acc, task, int(row["pin_msg_id"]), attempts, cfg)
@@ -1102,3 +1134,65 @@ class Outbox:
         await self._write(_ATTEMPT, *attempt)
         task.wait_reason = None
         await self._park(task, code, time.time() + delay, retry=True)
+
+    # ---- internal errors (TZ-09, D-OBX-15) --------------------------------------------------------------------
+    async def _internal_safe(self, task_id: int, exc: Exception, *, routing: bool) -> None:
+        try:
+            await self._internal(task_id, exc, routing=routing)
+        except asyncio.CancelledError:
+            raise
+        except Exception as again:
+            if is_connection_error(again):
+                self._db.mark_down(again)
+                await self._db.wait_available()
+            else:
+                log.exception("output: the internal error of task %s could not be handled", task_id)
+            loop = asyncio.get_running_loop()
+            loop.call_later(self._store.current.config.outbox.retry_base_s, self.enqueue, [task_id])
+
+    async def _internal(self, task_id: int, exc: Exception, *, routing: bool) -> None:
+        """Our own error while routing / sending a task: an attempt within `max_attempts` with a growing pause. A
+        send / edit is simplified once; nothing to simplify, the simplified one failed or no attempts left - the end
+        `not_delivered / INTERNAL_ERROR` and `outbox.failed` to the owner module."""
+        cfg = self._store.current.config.outbox
+        code = OBX_internal.code(exc)
+        task = self._tasks.get(task_id)
+        counted = task is not None and task.counted and not routing
+        if task is not None:
+            task.counted = False
+        attempts = task.attempts if counted and task is not None else await self._write(
+            "UPDATE outbound_tasks SET attempts = attempts + 1 WHERE id = $1 AND finished_at IS NULL "
+            "RETURNING attempts", task_id)
+        if attempts is None:
+            if task is not None:
+                self._forget(task)
+            return
+        attempts = int(attempts)
+        row = await self._db.pool.fetchrow(
+            "SELECT module, chat_id, action, text, entities, markup, media_chat_id, file_name, file_path, reply_to, "
+            "pin_after_send, chain, simplified, account_id FROM outbound_tasks WHERE id = $1", task_id)
+        if row is None:
+            return
+        where = "маршрутизация" if routing else "отправка"
+        if self.on_error is not None:
+            self.on_error("outbox_internal", "outbox", exc=exc, module=row["module"], chat_id=row["chat_id"],
+                          task_id=task_id, details=f"попытка {attempts} из {cfg.max_attempts}, {where}, "
+                                                   f"действие {row['action']}")
+        final = attempts >= cfg.max_attempts
+        if not final and not routing:
+            if row["simplified"] or not OBX_internal.can_simplify(row["action"], row):
+                final = True  # nothing to simplify, or the simplified attempt failed too
+            else:
+                await self._write("UPDATE outbound_tasks SET simplified = true WHERE id = $1", task_id)
+        account = row["account_id"]
+        if task is None:
+            task = _Task(task_id, 5, int(row["chat_id"]), None, None, action=row["action"])
+            self._tasks[task_id] = task
+        if final:
+            await self._finish(task, None, Status.NOT_DELIVERED, OBX_internal.INTERNAL_ERROR,
+                               attempt=(task_id, account, "error", code), failed_protocol=True)
+            self.failed += 1
+            return
+        await self._write(_ATTEMPT, task_id, account, "error", code)
+        task.wait_reason = None
+        await self._park(task, code, time.time() + OBX_internal.pause(cfg.retry_base_s, attempts), retry=True)

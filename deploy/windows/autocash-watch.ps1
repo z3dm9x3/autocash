@@ -1,17 +1,18 @@
 # The watchdog of Autocash on a Windows dev machine: PostgreSQL of Autocash and the process of Autocash itself.
 #
 #   .\deploy\windows\autocash-watch.ps1            # one check: starts what is not running
-#   .\deploy\windows\autocash-watch.ps1 -Install   # the task "Autocash watchdog": at logon and every 10 minutes
+#   .\deploy\windows\autocash-watch.ps1 -Install   # the task "Autocash watchdog": at logon and every minute (TZ-07)
 #   .\deploy\windows\autocash-watch.ps1 -Uninstall
 #
 # It starts Autocash only when no process `autocash.cli.run` exists (a running one is never touched, so a
 # restart by hand is not fought). A start rotates data\run.log to run.<time>.log. The secrets are read from
 # "secrets\AutoCash Secrets\pg.env" and given to the new process through its environment only; they are never
-# printed or logged. The log of this script: data\watch.log (kept short).
+# printed or logged. The log of this script: data\watch.log (kept short): only actions are written, not every check,
+# and run.log is rotated only right before a start. Autocash ends with code 3 when its buffer thread is dead (TZ-07).
 param(
     [switch]$Install,
     [switch]$Uninstall,
-    [int]$EveryMinutes = 10,
+    [int]$EveryMinutes = 1,
     [string]$SecretsDir = (Join-Path (Split-Path $PSScriptRoot -Parent | Split-Path -Parent | Split-Path -Parent) "secrets\AutoCash Secrets")
 )
 $ErrorActionPreference = "Stop"

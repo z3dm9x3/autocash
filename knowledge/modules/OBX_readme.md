@@ -139,3 +139,18 @@
 | `OBX_bufferbox.py` | пересылка через bufferbox: выбор группы и второго аккаунта, проверка для модулей |
 
 Миграции: `autocash/core/storage/migrations/003_tasks.sql`, `011_outbox.sql`, `013_outbox_delete.sql`, `015_outbox_chain.sql`, `016_outbox_react.sql`, `017_outbox_media.sql`, `019_outbox_bufferbox.sql` (`relay_*`). Тест bufferbox — `tests/acceptance/test_outbox_bufferbox.py`. Тесты: `tests/unit/test_outbox_rules.py`, `tests/acceptance/test_hard_reset.py`, `test_pool_failures.py` и другие.
+
+## Внутренние ошибки (ТЗ-09, D-OBX-15)
+
+Исключение нашего кода (не ошибка Telegram и не связи) при маршрутизации или отправке задачи — **попытка** в общем
+лимите `max_attempts` с паузой `retry_base_s · 2^(n−1)`; маршрутизатор сразу берёт следующую задачу, повтора раз в
+секунду нет. Каждая ошибка — запись `outbox_internal` в журнал `errors` (задача, модуль, попытка, трейсбек).
+
+- `send` / `edit` с текстом: после первой ошибки отправки задача помечается `simplified` и следующая попытка идёт без
+  необязательных частей — форматирование, кнопки, медиа / файл, ответ на сообщение, закрепление, цепочка. Успех —
+  `delivered` и запись `outbox_simplified` («убрано: …»).
+- Нечего упрощать (`pin`, `react`, `delete`, `read`, `invite`, `click`, `forward`, только медиа), упрощённая попытка тоже
+  упала или исчерпан `max_attempts` → `not_delivered / INTERNAL_ERROR` (код попытки — `INTERNAL:<Класс>`), карточка
+  «Сообщение не доставлено» (как у других отказов) и протокол **`outbox.failed`** модулю-владельцу задачи в той же
+  транзакции (данные: `module`, `chat_id`, `action`, `rule`, `dedup_key`, `reason`; получает только владелец — ключ
+  `_to`). Подписаны: AS 1.0 (обращение → оператору), Cashcard (карточка / табло «не опубликована» → перевыпуск).

@@ -28,6 +28,7 @@ from autocash.core import logcard
 from autocash.core.alerts import as_card
 from autocash.core.commands.rights import deny
 from autocash.core.directory import MANAGERS, STAFF
+from autocash.core.outbox.OBX_internal import FAILED_PROTOCOL
 from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.core.telegram.api import RawEvent
 from autocash.core.trace.codes import Reason, Status
@@ -83,6 +84,8 @@ class CKConfig(BaseModel):
     topay_priority: int = 8
 
 
+REISSUE_MAX = 3  # a card not published (outbox.failed) is sent again at most this many times (TZ-09)
+
 class CashcardModule(Module):
     name: ClassVar[str] = NAME
     subscriptions: ClassVar[list[str]] = [MESSAGE_TYPE, f"command.{COMMAND}"]
@@ -91,6 +94,8 @@ class CashcardModule(Module):
     migrations: ClassVar[Path | None] = Path(__file__).parent / "CK_migrations"
     periodic_s: ClassVar[float | None] = 3.0
     reaction_path: ClassVar[bool] = True  # 👀 on a request card -> sup (D-CK-6/7); 🕊 on a failcheck card (D-CK-9)
+    # A card / board the Outbox could not send at all (TZ-09): «не опубликована», reissued at the next update.
+    protocols: ClassVar[list[str]] = [FAILED_PROTOCOL]
 
     def __init__(self) -> None:
         self._lock = asyncio.Lock()
@@ -151,6 +156,41 @@ class CashcardModule(Module):
                 "SELECT id FROM outbound_tasks WHERE dedup_key = $1", draft.dedup_key)
             return found
         return task
+
+    async def on_protocol(self, protocol: str, subject: int, data: dict[str, Any]) -> None:
+        """`outbox.failed` of a task of this module (TZ-09, D-OBX-15): the card / board is marked «not published»
+        (`ck_journal`, event `not_published`) and reissued at the next update - at most REISSUE_MAX times for a
+        card, so a card that always breaks the Outbox does not loop. Idempotent: the task id must still be the one
+        the card / board waits for."""
+        if protocol != FAILED_PROTOCOL:
+            return
+        pool = self.svc.db.pool
+        note = f"task {subject}: {data.get('reason')} ({data.get('rule')})"
+        card = await pool.fetchrow("SELECT id, card_msg_id, card_task, edit_task FROM ck_cards "
+                                   "WHERE card_task = $1 OR edit_task = $1", subject)
+        if card is not None:
+            tries = await pool.fetchval(
+                "SELECT count(*) FROM ck_journal WHERE card_id = $1 AND event = 'not_published'", card["id"])
+            await self._journal(int(card["id"]), None, "not_published", note)
+            if tries >= REISSUE_MAX:
+                return
+            if card["card_task"] == subject and card["card_msg_id"] is None:
+                await pool.execute("UPDATE ck_cards SET card_task = NULL, plain = NULL, edits = edits + 1 "
+                                   "WHERE id = $1 AND card_task = $2", card["id"], subject)
+            else:
+                await pool.execute("UPDATE ck_cards SET edit_task = NULL, plain = NULL "
+                                   "WHERE id = $1 AND edit_task = $2", card["id"], subject)
+            self._board_wait = True
+            return
+        board = await pool.fetchrow("SELECT id, msg_id FROM ck_boards WHERE task_id = $1", subject)
+        if board is not None:
+            await self._journal(None, int(board["id"]), "not_published", note)
+            if board["msg_id"] is None:
+                await pool.execute("UPDATE ck_boards SET task_id = NULL, attempt = attempt + 1, plain = NULL "
+                                   "WHERE id = $1 AND task_id = $2", board["id"], subject)
+            else:
+                await pool.execute("UPDATE ck_boards SET plain = NULL WHERE id = $1", board["id"])
+            self._board_wait = True
 
     async def _journal(self, card_id: int | None, board_id: int | None, event: str, note: str = "") -> None:
         await self.svc.db.pool.execute(

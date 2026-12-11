@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -21,6 +22,7 @@ from typing import Any, ClassVar
 from pydantic import BaseModel
 
 from autocash.core import logcard
+from autocash.core.outbox.OBX_internal import FAILED_PROTOCOL
 from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.modules.api import Context, Event, Module, Services
 from autocash.modules.autosup import AS_accounts
@@ -74,6 +76,8 @@ class Autosup10Module(Module):
     config_model: ClassVar[type[BaseModel] | None] = AS10Config
     migrations: ClassVar[Path | None] = Path(__file__).parent / "AS_migrations"
     periodic_s: ClassVar[float | None] = 1.0
+    # A message to the player that the Outbox could not send at all (TZ-09): the appeal goes to the operator.
+    protocols: ClassVar[list[str]] = [FAILED_PROTOCOL]
     commands: ClassVar[list[str]] = list(AS_debug.COMMANDS)  # /asd - the debug mode, in private dialogs (D-AS-30)
 
     def __init__(self) -> None:
@@ -139,6 +143,28 @@ class Autosup10Module(Module):
         async with self._lock:
             try:
                 yield self.engine
+            finally:
+                await self.debug.flush()
+
+    async def on_protocol(self, protocol: str, subject: int, data: dict[str, Any]) -> None:
+        """`outbox.failed` of a task of this module (TZ-09, D-OBX-15): a message of an appeal (`as1:<appeal>:…`) was
+        not delivered (INTERNAL_ERROR) - the appeal goes to the operator, as after the 3rd failure of a stage (D-AS-31).
+        Idempotent: an appeal already with the operator or closed is left as it is."""
+        if protocol != FAILED_PROTOCOL:
+            return
+        m = re.match(r"as1:(\d+):", str(data.get("dedup_key") or ""))
+        if m is None:
+            return
+        appeal_id = int(m.group(1))
+        async with self._lock:
+            try:
+                row = await self.engine.appeal(appeal_id)
+                if row is None or row["status"] in ("closed", "operator"):
+                    return
+                await self.engine.journal(appeal_id, "outbox", None, "failed",
+                                          f"задача {subject}: {data.get('reason')} ({data.get('rule')})")
+                await self.engine.enter(appeal_id, "HANDOVER",
+                                        note=f"сообщение игроку не доставлено: {data.get('reason')}")
             finally:
                 await self.debug.flush()
 

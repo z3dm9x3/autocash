@@ -92,6 +92,7 @@ class SqliteBuffer:
         self.urgent_event = asyncio.Event()
         self.on_level: Callable[[str, int, int], None] | None = None  # (level, size of the files, events waiting)
         self.pending_seen = 0  # events waiting for the upload at the last check of the level
+        self.last_pending = 0  # events waiting for the upload at the last `stats`
 
     async def start(self) -> None:
         self._loop = asyncio.get_running_loop()
@@ -144,6 +145,13 @@ class SqliteBuffer:
 
     def stats(self) -> asyncio.Future[dict[str, Any]]:
         return self._submit("stats", None)
+
+    def ping(self) -> asyncio.Future[None]:
+        """A light operation through the queue of the thread: answered - the thread is alive and not stuck (TZ-07)."""
+        return self._submit("ping", None)
+
+    def alive(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
 
     # ---- buffer thread ------------------------------------------------------------------
     def _open(self) -> sqlite3.Connection:
@@ -215,7 +223,18 @@ class SqliteBuffer:
                         self._ops.put(None)
                         break
                     batch.append(nxt)
-                self._process(conn, batch)
+                try:
+                    self._process(conn, batch)
+                except Exception as exc:
+                    # Nothing may end the thread (TZ-07): the callers of the batch get the error, the thread goes on.
+                    log.exception("sqlite buffer: a batch of %d operations failed", len(batch))
+                    try:
+                        if conn.in_transaction:
+                            conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                    for failed in batch:
+                        self._resolve(failed.fut, exc=exc)
         finally:
             conn.close()
 
@@ -266,7 +285,11 @@ class SqliteBuffer:
                 self._loop.call_soon_threadsafe(self.on_level, level, size, pending)
 
     def _append(self, conn: sqlite3.Connection, ops: list[_Op]) -> None:
-        self._update_level(conn)
+        try:
+            self._update_level(conn)
+        except Exception:
+            # The level stays as it was; the intake goes on (TZ-07).
+            log.warning("sqlite buffer: the check of the level failed", exc_info=True)
         now = time.time()
         results: list[int] = []  # 1 stored, 0 duplicate, -1 rejected by the disk limit
         urgent = False
@@ -317,6 +340,8 @@ class SqliteBuffer:
             conn.executemany("UPDATE events SET uploaded_at=? WHERE seq=?", [(now, s) for s in op.arg])
             conn.execute("COMMIT")
             return None
+        if op.kind == "ping":
+            return None
         if op.kind == "reject":
             seqs, reason = op.arg
             now = time.time()
@@ -341,6 +366,7 @@ class SqliteBuffer:
                 "SELECT count(*) FILTER (WHERE uploaded_at IS NULL), count(*), "
                 "min(buffered_at) FILTER (WHERE uploaded_at IS NULL) FROM events"
             ).fetchone()
+            self.last_pending = int(pending)  # the last known backlog: the alarm of a dead thread shows it (TZ-07)
             waiting = conn.execute(
                 "SELECT wait_reason, count(*) FROM events WHERE uploaded_at IS NULL AND wait_reason IS NOT NULL "
                 "GROUP BY wait_reason"

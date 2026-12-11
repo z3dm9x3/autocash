@@ -91,8 +91,11 @@ class Protocols:
         protocol, subject = row["protocol"], int(row["subject"])
         data = json.loads(row["data"]) if isinstance(row["data"], str) else dict(row["data"])
         done = list(row["done_modules"])
+        target = data.get("_to")  # a run for one module only (outbox.failed: the owner of the task, TZ-09)
         for module in self._modules():
             if protocol not in module.protocols or module.name in done or not self._enabled(module.name):
+                continue
+            if target is not None and module.name != target:
                 continue
             try:
                 await asyncio.wait_for(module.on_protocol(protocol, subject, data), module.timeout_s)

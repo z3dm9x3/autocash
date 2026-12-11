@@ -133,6 +133,14 @@ class ErrorJournal:
                             on_error=lambda e: self._rejected(rid, e))
         return rid
 
+    def record_file(self, kind: str, source: str, **kwargs: Any) -> str:
+        """The record straight to the file, synchronously: before the process ends (TZ-07, buffer_restart)."""
+        closed, self._closed = self._closed, True
+        try:
+            return self.record(kind, source, **kwargs)
+        finally:
+            self._closed = closed
+
     def _confirmed(self, rid: str) -> None:
         self._unconfirmed.pop(rid, None)
 

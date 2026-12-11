@@ -325,3 +325,28 @@ async def test_refail_puts_hearts_on_the_failchecks_of_the_history_without_a_dov
     fake.post(FAILCHECK, DEV, "/ck refail go")
     await wait_for(lambda: bool(fake.reactions), timeout=30, what="the heart")
     assert fake.reactions == [(ACCOUNT, DOP, cards[7102].id_for(ACCOUNT), "💔")]
+
+
+async def test_outbox_failed_card_is_reissued_board_republished(app_factory: AppFactory, fake: FakeTelegram,
+                                                                config: dict[str, Any]) -> None:
+    """TZ-09: a card / board the Outbox could not send (outbox.failed) is «not published» and goes again."""
+    app = await ck_app(app_factory, fake, config)
+    ck = next(m for m in app.modules if isinstance(m, CashcardModule))
+    pool = app.db.pool
+    card = await pool.fetchval(
+        "INSERT INTO ck_cards (chat_id, role, src_msg_id, card_task, plain) VALUES ($1, 'sup', 1, 9001, 'x') "
+        "RETURNING id", SUP)
+    board = await pool.fetchval("INSERT INTO ck_boards (chat_id, day, slot, task_id, plain) "
+                                "VALUES ($1, current_date - 30, 0, 9002, 'x') RETURNING id", SUP)
+    data = {"reason": "INTERNAL_ERROR", "rule": "ck.card"}
+    await ck.on_protocol("outbox.failed", 9001, data)
+    await ck.on_protocol("outbox.failed", 9002, data)
+    row = await pool.fetchrow("SELECT card_task, plain, edits FROM ck_cards WHERE id = $1", card)
+    assert (row["card_task"], row["plain"], row["edits"]) == (None, None, 1)
+    row = await pool.fetchrow("SELECT task_id, plain, attempt FROM ck_boards WHERE id = $1", board)
+    assert (row["task_id"], row["plain"], row["attempt"]) == (None, None, 1)
+    events = await pool.fetch("SELECT card_id, board_id FROM ck_journal WHERE event = 'not_published' ORDER BY id")
+    assert [(r["card_id"], r["board_id"]) for r in events] == [(card, None), (None, board)]
+    # The same protocol again: the card waits for another task now, nothing changes.
+    await ck.on_protocol("outbox.failed", 9001, data)
+    assert await pool.fetchval("SELECT edits FROM ck_cards WHERE id = $1", card) == 1

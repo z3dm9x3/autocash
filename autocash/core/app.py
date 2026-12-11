@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import time
 from datetime import UTC, datetime
 from functools import partial
@@ -115,12 +116,14 @@ class App:
         self.alerts = Alerts(self.store, self.db, self.writer, self.outbox)
         # The internal error journal and the daily report 00:00 (TZ-00, D-ERR-1).
         self.errors = ErrorJournal(self.db, self.writer, Path(sqlite_path).parent / PENDING_FILE)
+        self.outbox.on_error = self.errors.record  # internal errors of the Outbox (TZ-09)
         self.daily_report = DailyReport(lambda: self.store.current.config.report_timezone, self.db,
                                         lambda conn, c, key: self.alerts.insert(conn, c, dedup_key=key, priority=10),
                                         self.outbox.enqueue)
         self.protocols = Protocols(self.db, lambda: self.modules, self.alerts.logs,  # D-RM-12
                                    self._module_enabled)
         self.outbox.on_failure = self.alerts.logs  # OBX_Finalized: final failures (D-OBX-4)
+        self.outbox.wake_protocols = self.protocols.wake  # outbox.failed (TZ-09)
         self.pool.on_account_added = self.protocols.wake  # pool.account_added (D-AS-8)
         # Every Telegram call of every account goes through the Outbox budgets and fuse (D-OBX-7).
         self.pool.read_gate = self.outbox.read_gate
@@ -155,6 +158,9 @@ class App:
         self.ready = asyncio.Event()
         # Set by the runner (cli/run.py): /rac ends the process through it; the watchdog starts it again.
         self.request_restart: Any = None
+        # A dead or hung buffer thread ends the process with this code (TZ-07); tests replace it.
+        self.exit: Any = os._exit
+        self._dying: asyncio.Task[None] | None = None
 
         self.store.on_error = self.alerts.logs
         self.store.subscribe(self._on_config_change)
@@ -181,6 +187,8 @@ class App:
             raise
         # The watchdog heartbeat comes from the main loop: a hung loop stops it (NFT-16).
         self._tasks.append(asyncio.create_task(self.notifier.heartbeat(), name="watchdog"))
+        # The buffer thread is watched from the start: the intake depends on it, not on PostgreSQL (TZ-07).
+        self._tasks.append(asyncio.create_task(self._buffer_watch(), name="buffer-watch"))
         # Intake into SQLite starts immediately and does not depend on PostgreSQL (NFT-17).
         for client in self._clients:
             await self.pool.add(client)
@@ -262,8 +270,9 @@ class App:
         self.scheduler.stop()
         await self.pool.stop()
         for task in [*self._tasks, *self._bg]:
-            task.cancel()
-        await asyncio.gather(*self._tasks, *self._bg, return_exceptions=True)
+            if task is not self._dying:
+                task.cancel()
+        await asyncio.gather(*(t for t in [*self._tasks, *self._bg] if t is not self._dying), return_exceptions=True)
         await self.uploader.stop()
         await self.sorter.stop()
         await self.queues.stop()
@@ -505,6 +514,49 @@ class App:
             self.alerts.alarm(logcard.card("Ядро", "Буфер SQLite достиг лимита", logcard.ERROR)
                               .row("файл", f"{mb} МБ").row("ждут выгрузки", str(pending))
                               .row("", "принимаются только источники высшего приоритета"))
+
+    # ---- the health of the buffer thread (TZ-07, D-BUF-1) -------------------------------------------------------
+    async def _buffer_watch(self) -> None:
+        """A ping through the queue of the buffer thread every `buffer.health_interval_s`; two failures in a row - the
+        thread is dead or hung: the alarm and the exit of the process (the watchdog / systemd starts it again)."""
+        fails = 0
+        while True:
+            cfg = self.store.current.config.buffer
+            await asyncio.sleep(cfg.health_interval_s)
+            alive = self.buffer.alive()
+            ok = alive
+            if alive:
+                try:
+                    await asyncio.wait_for(self.buffer.ping(), cfg.health_timeout_s)
+                except TimeoutError:
+                    ok = False
+                except Exception:
+                    log.warning("buffer: the ping failed", exc_info=True)
+                    ok = False
+            if ok:
+                fails = 0
+                continue
+            fails += 1
+            log.warning("buffer: the thread does not answer (alive=%s), %d in a row", alive, fails)
+            if fails >= 2 and self._dying is None:
+                self._dying = asyncio.create_task(self._buffer_dead(alive), name="buffer-dead")
+                return
+
+    async def _buffer_dead(self, alive: bool) -> None:
+        pending = self.buffer.last_pending
+        log.critical("buffer: the thread is %s - the process ends with code 3", "hung" if alive else "dead")
+        self.alerts.alarm(logcard.card("Ядро", "Буфер SQLite не отвечает — перезапуск", logcard.RESTART)
+                          .row("поток жив", "да" if alive else "нет")
+                          .row("ожидающих выгрузки", str(pending)))
+        if self.alerts._tasks:
+            await asyncio.wait(list(self.alerts._tasks), timeout=5.0)
+        self.errors.record_file("buffer_restart", "buffer", error="the buffer thread does not answer",
+                                details=f"поток жив: {'да' if alive else 'нет'}; ожидающих выгрузки: {pending}")
+        try:
+            await asyncio.wait_for(self.stop(), 20.0)
+        except Exception:
+            log.exception("buffer: the stop before the restart failed")
+        self.exit(3)
 
     # ---- periodic maintenance ------------------------------------------------------------------
     async def _maintenance(self) -> None:

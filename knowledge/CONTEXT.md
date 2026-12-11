@@ -29,7 +29,7 @@
 | Секреты | `C:\Users\user\remote-project\secrets\AutoCash Secrets\` — `pg.env` (`AUTOCASH_PG_DSN`), `session.key`, `sessions\` |
 | PostgreSQL Autocash | PG 16, порт **5434**, данные `%USERPROFILE%\Documents\AutoCash Data\pg`, журнал `pg.log` там же. Скрипт `deploy/windows/autocash-pg.ps1 start|stop|status` |
 | Логи Autocash | `data\run.log` (stderr, основной), `data\run.out.log`, старые — `data\run.<время>.log` |
-| Сторож | задача планировщика **`Autocash watchdog`**: раз в 10 мин и при входе — `deploy/windows/autocash-watch.ps1`. Нет базы → запускает; нет процесса `autocash.cli.run` → запускает Autocash. Журнал `data\watch.log`. `-Install` / `-Uninstall` |
+| Сторож | задача планировщика **`Autocash watchdog`**: раз в минуту (ТЗ-07) и при входе — `deploy/windows/autocash-watch.ps1`. Нет базы → запускает; нет процесса `autocash.cli.run` → запускает Autocash. Журнал `data\watch.log`. `-Install` / `-Uninstall` |
 | Время | Autocash работает только по **МСК (UTC+3)**; часы машины — Калининград (UTC+2), на час меньше МСК. В БД — UTC |
 | Пул | один активный аккаунт **Dmitry** (TGID 8201927395, user), часы работы — `accounts\acc_8201927395 Dmitry RUCASH\account.yaml`. **Alex Support (8052249908) снова в пуле с 2026-12-08 01:38 как тестовый игрок AS 1.0** (`drive_accounts`, away для него выключен — `away.skip_accounts`, D-AS-34); до этого выведен 2026-12-07: файл `acc_8052249908 Alex Support.session.enc` лежит в `secrets\AutoCash Secrets\sessions_disabled\` (Telegram-сессия цела). Вернуть — перенести файл в `sessions\`, аккаунт войдёт в пул сам (после D-POOL-1 список диалогов читается без бесконечного FloodWait; на живом Telegram не проверено) |
 | Бот платформы касс | 7185799444; координатор Полигона — 7973286850 (`defaults.senders` → `kassa_bot`) |
@@ -166,7 +166,7 @@ Telegram (Telethon, пул 1–10 аккаунтов)
 | 11:05–23:55 | учтённое время реакции Focus |
 | 07:00, 12:00, 17:00, 22:00 | табло Cashcard в группах sup (правки 07:00–24:00) |
 | 00:00 | отчёт Cashcard за день в группу ts |
-| каждые 10 мин | сторож `Autocash watchdog` (Windows) |
+| каждую минуту | сторож `Autocash watchdog` (Windows); ядро: поток буфера SQLite — раз в 10 с, мёртв → выход с кодом 3 (D-BUF-1) |
 
 ### 5.6a Чтение групп и доверие к доставке (для разбора ошибок)
 - **Читается ли группа** — политика роли (`rm_roles.policy`): `full` — сообщения идут в конвейер (буфер → PG `messages` → сортировщик → модули); `presence` — аккаунт состоит в группе и может писать, но её сообщения **не сохраняются и модулям не приходят**. `presence` у ролей «только на запись»: `bufferbox`, `index`, `focus`, `wwlogs` (+ `other` по умолчанию). Симптом «модуль не видит ответ/сообщение в группе» — сначала проверить роль группы и её политику. Сменить — новой миграцией RM (policy `full`).
