@@ -8,7 +8,6 @@ import asyncpg
 
 from autocash.core.config.schema import Policy
 from autocash.core.directory import RoleDef
-from autocash.core.protocols import emit
 
 _HISTORY = "INSERT INTO rm_history (author, entity, tg_id, before, after) VALUES ($1, $2, $3, $4, $5)"
 
@@ -59,26 +58,17 @@ async def add_users(pool: asyncpg.Pool, users: dict[int, str], *, source: str) -
     return added
 
 
-async def add_contact(pool: asyncpg.Pool, tg_id: int, protocol: str, data: dict[str, Any]) -> bool:
-    """A user who wrote in private for the first time, with the run of the contact protocol, in one
-    transaction (D-RM-11, D-RM-12). False: the user is already there (no protocol)."""
-    kind = protocol.removeprefix("contact.")
+async def add_contact(pool: asyncpg.Pool, tg_id: int) -> bool:
+    """A user who wrote in private for the first time, with the history row, in one transaction (D-RM-11, D-RM-30).
+    False: the user is already there. Idempotent: a repeat writes nothing."""
     async with pool.acquire() as conn, conn.transaction():
         row = await conn.fetchrow(
-            "INSERT INTO rm_users (tg_id, role, source, had_dm, contact_protocol, contact_at) "
-            "VALUES ($1, 'user', 'dm', true, $2, now()) ON CONFLICT (tg_id) DO NOTHING RETURNING tg_id",
-            tg_id, kind)
+            "INSERT INTO rm_users (tg_id, role, source, had_dm) VALUES ($1, 'user', 'dm', true) "
+            "ON CONFLICT (tg_id) DO NOTHING RETURNING tg_id", tg_id)
         if row is None:
             return False
         await conn.execute(_HISTORY, None, "user", tg_id, None, "user")
-        await emit(conn, protocol, tg_id, data)
         return True
-
-
-async def dialog_seen(pool: asyncpg.Pool, chat_id: int, before_ingest_id: int) -> bool:
-    """Our base has messages of this private dialog before the given one (any pool account)."""
-    return bool(await pool.fetchval(
-        "SELECT EXISTS (SELECT 1 FROM messages WHERE chat_id = $1 AND ingest_id < $2)", chat_id, before_ingest_id))
 
 
 async def user(pool: asyncpg.Pool, tg_id: int) -> Any:

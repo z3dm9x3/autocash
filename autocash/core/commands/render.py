@@ -12,7 +12,7 @@ MAX_TEXT = 3900  # Telegram allows 4096 characters per message
 STATUS_RU = {
     "in_progress": "в работе", "waiting": "ожидает", "delivered": "доставлено", "processed": "обработано",
     "skipped": "пропущено", "not_delivered": "не доставлено", "expired": "истёк срок", "cancelled": "отменено",
-    "simulation": "симуляция",
+    "simulation": "симуляция", "retry": "повтор", "failed": "не обработано",
 }
 
 

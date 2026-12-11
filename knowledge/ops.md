@@ -92,6 +92,39 @@ sudo systemctl enable --now autocash
 
 Компьютер не должен засыпать: 29–30.11 машина простаивала около суток, скан стоял, сторож поднял всё только после пробуждения.
 
+## Журнал ошибок `errors` и отчёт 00:00 (D-ERR-1)
+
+Все ошибки обработки ядра и модулей пишутся одной функцией (`autocash/core/errors.py`, `errors.record`, у модулей —
+`Services.error`) в таблицу `errors`: время, компонент (`source`), вид (`kind`), модуль, аккаунт / чат / сообщение,
+`trace_id`, задача Outbox, ошибка, подробности, трейсбек. В `run.log` — одна строка WARNING `errors: <kind> …` (без
+текстов сообщений). PostgreSQL недоступен → запись в `data\errors.pending.jsonl`, при восстановлении PG она сама
+переносится в таблицу (по `rid` — без дублей). Хранение — `retention.errors_days` (90).
+
+Отдельных карточек об ошибках нет: в 00:00 МСК (`report_timezone`) в `logs` одна карточка `[Ядро] Отчёт за ДД.ММ` —
+«Ошибок нет» или «Ошибок: X» с разбивкой по видам (модули в скобках). Отправленные дни — в `daily_reports`; отчёт,
+пропущенный из-за простоя, уходит при старте (только последний день).
+
+`messages.repaired` (ТЗ-03): `fixed` — сообщение записано после автоматической починки, `skeleton` — записаны только
+ключевые поля, текст «[не принято базой]»; что именно и исходная запись — в `errors` (`ingest_*`, по `trace_id`).
+Сообщение, не принятое даже скелетом, остаётся только в SQLite-буфере с `wait_reason = 'REJECTED'`. Действий от
+операторов не требуется.
+
+Виды (`kind`): `ingest_fixed` / `ingest_skeleton` / `ingest_rejected` (Uploader, ТЗ-03), `module_retry` /
+`module_failed` (модули, ТЗ-04), `buffer_restart` (ТЗ-07), `outbox_simplified` / `outbox_internal` (ТЗ-09).
+
+Примеры (только чтение):
+```sql
+-- ошибки за сутки по видам и модулям
+SELECT kind, module, count(*) FROM errors WHERE at > now() - interval '1 day' GROUP BY 1, 2 ORDER BY 3 DESC;
+-- последние 20 с подробностями
+SELECT at AT TIME ZONE 'Europe/Moscow' AS msk, source, kind, module, chat_id, msg_id, error, details
+FROM errors ORDER BY id DESC LIMIT 20;
+-- полный трейсбек одной записи
+SELECT traceback FROM errors WHERE id = 123;
+-- отправленные отчёты
+SELECT day, errors, sent_at FROM daily_reports ORDER BY day DESC LIMIT 7;
+```
+
 ## Лимиты аккаунтов (Outbox)
 
 20 записей и 20 чтений в минуту на каждый аккаунт. Чтения общие: живая работа (опрос групп раз в 60 с) идёт первой, скан SS берёт долю `silent_seeker.share` (0,45) из остатка — на практике около 10 страниц по 100 сообщений в минуту. FloodWait — лимиты аккаунта вдвое до ручного сброса, сообщение в `logs`. В группе tech: `/obx` — лимиты и нагрузка, `/obx reset <ID | all>` — вернуть полные. Подробно — `autocash/core/outbox/OBX_readme.md`.

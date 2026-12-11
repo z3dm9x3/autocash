@@ -436,7 +436,7 @@ class SystemCommands(Module):
         if len(args) == 1 and _UUID.match(args[0]):
             trace_id = args[0].lower()
             mods = await db.fetch("SELECT trace_id::text, module FROM trace_module "
-                                  "WHERE trace_id = $1::uuid AND status = 'waiting'", trace_id)
+                                  "WHERE trace_id = $1::uuid AND status IN ('waiting', 'failed')", trace_id)
             outs = await db.fetch("SELECT id FROM outbound_tasks WHERE trace_id = $1::uuid "
                                   "OR (parent_trace_id = $1::uuid AND status <> 'delivered')", trace_id)
             return [(r["trace_id"], r["module"]) for r in mods], [r["id"] for r in outs], True
@@ -445,7 +445,7 @@ class SystemCommands(Module):
         if f.get("kind", "module") == "module" and f.get("stage", "module_done") == "module_done":
             rows = await db.fetch(
                 "SELECT m.trace_id::text, m.module FROM trace_module m LEFT JOIN trace_inbound t USING (trace_id) "
-                "WHERE m.status = 'waiting' AND ($1::text IS NULL OR m.reason_code = $1) "
+                "WHERE m.status IN ('waiting', 'failed') AND ($1::text IS NULL OR m.reason_code = $1) "
                 "AND ($2::text IS NULL OR m.module = $2) AND ($3::bigint IS NULL OR t.chat_id = $3) LIMIT 500",
                 f.get("reason"), f.get("module"), _int(f.get("chat")))
             mods_q = [(r["trace_id"], r["module"]) for r in rows]
@@ -502,12 +502,12 @@ class SystemCommands(Module):
                 done = await conn.fetch(
                     "UPDATE trace_module SET status = 'cancelled', reason_code = $3, cancelled_by = $4 "
                     "WHERE (trace_id, module) IN (SELECT * FROM unnest($1::uuid[], $2::text[])) "
-                    "AND status = 'waiting' RETURNING trace_id",
+                    "AND status IN ('waiting', 'failed') RETURNING trace_id",
                     [t for t, _ in mods], [m for _, m in mods], str(Reason.CANCELLED_BY_USER), who)
                 cancelled_mods = len(done)
                 await conn.execute(
                     "UPDATE trace_inbound SET status = 'cancelled', reason_code = $2, finished_at = now() "
-                    "WHERE trace_id = ANY($1::uuid[]) AND status = 'waiting'",
+                    "WHERE trace_id = ANY($1::uuid[]) AND status IN ('waiting', 'failed')",
                     [r["trace_id"] for r in done], str(Reason.CANCELLED_BY_USER))
         if not cancelled_out and not cancelled_mods:
             return "Подходящих задач для отмены нет (задачи на этапе отправки не отменяются)."

@@ -171,7 +171,8 @@ async def test_dop30_turns_into_dop30plus(app_factory: AppFactory, fake: FakeTel
     await app.db.pool.execute("UPDATE as1_appeals SET fields = fields || '{\"watch_at\": \"2000-01-01T00:00:00Z\"}' "
                               "WHERE id = $1", first["id"])
     await wait_for(lambda: said(fake, START), timeout=30, what="DOP>30 after the 30 min")
-    await wait_for(lambda: _stage(app, "DOP>30-HOLD"), timeout=15, what="the hold after the start")  # START is said first
+    # START is said first
+    await wait_for(lambda: _stage(app, "DOP>30-HOLD"), timeout=15, what="the hold after the start")
     row = await last(app)
     assert row["id"] != first["id"] and (row["case_type"], row["stage"]) == ("DOP>30", "DOP>30-HOLD")
     assert '"deposit_id": 1539400' in row["fields"]

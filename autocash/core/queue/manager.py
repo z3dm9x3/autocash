@@ -33,6 +33,7 @@ from autocash.modules.api import Context, Event, Module
 log = logging.getLogger(__name__)
 
 LANE_COMMANDS, LANE_LIVE, LANE_BACKFILL = 0, 1, 2
+RETRIES_SAFE, RETRIES_UNSAFE = 3, 1  # repeats of a failed handle() (TZ-04)
 
 _REFILL = """
 SELECT m.* FROM messages m
@@ -55,17 +56,22 @@ SELECT x.trace_id, x.module, x.ingest_id, to_timestamp(x.queued_at), to_timestam
 FROM jsonb_to_recordset($1::jsonb)
      AS x(trace_id uuid, module text, ingest_id bigint, queued_at float8, started_at float8)
 ON CONFLICT (trace_id, module) DO UPDATE
-    SET started_at = EXCLUDED.started_at, finished_at = now(), status = 'processed', reason_code = NULL, error = NULL
+    SET started_at = EXCLUDED.started_at, finished_at = now(), status = 'processed', reason_code = NULL, error = NULL,
+        retry_at = NULL
     WHERE trace_module.finished_at IS NULL
 RETURNING trace_id::text AS trace_id, module
 """
 
+# A failure of the module (TZ-04): 'retry' (finished_at stays NULL, the repeat at retry_at) or 'failed' (final).
 _FAILED = """
-INSERT INTO trace_module (trace_id, module, ingest_id, queued_at, started_at, finished_at, status, reason_code, error)
-VALUES ($1::uuid, $2, $3, to_timestamp($4::float8), to_timestamp($5::float8), now(), 'waiting', $6, $7)
+INSERT INTO trace_module (trace_id, module, ingest_id, queued_at, started_at, finished_at, status, reason_code, error,
+                          attempt, retry_at)
+VALUES ($1::uuid, $2, $3, to_timestamp($4::float8), to_timestamp($5::float8),
+        CASE WHEN $8 = 'failed' THEN now() END, $8, $6, $7, $9, to_timestamp($10::float8))
 ON CONFLICT (trace_id, module) DO UPDATE
-    SET started_at = EXCLUDED.started_at, finished_at = now(), status = 'waiting',
-        reason_code = EXCLUDED.reason_code, error = EXCLUDED.error
+    SET started_at = EXCLUDED.started_at, finished_at = EXCLUDED.finished_at, status = EXCLUDED.status,
+        reason_code = EXCLUDED.reason_code, error = EXCLUDED.error, attempt = EXCLUDED.attempt,
+        retry_at = EXCLUDED.retry_at
     WHERE trace_module.finished_at IS NULL
 """
 
@@ -224,6 +230,12 @@ class _Commit:
     final: tuple[str, str] | None = None
 
 
+@dataclass(slots=True)
+class _Retry:
+    attempt: int  # repeats planned so far (1 after the first failure)
+    at: float  # unix time of the next repeat
+
+
 class _Runner:
     def __init__(self, module: Module, mq: ModuleQueue, concurrency: int, timeout_s: float, window: int) -> None:
         self.module = module
@@ -235,6 +247,7 @@ class _Runner:
         self.failed = 0
         self.saved_mark = -1
         self.warned_at = 0.0
+        self.retries: dict[str, _Retry] = {}  # trace_id -> the planned repeat (TZ-04)
 
 
 class QueueManager:
@@ -245,8 +258,10 @@ class QueueManager:
         writer: BatchWriter,
         on_outbound: Callable[[list[int]], None],
         notify_logs: Callable[..., None],
+        on_error: Callable[..., str] | None = None,
     ) -> None:
         self._store = store
+        self._on_error = on_error  # the error journal (TZ-00): module_retry / module_failed
         self._db = db
         self._writer = writer
         self._on_outbound = on_outbound
@@ -397,6 +412,11 @@ class QueueManager:
             runner.mq.cursor = marks.get(name, 0)
             runner.saved_mark = marks.get(name, -1)
             # Tasks restarted by /retry may lie behind the mark: they are queued explicitly.
+            # Repeats planned before the restart keep their time (TZ-04).
+            for row in await self._db.pool.fetch(
+                    "SELECT trace_id::text AS trace_id, attempt, extract(epoch FROM retry_at) AS at FROM trace_module "
+                    "WHERE module = $1 AND status = 'retry'", name):
+                runner.retries[row["trace_id"]] = _Retry(int(row["attempt"]), float(row["at"] or 0.0))
             rows = await self._db.pool.fetch(_RETRIED, name, runner.mq.cursor)
             for row in rows:
                 runner.mq.force(MessageRecord.from_row(row))
@@ -424,6 +444,11 @@ class QueueManager:
                     await asyncio.wait_for(mq.wake.wait(), timeout)
                 except TimeoutError:
                     pass
+                continue
+            retry = runner.retries.get(rec.trace_id)
+            if retry is not None and retry.at > time.time():
+                # A repeat planned before a restart: the ordering key stays busy until its time (TZ-04).
+                self._later(runner, rec, retry.at - time.time())
                 continue
             # The concurrency limit covers handle() only. The commit is awaited in a separate task
             # so that one writer round can carry many events; the ordering key stays busy until
@@ -466,20 +491,46 @@ class QueueManager:
         self, runner: _Runner, rec: MessageRecord, ctx: Context, queued_at: float, started: float,
         failure: tuple[Reason, str] | None,
     ) -> None:
+        retry_in: float | None = None
         try:
-            await self._record(runner, rec, ctx, queued_at, started, failure)
+            retry_in = await self._record(runner, rec, ctx, queued_at, started, failure)
         except asyncio.CancelledError:
             raise
         except Exception:
             log.exception("module %s: failed to record the result of %s", runner.module.name, rec.trace_id)
         finally:
             runner.window.release()
+            if retry_in is None:
+                runner.mq.release(rec)
+        if retry_in is not None:
+            self._later(runner, rec, retry_in)
+
+    def _later(self, runner: _Runner, rec: MessageRecord, delay: float) -> None:
+        """A repeat of the event after `delay`; its ordering key stays busy meanwhile (other keys go on)."""
+        task = asyncio.create_task(self._repeat(runner, rec, max(delay, 0.0)), name=f"retry-{runner.module.name}")
+        self._finishing.add(task)
+        task.add_done_callback(self._finishing.discard)
+
+    async def _repeat(self, runner: _Runner, rec: MessageRecord, delay: float) -> None:
+        try:
+            await asyncio.sleep(delay)
+            await runner.window.acquire()
+        except BaseException:
             runner.mq.release(rec)
+            raise
+        try:
+            ctx, queued_at, started, failure = await self._handle(runner, rec)
+        except BaseException:
+            runner.window.release()
+            runner.mq.release(rec)
+            raise
+        await self._finish(runner, rec, ctx, queued_at, started, failure)
 
     async def _record(
         self, runner: _Runner, rec: MessageRecord, ctx: Context, queued_at: float, started: float,
         failure: tuple[Reason, str] | None,
-    ) -> None:
+    ) -> float | None:
+        """Commit the result. A failure with a repeat left returns the pause before it (TZ-04), else None."""
         module = runner.module
         rt = self._store.current
         if failure is None and rec.source == "backfill" and ctx.drafts:
@@ -504,23 +555,45 @@ class QueueManager:
             else:
                 crashpoints.hit("module_after_commit")
                 runner.processed += 1
+                runner.retries.pop(rec.trace_id, None)
                 if ids:
                     self._on_outbound(ids)
-                return
+                return None
 
         reason, error = failure
         runner.failed += 1
+        done = runner.retries.get(rec.trace_id)
+        attempt = done.attempt if done is not None else 0
+        delays = rt.config.queue.retry_delays_s or [10.0]
+        limit = RETRIES_SAFE if module.retry_safe else RETRIES_UNSAFE  # pauses: the last one repeats
+        repeat = attempt < limit
+        delay = delays[min(attempt, len(delays) - 1)] if repeat else 0.0
+        status = Status.RETRY if repeat else Status.FAILED
+        at = time.time() + delay if repeat else None
 
         async def fail(conn: asyncpg.Connection) -> None:
             await conn.execute(_FAILED, rec.trace_id, module.name, rec.ingest_id, queued_at, started, str(reason),
-                               error)
-            await conn.execute(
-                "UPDATE trace_inbound SET status = $2, reason_code = $3 "
-                "WHERE trace_id = $1::uuid AND status = 'in_progress'",
-                rec.trace_id, str(Status.WAITING), str(reason),
-            )
+                               error, str(status), attempt + 1 if repeat else attempt, at)
+            if not repeat:
+                await conn.execute(
+                    "UPDATE trace_inbound SET status = $2, reason_code = $3, finished_at = now() "
+                    "WHERE trace_id = $1::uuid AND status IN ('in_progress', 'waiting')",
+                    rec.trace_id, str(Status.FAILED), str(reason),
+                )
 
         await self._writer.submit_sync(fail)
+        if self._on_error is not None:
+            detail = (f"попытка {attempt + 1}, повтор {attempt + 1} из {limit} через {delay:g} с" if repeat
+                      else f"попытка {attempt + 1}, повторов больше нет ({limit} из {limit})")
+            self._on_error("module_retry" if repeat else "module_failed", module.name, module=module.name,
+                           error=f"{reason}: {error}", details=detail, account_id=rec.account_id,
+                           chat_id=rec.chat_id, msg_id=rec.msg_id, trace_id=rec.trace_id)
+        if not repeat:
+            runner.retries.pop(rec.trace_id, None)
+            return None
+        assert at is not None
+        runner.retries[rec.trace_id] = _Retry(attempt + 1, at)
+        return delay
 
     # ---- /retry ------------------------------------------------------------------------------------
     async def retry(self, targets: list[tuple[str, str]]) -> list[tuple[str, str]]:
@@ -533,15 +606,16 @@ class QueueManager:
             async with self._db.pool.acquire() as conn, conn.transaction():
                 ok = await conn.fetchval(
                     "UPDATE trace_module SET finished_at = NULL, status = 'in_progress', reason_code = NULL, "
-                    "error = NULL, stuck_at = NULL, stuck_stage = NULL "
-                    "WHERE trace_id = $1::uuid AND module = $2 AND status = 'waiting' RETURNING 1",
+                    "error = NULL, stuck_at = NULL, stuck_stage = NULL, attempt = 0, retry_at = NULL "
+                    "WHERE trace_id = $1::uuid AND module = $2 AND status IN ('waiting', 'failed') RETURNING 1",
                     trace_id, module)
                 if not ok:
                     continue
                 await conn.execute(
                     "UPDATE trace_inbound SET status = 'in_progress', reason_code = NULL, finished_at = NULL "
-                    "WHERE trace_id = $1::uuid AND status = 'waiting'", trace_id)
+                    "WHERE trace_id = $1::uuid AND status IN ('waiting', 'failed')", trace_id)
                 row = await conn.fetchrow("SELECT * FROM messages WHERE trace_id = $1::uuid LIMIT 1", trace_id)
+            runner.retries.pop(trace_id, None)
             if row is not None:
                 runner.mq.force(MessageRecord.from_row(row))
                 done.append((trace_id, module))

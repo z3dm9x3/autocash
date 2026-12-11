@@ -131,6 +131,10 @@ class SqliteBuffer:
     def mark_uploaded(self, seqs: list[int]) -> asyncio.Future[None]:
         return self._submit("mark", seqs)
 
+    def mark_rejected(self, seqs: list[int], reason: str) -> asyncio.Future[None]:
+        """Records PostgreSQL did not take even as a skeleton (TZ-03): uploaded, with the reason."""
+        return self._submit("reject", (seqs, reason))
+
     def set_wait_reason(self, reason: str | None) -> asyncio.Future[int]:
         """Mark all not yet uploaded events as waiting with a reason code (item 3.3)."""
         return self._submit("wait", reason)
@@ -311,6 +315,14 @@ class SqliteBuffer:
             now = time.time()
             conn.execute("BEGIN IMMEDIATE")
             conn.executemany("UPDATE events SET uploaded_at=? WHERE seq=?", [(now, s) for s in op.arg])
+            conn.execute("COMMIT")
+            return None
+        if op.kind == "reject":
+            seqs, reason = op.arg
+            now = time.time()
+            conn.execute("BEGIN IMMEDIATE")
+            conn.executemany("UPDATE events SET uploaded_at=?, wait_reason=? WHERE seq=?",
+                             [(now, reason, s) for s in seqs])
             conn.execute("COMMIT")
             return None
         if op.kind == "wait":

@@ -1,4 +1,8 @@
-"""RM: protocols of the first and the second contact (D-RM-11, D-RM-12)."""
+"""RM: registration of a person who writes in private for the first time (D-RM-11, D-RM-30).
+
+The protocols contact.first / contact.second are abolished: RM only writes the user, without looking at the
+history of the dialog and without any call to Telegram.
+"""
 
 from __future__ import annotations
 
@@ -12,7 +16,7 @@ from autocash.modules.api import Context, Event, Module
 from autocash.modules.role_manager.RM_module import RoleManagerModule
 from tests.conftest import ACCOUNT, AppFactory
 from tests.fake_telegram.server import FakeMessage, FakeTelegram
-from tests.helpers import started, wait_for
+from tests.helpers import started
 
 ADMIN = 8001
 NEW = 9101  # writes for the first time ever
@@ -21,21 +25,19 @@ KNOWN = 9103  # is in rm_users already
 
 
 class Recorder(Module):
-    """A module taking part in the contact protocols: it sees the user already written by RM."""
+    """A module that would take part in the old contact protocols: it must get nothing now."""
 
     name: ClassVar[str] = "recorder"
     protocols: ClassVar[list[str]] = ["contact.first", "contact.second"]
 
     def __init__(self) -> None:
-        self.calls: list[tuple[str, int, str | None]] = []
+        self.calls: list[tuple[str, int]] = []
 
     async def handle(self, event: Event, ctx: Context) -> None:
         return None
 
     async def on_protocol(self, protocol: str, subject: int, data: dict[str, Any]) -> None:
-        assert self.services is not None
-        role = await self.services.db.pool.fetchval("SELECT role FROM rm_users WHERE tg_id = $1", subject)
-        self.calls.append((protocol, subject, role))
+        self.calls.append((protocol, subject))
 
 
 @pytest.fixture
@@ -61,47 +63,44 @@ async def runs(app: App) -> list[tuple[str, int, str]]:
     return [(r["protocol"], int(r["subject"]), r["status"]) for r in rows]
 
 
-async def test_first_contact_once_and_rm_first(app_factory: AppFactory, fake: FakeTelegram,
-                                               cfg: dict[str, Any]) -> None:
+async def test_new_person_is_registered_without_protocols(app_factory: AppFactory, fake: FakeTelegram,
+                                                          cfg: dict[str, Any]) -> None:
     recorder = Recorder()
     app = await contact_app(app_factory, fake, cfg, recorder)
     fake.post(NEW, NEW, "здравствуйте")
+    fake.post(OLD, OLD, "снова пишу")  # a history in Telegram changes nothing: it is not looked at
     await app.idle()
-    await wait_for(lambda: recorder.calls, what="the protocol")
-    fake.post(NEW, NEW, "/start")  # the next messages: no protocol any more
     fake.post(NEW, NEW, "ещё вопрос")
     await app.idle()
     await app.protocols.run_pending()
-    assert recorder.calls == [("contact.first", NEW, "user")]  # RM wrote the user before the others acted
-    assert await runs(app) == [("contact.first", NEW, "done")]
-    row = await app.db.pool.fetchrow("SELECT role, source, had_dm, contact_protocol FROM rm_users WHERE tg_id = $1",
-                                     NEW)
-    assert dict(row) == {"role": "user", "source": "dm", "had_dm": True, "contact_protocol": "first"}
+    assert recorder.calls == [] and await runs(app) == []
+    rows = await app.db.pool.fetch("SELECT tg_id, role, source, had_dm FROM rm_users WHERE tg_id = ANY($1) "
+                                   "ORDER BY tg_id", [NEW, OLD])
+    assert [dict(r) for r in rows] == [{"tg_id": t, "role": "user", "source": "dm", "had_dm": True}
+                                       for t in (NEW, OLD)]
+    assert await app.db.pool.fetchval("SELECT count(*) FROM rm_history WHERE tg_id = $1", NEW) == 1
     assert app.store.directory.user_role(NEW) == "user"
-    assert [t for _, chat, t, _ in fake.sent if chat == NEW] == []  # nothing is said to the user
+    assert [t for _, chat, t, _ in fake.sent if chat in (NEW, OLD)] == []  # nothing is said to the user
+    processed = await app.db.pool.fetchval(
+        "SELECT count(*) FROM trace_module WHERE module = 'role_manager' AND status = 'processed'")
+    assert processed == 3  # no MODULE_TIMEOUT: only the base
+    columns = await app.db.pool.fetch(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'rm_users' "
+        "AND column_name IN ('contact_protocol', 'contact_at')")
+    assert columns == []
 
 
-async def test_second_contact_for_a_user_with_history(app_factory: AppFactory, fake: FakeTelegram,
-                                                      cfg: dict[str, Any]) -> None:
+async def test_a_known_user_is_not_written_again(app_factory: AppFactory, fake: FakeTelegram,
+                                                 cfg: dict[str, Any]) -> None:
     recorder = Recorder()
     app = await contact_app(app_factory, fake, cfg, recorder)
-    fake.post(OLD, OLD, "снова пишу")
-    await app.idle()
-    await wait_for(lambda: recorder.calls, what="the protocol")
-    assert recorder.calls == [("contact.second", OLD, "user")]
-    assert await app.db.pool.fetchval("SELECT contact_protocol FROM rm_users WHERE tg_id = $1", OLD) == "second"
-
-
-async def test_a_known_user_gets_no_protocol(app_factory: AppFactory, fake: FakeTelegram,
-                                             cfg: dict[str, Any]) -> None:
-    recorder = Recorder()
-    app = await contact_app(app_factory, fake, cfg, recorder)
-    # Imported users (e.g. from Cash Monitor Dev) are in the base: no protocol for them either.
+    # Imported users are in the base: nothing is written for them.
     await app.db.pool.execute("INSERT INTO rm_users (tg_id, source, had_dm) VALUES ($1, 'import:cmd', true)", NEW)
     fake.post(KNOWN, KNOWN, "привет")
     fake.post(NEW, NEW, "привет")  # the directory did not know them yet: the base decides
     await app.idle()
     await app.protocols.run_pending()
     assert recorder.calls == [] and await runs(app) == []
+    assert await app.db.pool.fetchval("SELECT source FROM rm_users WHERE tg_id = $1", NEW) == "import:cmd"
     assert app.store.directory.user_role(KNOWN) == "user"
     assert app.store.directory.user_role(NEW) == "user"

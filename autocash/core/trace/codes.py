@@ -15,11 +15,13 @@ class Status(StrEnum):
     EXPIRED = "expired"
     CANCELLED = "cancelled"
     SIMULATION = "simulation"
+    RETRY = "retry"  # a module failed, a repeat is planned at retry_at (TZ-04, D-QUEUE-1)
+    FAILED = "failed"  # a module did not process it after every repeat (TZ-04)
 
 
 FINAL = frozenset(
     {Status.DELIVERED, Status.PROCESSED, Status.SKIPPED, Status.NOT_DELIVERED, Status.EXPIRED, Status.CANCELLED,
-     Status.SIMULATION}
+     Status.SIMULATION, Status.FAILED}
 )
 
 
@@ -56,8 +58,8 @@ REASONS: dict[Reason, tuple[str, str]] = {
     Reason.CHAT_WRITE_FORBIDDEN: ("у аккаунта нет права писать в чат", "not_delivered"),
     Reason.USER_IS_BLOCKED: ("клиент заблокировал аккаунт", "not_delivered"),
     Reason.TTL_EXPIRED: ("истёк срок жизни задачи", "expired"),
-    Reason.MODULE_ERROR: ("ошибка модуля", "waiting"),
-    Reason.MODULE_TIMEOUT: ("таймаут модуля", "waiting"),
+    Reason.MODULE_ERROR: ("ошибка модуля", "retry/failed"),
+    Reason.MODULE_TIMEOUT: ("таймаут модуля", "retry/failed"),
     Reason.UNKNOWN_TYPE: ("сообщение без подходящего правила", "skipped"),
     Reason.ACCESS_DENIED: ("недостаточно прав", "cancelled"),
     Reason.CANCELLED_BY_USER: ("отменено командой оператора", "cancelled"),

@@ -57,6 +57,8 @@ BASE_CONFIG: dict[str, Any] = {
         }
     },
     "uploader": {"batch_interval_ms": 50, "retry_max_s": 0.5},
+    # Repeats of a failed module (TZ-04) come at once in tests unless a test sets its own pauses.
+    "queue": {"retry_delays_s": [0.1, 0.1, 0.1]},
     # Tests run without send pacing and without an API tempo unless a test sets them.
     "outbox": {"antiflood": {kind: {"per_chat_interval_s": 0, "per_account_per_minute": 0, "group_per_minute": 0}
                           for kind in ("user", "bot")}},

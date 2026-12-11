@@ -143,11 +143,11 @@ async def test_module_error_and_timeout_get_reason_codes_and_queue_goes_on(
         "ORDER BY m.ingest_id"
     )
     assert [(r["text"], r["status"], r["reason_code"]) for r in rows] == [
-        ("note boom", "waiting", "MODULE_ERROR"),
-        ("note hang", "waiting", "MODULE_TIMEOUT"),
+        ("note boom", "failed", "MODULE_ERROR"),  # retry_safe = False: one repeat, then failed (TZ-04)
+        ("note hang", "failed", "MODULE_TIMEOUT"),
         ("note fine", "processed", None),
     ]
     assert [(r["inbound"], r["inbound_reason"]) for r in rows] == [
-        ("waiting", "MODULE_ERROR"), ("waiting", "MODULE_TIMEOUT"), ("processed", None)]
+        ("failed", "MODULE_ERROR"), ("failed", "MODULE_TIMEOUT"), ("processed", None)]
     assert await app.db.pool.fetchval(
         "SELECT entity_key FROM entities WHERE entity_type = 'test.ok'") == str(ok.id_for(0))

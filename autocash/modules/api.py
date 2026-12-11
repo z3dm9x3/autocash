@@ -120,9 +120,6 @@ class Services:
     runtime: Callable[[], Any]  # the current configuration Runtime
     enqueue: Callable[[list[int]], None] = lambda ids: None  # hand outbound tasks written outside an event
     account_state: Callable[[int], str] = lambda account_id: "active"
-    # (account, private chat, message id) -> had the dialog messages before this one? None: unknown.
-    # One light getHistory through the limiter of that account (D-RM-11).
-    dialog_history: Callable[[int, int, int], Awaitable[bool | None]] | None = None
     wake_protocols: Callable[[], None] = lambda: None  # after autocash.core.protocols.emit (D-RM-12)
     # A task for the Outbox outside event handling (protocols, background): (draft, module) -> task id.
     # The dedup key of the draft makes it once only (D-OBX-1).
@@ -155,6 +152,10 @@ class Services:
     # (account, chat, message ids) -> those messages (with `reactions` - how many they have now); one getMessages
     # through the limiter of that account as a read. Raises FloodWait / TelegramError as is (FC, D-FC-9).
     read_messages: Callable[[int, int, list[int]], Awaitable[list[RawEvent]]] | None = None
+    # An error of processing into the internal journal `errors` (TZ-00, D-ERR-1), the module is filled in:
+    # (kind, *, error=None, exc=None, details=None, account_id=None, chat_id=None, msg_id=None, trace_id=None,
+    # task_id=None) -> rid. Errors go there, not to separate cards: the daily report 00:00 counts them.
+    error: Callable[..., str] = lambda *args, **kwargs: ""
 
 
 TraceResolver = Callable[[str], Awaitable[list[str]]]
@@ -179,6 +180,9 @@ class Module(ABC):
     config_model: ClassVar[type[BaseModel] | None] = None
     concurrency: ClassVar[int] = 16
     timeout_s: ClassVar[float] = 5.0
+    # A failed handle() is repeated by the core (TZ-04, D-QUEUE-1): 3 times when True, once when False. True only
+    # when every write of handle() goes through ctx, or its direct writes are idempotent (ON CONFLICT, functions).
+    retry_safe: ClassVar[bool] = False
     periodic_s: ClassVar[float | None] = None  # run `periodic()` this often, if set
     migrations: ClassVar[Path | None] = None  # the module's own SQL migrations (P-1: not in the core)
     # An exception module (D-QK-1): `express()` sees every live new message in the Gateway, before the

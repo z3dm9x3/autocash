@@ -91,16 +91,24 @@ class Alerts:
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
             return
-        ttl = rt.config.outbox.ttl_s.get("notify", 3600.0)
         key = dedup_key or f"alert:{uuid.uuid4()}"
 
         async def write(conn: asyncpg.Connection) -> int | None:
-            text, entities = c.with_names(await usernames(conn, c.users())).render()
-            # Below the answers to players (priority 5): a flood of cards in `logs` must not hold them up (D-OBX-13).
-            draft = OutboundDraft(chat_id=chat_id, text=text, rule=f"alert.{channel}", kind="notify",
-                                  dedup_key=key, entities=entities or None, priority=ALERT_PRIORITY,
-                                  pin_after_send=pin)
-            return await insert_outbound(conn, draft, parent_trace_id=None, module=None, ttl_s=ttl,
-                                         config_version=rt.version)
+            return await self.insert(conn, c, channel=channel, dedup_key=key, pin=pin)
 
         self._writer.submit(write, after=lambda task_id: self._output.enqueue([task_id]) if task_id else None)
+
+    async def insert(self, conn: asyncpg.Connection, c: Card, *, channel: str = "logs", dedup_key: str,
+                     pin: bool = False, priority: int = ALERT_PRIORITY) -> int | None:
+        """The card as an outbound task in the transaction of the caller (e.g. the daily report, TZ-00); the caller
+        hands the returned task to the Outbox after the commit. None: no such service chat, or the key was used."""
+        rt = self._store.current
+        chat_id = getattr(rt.config.service_chats, channel)
+        if chat_id is None:
+            return None
+        text, entities = c.with_names(await usernames(conn, c.users())).render()
+        # Below the answers to players (priority 5): a flood of cards in `logs` must not hold them up (D-OBX-13).
+        draft = OutboundDraft(chat_id=chat_id, text=text, rule=f"alert.{channel}", kind="notify",
+                              dedup_key=dedup_key, entities=entities or None, priority=priority, pin_after_send=pin)
+        return await insert_outbound(conn, draft, parent_trace_id=None, module=None,
+                                     ttl_s=rt.config.outbox.ttl_s.get("notify", 3600.0), config_version=rt.version)

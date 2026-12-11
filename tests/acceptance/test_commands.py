@@ -271,7 +271,7 @@ async def test_retry_restarts_a_failed_module_task_and_cancel_records_the_author
     fake.post(KASSA, BOT, "note b")
     await app.idle()
     rows = await app.db.pool.fetch("SELECT trace_id::text, status, reason_code FROM trace_module ORDER BY queued_at")
-    assert [(r["status"], r["reason_code"]) for r in rows] == [("waiting", "MODULE_ERROR")] * 2
+    assert [(r["status"], r["reason_code"]) for r in rows] == [("failed", "MODULE_ERROR")] * 2  # TZ-04
     first, second = rows[0]["trace_id"], rows[1]["trace_id"]
 
     flaky.broken = False

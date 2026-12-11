@@ -32,6 +32,7 @@ SEEN_MAX = 2000  # commands already answered (every account of the pool in the g
 
 class IndexModule(Module):
     name: ClassVar[str] = NAME
+    retry_safe: ClassVar[bool] = True  # handle() writes nothing (commands go by the express hook), TZ-04
     express_path: ClassVar[bool] = True
     migrations: ClassVar[Path | None] = None
 

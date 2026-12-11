@@ -49,7 +49,8 @@ UNION ALL
 SELECT 'module', m.trace_id::text, NULL, 'module_done', extract(epoch FROM now() - m.queued_at),
        m.reason_code, m.module, t.account_id, t.chat_id
 FROM trace_module m LEFT JOIN trace_inbound t USING (trace_id)
-WHERE (m.finished_at IS NULL OR m.status = 'waiting') AND m.queued_at IS NOT NULL
+WHERE ((m.finished_at IS NULL AND (m.status <> 'retry' OR m.retry_at < now() - interval '60 seconds'))
+       OR m.status = 'waiting') AND m.queued_at IS NOT NULL
 UNION ALL
 SELECT 'outbound', trace_id::text, id,
        CASE stage WHEN 'assigned' THEN 'out_sending' WHEN 'sending' THEN 'out_delivered' ELSE 'out_assigned' END,

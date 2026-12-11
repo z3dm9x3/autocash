@@ -215,40 +215,25 @@ class RoleManagerModule(Module):
 
     # ---- contacts: the first private message of a user who is not in the base ------------------
     async def _contact(self, rec: MessageRecord) -> None:
-        """A user absent from rm_users wrote to a pool account in private (D-RM-11).
+        """A user absent from rm_users wrote to a pool account in private: registered as `user` (D-RM-11, D-RM-30).
 
-        No history with any pool account -> protocol contact.first; there was a history (the user wrote
-        before the monitor knew them) -> contact.second. Either runs once: the user is written in the
-        same transaction, and a user who is in the base gets no protocol at all.
+        Only the base: no history check, no Telegram call, no protocol (contact.first / contact.second were
+        abolished, D-RM-30). Runs once: a user who is in the base is not written again.
         """
         tg_id = rec.sender_id
         if rec.origin != "external" or rec.event != "new" or tg_id is None or tg_id in SERVICE_USERS:
             return
         if tg_id != rec.chat_id or tg_id in self.rt().directory.users:
-            return  # not the user's own message in their dialog, or a known user: no protocol
-        history = await self._had_history(rec)
-        protocol = "contact.second" if history else "contact.first"
-        data = {"account_id": rec.account_id, "chat_id": rec.chat_id, "msg_id": rec.msg_id, "trace_id": rec.trace_id}
-        added = await store.add_contact(self.svc.db.pool, tg_id, protocol, data)
+            return  # not the user's own message in their dialog, or a known user
+        added = await store.add_contact(self.svc.db.pool, tg_id)
         if added:
             self.rt().directory.set_user(tg_id, USER)
-            self.svc.wake_protocols()
-            log.info("RM: new user %s (%s via account %s)", tg_id, protocol, rec.account_id)
+            log.info("RM: new user %s (via account %s)", tg_id, rec.account_id)
         else:
             # Written meanwhile (another account, the importer): take the role from the base.
             found = await store.user(self.svc.db.pool, tg_id)
             if found is not None:
                 self.rt().directory.set_user(tg_id, str(found["role"]))
-
-    async def _had_history(self, rec: MessageRecord) -> bool:
-        """Messages of this dialog before this one: in our base first, then one getHistory to Telegram."""
-        if await store.dialog_seen(self.svc.db.pool, rec.chat_id, rec.ingest_id):
-            return True
-        check = self.svc.dialog_history
-        result = await check(rec.account_id, rec.chat_id, rec.msg_id) if check is not None else None
-        # Unknown (FloodWait, an error): take "there was a history". A first-contact greeting to a person
-        # who already talked to us is worse than a missed one.
-        return True if result is None else result
 
     # ---- users ---------------------------------------------------------------------------------
     async def _add_role(self, scope: str, args: list[str], author: int) -> str:

@@ -20,6 +20,8 @@ from tests.conftest import ACCOUNT, CASHER, KASSA, KASSA2, LOGS, PLAYER, AppFact
 from tests.fake_telegram.server import FakeMessage, FakeTelegram
 from tests.helpers import sent_by, started, wait_for
 
+_NO_CONTACT = pytest.mark.skip(reason="AS 0.5 выводится: RM больше не создаёт contact.* (D-RM-30, ТЗ-04 Б)")
+
 ASK = "Здравствуйте!\nПришлите ваш ID"
 NEW = 9201  # writes for the first time ever
 OLD = 9202  # has an old message with the ID
@@ -77,6 +79,7 @@ async def player_of(app: App, tg_id: int) -> tuple[Any, list[str]]:
     return player, await players_store.mels_of_tg(app.db.pool, tg_id)
 
 
+@_NO_CONTACT
 async def test_first_contact_asks_takes_the_next_id_and_pins_it(app_factory: AppFactory, fake: FakeTelegram,
                                                                  cfg: dict[str, Any]) -> None:
     app = await as_app(app_factory, fake, cfg)
@@ -97,6 +100,7 @@ async def test_first_contact_asks_takes_the_next_id_and_pins_it(app_factory: App
     assert (await player_of(app, NEW))[1] == ["1234567890"] and sent_to(fake, NEW) == [ASK, "1234567890"]
 
 
+@_NO_CONTACT
 async def test_the_melid_alone_pins_the_players_message(app_factory: AppFactory, fake: FakeTelegram,
                                                          cfg: dict[str, Any]) -> None:
     await as_app(app_factory, fake, cfg)
@@ -107,6 +111,7 @@ async def test_the_melid_alone_pins_the_players_message(app_factory: AppFactory,
     assert fake.pins == [(ACCOUNT, NEW, reply.id_for(ACCOUNT))] and sent_to(fake, NEW) == [ASK]
 
 
+@_NO_CONTACT
 async def test_an_id_with_spaces_is_written_back_normalized_and_that_message_pinned(
         app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any]) -> None:
     app = await as_app(app_factory, fake, cfg)
@@ -127,6 +132,7 @@ async def test_an_id_with_spaces_is_written_back_normalized_and_that_message_pin
     await wait_for(lambda: len([r for r in fake.reads if r[1] == NEW]) == 2, what="the dialog read twice")
 
 
+@_NO_CONTACT
 async def test_the_first_contact_is_only_for_a_person_without_a_player_id(
         app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any]) -> None:
     """D-AS-10: a person new to the system who already has a PlayerID (a pair from the cards) is not asked by the
@@ -143,6 +149,7 @@ async def test_the_first_contact_is_only_for_a_person_without_a_player_id(
     assert await app.db.pool.fetchval("SELECT count(*) FROM as_dialogs WHERE tg_id = $1", NEW) == 0
 
 
+@_NO_CONTACT
 async def test_second_contact_without_an_id_asks_as_the_first_but_stays_second(
         app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any]) -> None:
     old_message(fake, QUIET, "спасибо")
@@ -154,6 +161,7 @@ async def test_second_contact_without_an_id_asks_as_the_first_but_stays_second(
     assert await app.db.pool.fetchval("SELECT contact_protocol FROM rm_users WHERE tg_id = $1", QUIET) == "second"
 
 
+@_NO_CONTACT
 async def test_switched_off_autosup_sends_nothing(app_factory: AppFactory, fake: FakeTelegram,
                                                   cfg: dict[str, Any]) -> None:
     cfg["modules"]["autosup"]["enabled"] = False  # the quiet start: intake and roles only
@@ -170,6 +178,7 @@ async def _done(app: App) -> bool:
     return bool(await app.db.pool.fetchval("SELECT count(*) FROM protocol_runs WHERE status = 'done'"))
 
 
+@_NO_CONTACT
 async def test_an_id_in_the_first_message_is_taken_without_asking(app_factory: AppFactory, fake: FakeTelegram,
                                                                    cfg: dict[str, Any]) -> None:
     app = await as_app(app_factory, fake, cfg)
@@ -180,6 +189,7 @@ async def test_an_id_in_the_first_message_is_taken_without_asking(app_factory: A
     assert (await player_of(app, NEW))[1] == ["1234567890"]
 
 
+@_NO_CONTACT
 async def test_an_id_sent_within_the_grace_is_taken_without_asking(app_factory: AppFactory, fake: FakeTelegram,
                                                                    cfg: dict[str, Any]) -> None:
     app = await as_app(app_factory, fake, cfg)
@@ -246,6 +256,7 @@ def test_the_schedule_of_an_account() -> None:
             AS_accounts.parse(wrong)
 
 
+@_NO_CONTACT
 async def test_out_of_hours_only_the_away_reply_and_the_id_is_still_taken(
         app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any], tmp_path: Path) -> None:
     cfg["modules"]["autosup"]["config"]["accounts_dir"] = accounts_dir(tmp_path / "closed", {ACCOUNT: closed_today()})

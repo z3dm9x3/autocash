@@ -106,7 +106,7 @@
 | Таблица | Поля |
 |---|---|
 | `rm_roles` | `code`, `scope` (user/group), `title`, `policy` (только группы), `sort` |
-| `rm_users` | `user_id`, `tg_id` (уникальный), `username`, `role`, `source` (dm, cards, requisites, import:cmd, cli, seed, manual), `had_dm`, `contact_protocol` (first/second), `contact_at`, `created_at`, `updated_at`, `updated_by` |
+| `rm_users` | `user_id`, `tg_id` (уникальный), `username`, `role`, `source` (dm, cards, requisites, import:cmd, cli, seed, manual), `had_dm`, `created_at`, `updated_at`, `updated_by` |
 | `rm_groups` | `group_id`, `group_tg_id` (без минуса, уникальный), `title`, `role`, `casher_id` (позже), `updated_by` |
 | `rm_permissions` | `role`, `command` (`*` — все) |
 | `rm_history` | `at`, `author`, `entity` (user/group), `tg_id`, `before`, `after` |
@@ -117,20 +117,16 @@
 
 Ядро держит роли в памяти (`Directory`) и в файле `directory.json` рядом с буфером SQLite. При запуске оно сначала читает файл, затем RM загружает таблицы. Шлюз (какие группы читать) и права работают и без PostgreSQL. Изменить роль без PostgreSQL нельзя.
 
-## Протоколы первого и второго контакта (D-RM-11, D-RM-12)
+## Регистрация человека из лички (D-RM-11, D-RM-30)
 
-Срабатывают на личное сообщение человека любому аккаунту пула, если его TGID нет в `rm_users`:
+Личное сообщение человека любому аккаунту пула, если его TGID нет в `rm_users`: RM записывает его (`role = user`,
+`source = dm`, `had_dm = true`) и строку `rm_history` в одной транзакции (`ON CONFLICT DO NOTHING` — один раз на
+человека). Только запросы к базе: история диалога не проверяется, к Telegram RM не обращается, протоколов не создаёт.
 
-| TGID в `rm_users` | Переписка с аккаунтами раньше была | Что происходит |
-|---|---|---|
-| есть | — | ничего |
-| нет | нет | `contact.first` |
-| нет | была | `contact.second` |
-
-- «Была ли переписка» — сначала по нашей базе, затем один `getHistory` через лимитер; если Telegram не ответил — считаем «была».
-- RM первым записывает пользователя (`user`, `source=dm`) в той же транзакции, что и запуск протокола (`protocol_runs`), поэтому протокол срабатывает один раз на человека.
-- Другие модули участвуют, объявив `protocols = ["contact.first", ...]` и `on_protocol(...)`. Сейчас таких модулей нет: запуски фиксируются и закрываются.
-- Пользователю RM ничего не пишет. Импорт протоколы не запускает.
+- Протоколы `contact.first` / `contact.second` упразднены 2026-12-11 (D-RM-30): их слушал только выключенный Autosup 0.5,
+  проверка истории через `getHistory` внутри обработки давала `MODULE_TIMEOUT`. Колонки `contact_protocol`,
+  `contact_at` удалены (миграция `026_rm_drop_contact.sql`); старые строки `protocol_runs` с `contact.*` — история.
+- Пользователю RM ничего не пишет.
 
 ## Начальное заполнение (`RM_cli.py`)
 

@@ -9,6 +9,7 @@ from autocash.modules.api import Context, EntityDecl, Event, Module
 
 class DemoModule(Module):
     name: ClassVar[str] = "demo"
+    retry_safe: ClassVar[bool] = True  # every write goes through ctx (TZ-04)
     subscriptions: ClassVar[list[str]] = ["*"]
     entities: ClassVar[list[EntityDecl]] = [EntityDecl("demo.counter")]
     commands: ClassVar[list[str]] = ["ping"]

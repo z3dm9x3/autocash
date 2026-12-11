@@ -134,6 +134,7 @@ class UploaderCfg(Strict):
     batch_interval_ms: int = 100
     batch_max: int = 500
     retry_max_s: float = 5.0
+    max_text: int = 65536  # a record PostgreSQL did not take: its text is cut to this many characters (TZ-03)
 
 
 class WriterCfg(Strict):
@@ -149,6 +150,9 @@ class QueueCfg(Strict):
     commit_window: int = 500
     warn_len: int = 5000
     warn_lag_s: float = 5.0
+    # A module failed (MODULE_ERROR / MODULE_TIMEOUT): repeats after these pauses (TZ-04, D-QUEUE-1); a module
+    # with retry_safe = False gets only the first one. After the last - `failed`, the journal `errors`.
+    retry_delays_s: list[float] = [10.0, 60.0, 300.0]
 
 
 class ModuleCfg(Strict):
@@ -242,6 +246,7 @@ class OutboxCfg(Strict):
 class RetentionCfg(Strict):
     default_text_ttl_days: int = 90  # OPEN-QUESTION: FT-5.3
     trace_days: int = 30  # OPEN-QUESTION: FT-11.11
+    errors_days: int = 90  # the internal error journal `errors` (TZ-00, D-ERR-1)
 
 
 class SorterCfg(Strict):

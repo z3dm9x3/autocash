@@ -22,6 +22,7 @@ from autocash.core.backfill import Backfill
 from autocash.core.buffer.sqlite_buffer import BufferPragmaError, SqliteBuffer
 from autocash.core.commands.service import SystemCommands
 from autocash.core.config.loader import ConfigStore, Runtime
+from autocash.core.errors import PENDING_FILE, DailyReport, ErrorJournal
 from autocash.core.extractor.extractor import CompiledManifest, extract
 from autocash.core.gateway.gateway import Gateway, OwnMessages
 from autocash.core.outbox.OBX_outbox import Outbox
@@ -112,6 +113,11 @@ class App:
         self.poller = Poller(self.store, self.pool, self.scheduler)
         self.outbox = Outbox(self.store, self.db, self.writer, self.own, self.pool, self.scheduler)
         self.alerts = Alerts(self.store, self.db, self.writer, self.outbox)
+        # The internal error journal and the daily report 00:00 (TZ-00, D-ERR-1).
+        self.errors = ErrorJournal(self.db, self.writer, Path(sqlite_path).parent / PENDING_FILE)
+        self.daily_report = DailyReport(lambda: self.store.current.config.report_timezone, self.db,
+                                        lambda conn, c, key: self.alerts.insert(conn, c, dedup_key=key, priority=10),
+                                        self.outbox.enqueue)
         self.protocols = Protocols(self.db, lambda: self.modules, self.alerts.logs,  # D-RM-12
                                    self._module_enabled)
         self.outbox.on_failure = self.alerts.logs  # OBX_Finalized: final failures (D-OBX-4)
@@ -125,7 +131,8 @@ class App:
         self.pool.bind(self.gateway.on_event, self.alerts.alarm, self.alerts.logs)
         self.pool.subscribe(self.scheduler.request)
         self.pool.subscribe(self.outbox.on_pool_change)
-        self.queues = QueueManager(self.store, self.db, self.writer, self.outbox.enqueue, self.alerts.logs)
+        self.queues = QueueManager(self.store, self.db, self.writer, self.outbox.enqueue, self.alerts.logs,
+                                   self.errors.record)
         # Debug and control commands are a core module (stage 1c).
         self.commands = SystemCommands(self)
         self.modules: list[Module] = []
@@ -138,7 +145,8 @@ class App:
         self.web = WebAdmin(self)  # stage 5: started when `web.enabled`
         self.sorter = Sorter(self.store, self.db, self.writer, self.queues.dispatch, self.queues.subscribers,
                              self.alerts.debug)
-        self.uploader = Uploader(self.store, self.buffer, self.db, self.sorter.submit, self.sorter.recover_nowait)
+        self.uploader = Uploader(self.store, self.buffer, self.db, self.sorter.submit, self.sorter.recover_nowait,
+                                 self.errors.record)
         self._maintenance_interval = maintenance_interval_s
         self._tasks: list[asyncio.Task[Any]] = []
         self._bg: set[asyncio.Task[Any]] = set()
@@ -205,6 +213,7 @@ class App:
     async def _start_pipeline(self) -> None:
         await self.db.wait_available()
         await self.db.migrate({m.name: m.migrations for m in self.modules if m.migrations is not None})
+        await self._flush_errors()
         for module in self.modules:
             await module.start()  # e.g. Role Manager loads the directory before any event is handled
         self.protocols.start()
@@ -225,6 +234,7 @@ class App:
                 self._tasks.append(asyncio.create_task(self._periodic(module, module.periodic_s),
                                                        name=f"periodic-{module.name}"))
         self._tasks.append(asyncio.create_task(self._maintenance(), name="maintenance"))
+        self._tasks.append(asyncio.create_task(self.daily_report.run(), name="daily-report"))
         if self.store.current.config.web.enabled:
             try:
                 await self.web.start()
@@ -263,6 +273,7 @@ class App:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(self.writer.flush(), 3.0)
         await self.writer.stop(drain=False)
+        self.errors.close()  # records not yet committed -> data/errors.pending.jsonl (TZ-00)
         await self.buffer.stop()
         await self.db.close()
         shutdown_executor()
@@ -278,14 +289,15 @@ class App:
         self.pool.reconcilers.append(module.reconcile)
         module.bind(Services(self.db, self._reread, self.alerts.logs, lambda: self.store.current,
                              self.outbox.enqueue, lambda account_id: str(self.pool.state(account_id)),
-                             self._dialog_history, self.protocols.wake, self._create_outbound,
+                             self.protocols.wake, self._create_outbound,
                              self._read_dialog,
                              self._express if module.express_path or module.draft_path else None,
                              read_history=self._read_history, deliver_history=self._deliver_history,
                              download=self._download,
                              chats=self._chats, resolve=self._resolve,
                              accounts=self._active_accounts, usernames=self._usernames,
-                             read_messages=self._read_messages))
+                             read_messages=self._read_messages,
+                                  error=partial(self._module_error, module.name)))
         if module.reaction_path:
             self.gateway.reaction_hooks.append(module.reaction)
         if module.callback_path:
@@ -302,6 +314,10 @@ class App:
         if resolver is not None:
             self.commands.resolvers.append(resolver)
         self.modules.append(module)
+
+    def _module_error(self, module: str, kind: str, **kwargs: Any) -> str:
+        """Services.error of a module: the journal record with the module filled in (TZ-00)."""
+        return self.errors.record(kind, module, module=module, **kwargs)
 
     def _module_enabled(self, name: str) -> bool:
         mcfg = self.store.current.config.modules.get(name)
@@ -398,20 +414,6 @@ class App:
             raise TelegramError("ACCOUNT_GONE", f"account {account_id} is not in the pool")
         await self.pool.deliver(acc, sorted(events, key=lambda e: e.msg_id))
 
-    async def _dialog_history(self, account_id: int, chat_id: int, before_msg_id: int) -> bool | None:
-        """Did the private dialog have messages before this one? One getHistory (limit 1, the oldest
-        message) through the limiter of the account; None when it can not be told (D-RM-11)."""
-        acc = self.pool.accounts.get(account_id)
-        if acc is None:
-            return None
-        try:
-            oldest = await acc.limiter.call(READ, "getHistory", partial(
-                acc.client.get_history, chat_id, 0, datetime(2013, 8, 1, tzinfo=UTC), 1))
-        except Exception:
-            log.warning("history of dialog %s via %s is not known", chat_id, account_id, exc_info=True)
-            return None
-        return bool(oldest) and oldest[0].msg_id < before_msg_id
-
     async def _reread(self, chat_id: int, msg_ids: list[int]) -> bool:
         return await self.pool.reread(chat_id, msg_ids, self.scheduler.account_for("read", chat_id))
 
@@ -473,6 +475,7 @@ class App:
 
     def _on_db_change(self, available: bool, detail: str) -> None:
         if available:
+            self._spawn(self._flush_errors(), "errors-flush")
             if self.ready.is_set():
                 self.alerts.logs(logcard.card("Ядро", "PostgreSQL снова доступен", logcard.SUCCESS)
                                  .row("", "выгружаю накопленное из SQLite"))
@@ -515,8 +518,18 @@ class App:
                     log.exception("maintenance failed")
             await asyncio.sleep(self._maintenance_interval)
 
+    async def _flush_errors(self) -> None:
+        """Records of the error journal made while PostgreSQL was down -> the table (TZ-00)."""
+        try:
+            await self.errors.flush_pending()
+        except Exception as exc:
+            if not is_connection_error(exc):
+                log.exception("errors: the pending records were not loaded")
+
     async def run_maintenance(self) -> None:
         cfg = self.store.current.config
+        await self._flush_errors()
+        await self.errors.purge(cfg.retention.errors_days)
         await self.buffer.purge(cfg.buffer.retention_hours * 3600)
         self._flush_presence()
         # FT-5.3: the text is removed when its term expires; extracted fields stay forever.
