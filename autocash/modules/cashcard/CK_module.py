@@ -232,7 +232,8 @@ class CashcardModule(Module):
         kassa = parsed.get("method")
         if deposit is not None and self.cfg().kassa_from_orders:
             found = await pool.fetchval(
-                "SELECT k.kassa FROM orders_deposits d JOIN orders_kassas k USING (chat_id) WHERE d.deposit_id = $1",
+                "SELECT k.kassa FROM orders_v_deposits d JOIN orders_v_kassas k USING (chat_id) "
+                "WHERE d.deposit_id = $1",
                 deposit)
             kassa = found or await CK_eyes.kassa_of(pool, kassa)
         tg = parsed.get("tg_id")
@@ -398,7 +399,7 @@ class CashcardModule(Module):
             src = (row["src_chat"], row["src_msg"])
             if src[0] is None and row["deposit_id"] is not None:
                 found = await pool.fetchrow(
-                    "SELECT chat_id, msg_id FROM orders_deposit_messages WHERE deposit_id = $1 AND kind IN "
+                    "SELECT chat_id, msg_id FROM orders_v_deposit_messages WHERE deposit_id = $1 AND kind IN "
                     "('request', 'receipt') ORDER BY kind = 'request' DESC, msg_id LIMIT 1", row["deposit_id"])
                 if found is not None:
                     src = (found["chat_id"], found["msg_id"])
@@ -571,8 +572,8 @@ class CashcardModule(Module):
             "SELECT * FROM ck_boards WHERE chat_id = $1 AND day = $2 ORDER BY slot", chat, day)}
         rows = await pool.fetch(
             "SELECT c.mel_id, c.amount, coalesce(k.kassa, c.kassa) AS kassa, c.deposits_ok, c.card_msg_id, "
-            "c.dove_at, c.created_at FROM ck_cards c LEFT JOIN orders_deposits d ON d.deposit_id = c.deposit_id "
-            "LEFT JOIN orders_kassas k ON k.chat_id = d.chat_id "
+            "c.dove_at, c.created_at FROM ck_cards c LEFT JOIN orders_v_deposits d ON d.deposit_id = c.deposit_id "
+            "LEFT JOIN orders_v_kassas k ON k.chat_id = d.chat_id "
             "WHERE c.chat_id = $1 "
             "AND c.role = 'failcheck' AND c.removed_at IS NULL AND (c.closed_at IS NULL OR c.dove_at >= $2) "
             "ORDER BY c.created_at, c.id", chat, boards[0]["created_at"])

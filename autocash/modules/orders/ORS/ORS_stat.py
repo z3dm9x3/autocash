@@ -50,7 +50,7 @@ FROM d
 # of the kassa when one is asked - the kassa that sends the request into its own sup; a card taken off (👀 removed) is
 # not an appeal.
 APPEALS_CASHCARD_SQL = """
-SELECT count(DISTINCT coalesce(c.deposit_id::text, c.id::text)) FROM ck_cards c
+SELECT count(DISTINCT coalesce(c.deposit_id::text, c.id::text)) FROM ck_v_cards c
 WHERE c.role = 'sup' AND c.removed_at IS NULL
   AND ($1::timestamptz IS NULL OR c.created_at >= $1) AND ($2::timestamptz IS NULL OR c.created_at < $2)
   AND ($3::text IS NULL OR lower(c.kassa) = lower($3))
@@ -109,7 +109,7 @@ def period(q: ORS_args.Query) -> tuple[datetime | None, datetime | None]:
 
 
 async def appeals_cashcard(db: Any, args: tuple[Any, ...], kassa: str | None) -> int | None:
-    if await db.fetchval("SELECT to_regclass('ck_cards') IS NULL"):
+    if await db.fetchval("SELECT to_regclass('ck_v_cards') IS NULL"):
         return None
     return int(await db.fetchval(APPEALS_CASHCARD_SQL, args[0], args[1], kassa))
 

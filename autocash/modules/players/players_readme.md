@@ -136,3 +136,7 @@ modules:
 | `players_store.py` | граф: `add_link`, `set_state`, `heal`, `staff_links` (связи юзеров, ставших персоналом), чтение (`player_of`, `current`, `idents`, `resolve`), имена и отметки |
 | `players_migrations/001_players_graph.sql` | таблицы и перенос известных пар |
 | `players_tests/players_test_graph.py` | граф на настоящем PostgreSQL |
+
+## Контракты (ТЗ-14, D-ARCH-1)
+
+Другие модули читают данные этого модуля только через представления `players_v_*` и пишут только через его функции; список — `knowledge/contracts.md`. Изменение колонки, видимой в представлении, — правка представления в той же миграции.

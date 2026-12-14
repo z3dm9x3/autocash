@@ -34,11 +34,11 @@ PRIORITY = 20  # the lowest (customer 2026-12-10): lower goes first, the usual i
 async def _messages(pool: Any, chat: int, key: str) -> list[int]:
     """Every message of the request in its group (both copies in a basic group)."""
     if key.startswith("d:"):
-        rows = await pool.fetch("SELECT msg_id FROM orders_deposit_messages WHERE chat_id = $1 AND deposit_id = $2 "
+        rows = await pool.fetch("SELECT msg_id FROM orders_v_deposit_messages WHERE chat_id = $1 AND deposit_id = $2 "
                                 "AND kind IN ('request', 'receipt')", chat, int(key[2:]))
     else:
         main = int(key.rsplit(":", 1)[1])
-        rows = await pool.fetch("SELECT msg_id FROM orders_withdrawals WHERE chat_id = $1 "
+        rows = await pool.fetch("SELECT msg_id FROM orders_v_withdrawals WHERE chat_id = $1 "
                                 "AND orders_ww_main(chat_id, msg_id) = $2", chat, main)
     return sorted({int(r["msg_id"]) for r in rows})
 

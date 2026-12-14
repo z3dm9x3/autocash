@@ -65,50 +65,50 @@ async def _exists(pool: Any, sql: str, *args: Any) -> bool:
 
 
 async def mel_known(pool: Any, mel: str) -> bool:
-    return (await _exists(pool, "SELECT EXISTS (SELECT 1 FROM players_links WHERE mel_id = $1)", mel)
-            or await _exists(pool, "SELECT EXISTS (SELECT 1 FROM orders_deposits WHERE mel_id = $1)", mel))
+    return (await _exists(pool, "SELECT EXISTS (SELECT 1 FROM players_v_links WHERE mel_id = $1)", mel)
+            or await _exists(pool, "SELECT EXISTS (SELECT 1 FROM orders_v_deposits WHERE mel_id = $1)", mel))
 
 
 async def tg_known(pool: Any, tg: int) -> bool:
-    return (await _exists(pool, "SELECT EXISTS (SELECT 1 FROM rm_users WHERE tg_id = $1)", tg)
-            or await _exists(pool, "SELECT EXISTS (SELECT 1 FROM players_links WHERE tg_id = $1)", tg))
+    return (await _exists(pool, "SELECT EXISTS (SELECT 1 FROM rm_v_users WHERE tg_id = $1)", tg)
+            or await _exists(pool, "SELECT EXISTS (SELECT 1 FROM players_v_links WHERE tg_id = $1)", tg))
 
 
 async def player_known(pool: Any, pid: int) -> int | None:
     """The current PlayerID of a number (an old one joined into another points at it); None: no such player."""
-    row = await pool.fetchrow("SELECT player_id, merged_into FROM players WHERE player_id = $1", pid)
+    row = await pool.fetchrow("SELECT player_id, merged_into FROM players_v_players WHERE player_id = $1", pid)
     if row is None:
         return None
     return int(row["merged_into"]) if row["merged_into"] is not None else int(row["player_id"])
 
 
 async def player_of(pool: Any, kind: str, value: str | int) -> int | None:
-    pid = await pool.fetchval("SELECT player_id FROM players_nodes WHERE kind = $1 AND value = $2", kind, str(value))
+    pid = await pool.fetchval("SELECT player_id FROM players_v_nodes WHERE kind = $1 AND value = $2", kind, str(value))
     return None if pid is None else int(pid)
 
 
 async def idents(pool: Any, pid: int) -> tuple[list[str], list[int]]:
-    rows = await pool.fetch("SELECT kind, value FROM players_nodes WHERE player_id = $1", pid)
+    rows = await pool.fetch("SELECT kind, value FROM players_v_nodes WHERE player_id = $1", pid)
     mels = sorted(r["value"] for r in rows if r["kind"] == "mel")
     tgs = sorted(int(r["value"]) for r in rows if r["kind"] == "tg")
     return mels, tgs
 
 
 async def deposits_by_mel(pool: Any, mels: list[str]) -> dict[str, int]:
-    rows = await pool.fetch("SELECT mel_id, count(*) AS n FROM orders_deposits WHERE mel_id = ANY($1::text[]) "
+    rows = await pool.fetch("SELECT mel_id, count(*) AS n FROM orders_v_deposits WHERE mel_id = ANY($1::text[]) "
                             "AND status = 'success' GROUP BY mel_id", mels)
     return {r["mel_id"]: int(r["n"]) for r in rows}
 
 
 async def deposits_by_tg(pool: Any, tgs: list[int]) -> dict[int, int]:
-    rows = await pool.fetch("SELECT tg_id, count(*) AS n FROM orders_deposits WHERE tg_id = ANY($1::bigint[]) "
+    rows = await pool.fetch("SELECT tg_id, count(*) AS n FROM orders_v_deposits WHERE tg_id = ANY($1::bigint[]) "
                             "AND status = 'success' GROUP BY tg_id", tgs)
     return {int(r["tg_id"]): int(r["n"]) for r in rows}
 
 
 async def withdrawals(pool: Any, mel: str) -> int:
     return int(await pool.fetchval(
-        "SELECT count(*) FROM orders_withdrawals WHERE mel_id = $1 AND result = 'success'", mel))
+        "SELECT count(*) FROM orders_v_withdrawals WHERE mel_id = $1 AND result = 'success'", mel))
 
 
 async def tickets(pool: Any, mels: list[str], tgs: list[int]) -> list[tuple[str, str | None]]:
@@ -120,26 +120,26 @@ async def tickets(pool: Any, mels: list[str], tgs: list[int]) -> list[tuple[str,
         "      OR o.dedup_key LIKE 'autosup:wwticket:' || t.id || ':post:edit:%') "
         "    AND o.status = 'delivered' AND o.delivered_msg_id IS NOT NULL "
         "  ORDER BY o.finished_at DESC, o.id DESC LIMIT 1) AS msg "
-        "FROM ts_tickets t WHERE t.mel_id = ANY($1::text[]) OR t.tg_id = ANY($2::bigint[]) "
+        "FROM ts_v_tickets t WHERE t.mel_id = ANY($1::text[]) OR t.tg_id = ANY($2::bigint[]) "
         "ORDER BY t.created_at DESC, t.id DESC", mels, tgs)
     return [(str(r["code"]), link(int(r["post_chat"]), int(r["msg"]))
              if r["post_chat"] is not None and r["msg"] is not None else None) for r in rows]
 
 
 async def users(pool: Any, tgs: Iterable[int]) -> dict[int, Any]:
-    """tg -> {role, scamer, username}; the username from rm_users, else the last one seen (players_names)."""
+    """tg -> {role, scamer, username}; the username from rm_v_users, else the last one seen (players_v_names)."""
     rows = await pool.fetch(
         "SELECT x.tg AS tg_id, u.role, coalesce(u.scamer, false) AS scamer, coalesce(nullif(u.username, ''), "
-        "  (SELECT n.username FROM players_names n WHERE n.tg_id = x.tg AND n.username <> '' "
+        "  (SELECT n.username FROM players_v_names n WHERE n.tg_id = x.tg AND n.username <> '' "
         "   ORDER BY n.seen_at DESC LIMIT 1)) AS username "
-        "FROM unnest($1::bigint[]) x(tg) LEFT JOIN rm_users u ON u.tg_id = x.tg", list(tgs))
+        "FROM unnest($1::bigint[]) x(tg) LEFT JOIN rm_v_users u ON u.tg_id = x.tg", list(tgs))
     return {int(r["tg_id"]): r for r in rows}
 
 
 async def kassas(pool: Any, tgs: Iterable[int]) -> list[str]:
     rows = await pool.fetch(
-        "SELECT DISTINCT coalesce(c.kassa, k.title, c.chat_id::text) AS kassa FROM orders_kassa_cashiers c "
-        "LEFT JOIN orders_kassas k ON k.chat_id = c.chat_id WHERE c.tg_id = ANY($1::bigint[]) ORDER BY 1",
+        "SELECT DISTINCT coalesce(c.kassa, k.title, c.chat_id::text) AS kassa FROM orders_v_kassa_cashiers c "
+        "LEFT JOIN orders_v_kassas k ON k.chat_id = c.chat_id WHERE c.tg_id = ANY($1::bigint[]) ORDER BY 1",
         list(tgs))
     return [str(r["kassa"]) for r in rows]
 
@@ -178,16 +178,16 @@ async def user_card(pool: Any, arg: str) -> tuple[str, Entities]:
     if await mel_known(pool, arg):
         mel = arg
         tg = await pool.fetchval(
-            "SELECT l.tg_id FROM players_links l WHERE l.mel_id = $1 ORDER BY (l.state = 'active') DESC, "
-            "(SELECT count(*) FROM orders_deposits d WHERE d.tg_id = l.tg_id AND d.mel_id = $1 "
+            "SELECT l.tg_id FROM players_v_links l WHERE l.mel_id = $1 ORDER BY (l.state = 'active') DESC, "
+            "(SELECT count(*) FROM orders_v_deposits d WHERE d.tg_id = l.tg_id AND d.mel_id = $1 "
             "AND d.status = 'success') DESC, l.last_seen DESC LIMIT 1", mel)
         if tg is None:
-            tg = await pool.fetchval("SELECT tg_id FROM orders_deposits WHERE mel_id = $1 AND tg_id IS NOT NULL "
+            tg = await pool.fetchval("SELECT tg_id FROM orders_v_deposits WHERE mel_id = $1 AND tg_id IS NOT NULL "
                                      "ORDER BY created_at DESC NULLS LAST LIMIT 1", mel)
     elif arg.isdigit() and await tg_known(pool, int(arg)):
         tg = int(arg)
         mels = [r["mel_id"] for r in await pool.fetch(
-            "SELECT mel_id FROM players_links WHERE tg_id = $1 ORDER BY (state = 'active') DESC, last_seen DESC", tg)]
+            "SELECT mel_id FROM players_v_links WHERE tg_id = $1 ORDER BY (state = 'active') DESC, last_seen DESC", tg)]
         if mels:
             counts = await deposits_by_mel(pool, mels)
             mel = max(mels, key=lambda m: counts.get(m, 0))  # the main account: the most deposits
@@ -252,7 +252,7 @@ async def player_card(pool: Any, arg: str) -> tuple[str, Entities]:
             card.add(f"Использует так же: {more(order[1:], SHOWN_IDS)}")
     # The cashiers behind the MelIDs of the player: their links are staff, so they are not in players_nodes.
     staff_tgs = [int(r["tg_id"]) for r in await pool.fetch(
-        "SELECT DISTINCT tg_id FROM players_links WHERE mel_id = ANY($1::text[]) AND state = 'staff'", mels)]
+        "SELECT DISTINCT tg_id FROM players_v_links WHERE mel_id = ANY($1::text[]) AND state = 'staff'", mels)]
     roles = await users(pool, set(tgs) | set(staff_tgs))
     if tgs:
         per_tg = await deposits_by_tg(pool, tgs)
@@ -281,9 +281,9 @@ async def group_card(pool: Any, arg: str, titles: dict[int, str | None]) -> tupl
         return f"Не найдено: {raw} — ID группы — число.", []
     group = bare(int(raw)) if raw.startswith("-") else bare(-int(raw)) if raw.startswith("100") else int(raw)
     marked = [-group, int(f"-100{group}")]
-    row = await pool.fetchrow("SELECT title, role FROM rm_groups WHERE group_tg_id = $1", group)
+    row = await pool.fetchrow("SELECT title, role FROM rm_v_groups WHERE group_tg_id = $1", group)
     kassa = await pool.fetchrow(
-        "SELECT coalesce(kassa, title) AS kassa, title FROM orders_kassas WHERE chat_id = ANY($1::bigint[]) "
+        "SELECT coalesce(kassa, title) AS kassa, title FROM orders_v_kassas WHERE chat_id = ANY($1::bigint[]) "
         "ORDER BY chat_id LIMIT 1", marked)
     title = next((titles[c] for c in marked if titles.get(c)), None)
     title = title or (row["title"] if row is not None else None) or (kassa["title"] if kassa is not None else None)

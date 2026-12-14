@@ -2,7 +2,7 @@
 
 Top Pay writes no «✅ Успех» into its card: the deposit is approved by the separate message «✅ Депозит принят #N»
 and rejected by a cancel of the cashier after the receipt (knowledge/deposits.md §14). orders keeps that result in
-`orders_deposits.status` (success / rejected); the tick of Cashcard reads it and puts the reaction on the [ДЕПОЗИТ]
+`orders_v_deposits.status` (success / rejected); the tick of Cashcard reads it and puts the reaction on the [ДЕПОЗИТ]
 card with the receipt, through the Outbox, once per result. Cancels before the receipt and hanging deposits get none.
 """
 
@@ -28,9 +28,9 @@ async def sweep(mod: CashcardModule) -> None:
     # orders_deposits is big: only the rows changed since the last pass (the index on updated_at).
     started = await pool.fetchval("SELECT now()")
     rows = await pool.fetch(
-        "SELECT d.deposit_id, d.status, r.chat_id, r.msg_id FROM orders_deposits d "
+        "SELECT d.deposit_id, d.status, r.chat_id, r.msg_id FROM orders_v_deposits d "
         "CROSS JOIN ck_topay_since s "
-        "JOIN LATERAL (SELECT m.chat_id, m.msg_id FROM orders_deposit_messages m WHERE m.deposit_id = d.deposit_id "
+        "JOIN LATERAL (SELECT m.chat_id, m.msg_id FROM orders_v_deposit_messages m WHERE m.deposit_id = d.deposit_id "
         "  AND m.kind = 'receipt' ORDER BY (m.chat_id = d.chat_id) DESC, m.msg_id DESC LIMIT 1) r ON true "
         "LEFT JOIN ck_topay t ON t.deposit_id = d.deposit_id "
         f"WHERE d.updated_at >= s.mark - interval '{OVERLAP}' "

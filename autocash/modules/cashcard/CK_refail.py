@@ -67,7 +67,7 @@ async def run(mod: CashcardModule, chat: int, go: bool, account: int) -> str:
         if dep in already:
             continue
         rows = await pool.fetch(
-            "SELECT d.chat_id, d.msg_id FROM orders_deposit_messages d WHERE d.deposit_id = $1 "
+            "SELECT d.chat_id, d.msg_id FROM orders_v_deposit_messages d WHERE d.deposit_id = $1 "
             "AND d.kind IN ('request', 'receipt') ORDER BY d.kind = 'request' DESC, d.msg_id", dep)
         target = None
         for r in rows:

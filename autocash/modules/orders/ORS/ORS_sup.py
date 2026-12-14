@@ -4,7 +4,7 @@
     2. 09.12 13:02 DOP Pulpy 2003.00 — висит (2 ч 5 мин)
     Итого: 2 · 7003.00 · депозитов 1 · выводов 1
 
-The cards of sup stay in `ck_cards` after 👀 is taken off (`removed_at`): they are the record. A card closed with «+»
+The cards of sup stay in `ck_v_cards` after 👀 is taken off (`removed_at`): they are the record. A card closed with «+»
 is «закрыта». Arguments as /stat (ORS_args): a kassa, a period.
 """
 
@@ -20,7 +20,7 @@ LIMIT = 3900  # one message of Telegram (4096) with a margin
 
 SQL = """
 SELECT c.created_at, c.kind, c.kassa, c.amount, c.removed_at, c.closed_at, c.closed_by
-FROM ck_cards c
+FROM ck_v_cards c
 WHERE c.role = 'sup' AND ($1::timestamptz IS NULL OR c.created_at >= $1)
   AND ($2::timestamptz IS NULL OR c.created_at < $2)
   AND ($3::text IS NULL OR lower(c.kassa) = lower($3))
@@ -78,7 +78,7 @@ async def run(db: Any, words: list[str], today: Any, now: datetime | None = None
     """The messages of /stat sup; ValueError is the text of the answer to the person."""
     q = ORS_args.parse(words, today)
     title = None if q.kassa is None else (await ORS_stat.find_kassa(db, q.kassa))[0]
-    if await db.fetchval("SELECT to_regclass('ck_cards') IS NULL"):
+    if await db.fetchval("SELECT to_regclass('ck_v_cards') IS NULL"):
         raise ValueError("Обращения sup не ведутся: модуль Cashcard не загружен.")
     start, end = ORS_stat.period(q)
     rows = await db.fetch(SQL, start, end, title)

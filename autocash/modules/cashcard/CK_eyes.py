@@ -36,8 +36,8 @@ SUP = "sup"
 
 
 KASSA_OF_METHOD = (
-    "SELECT k.kassa FROM (SELECT chat_id FROM orders_deposits WHERE method = $1 ORDER BY deposit_id DESC LIMIT 50) d "
-    "JOIN orders_kassas k USING (chat_id) GROUP BY k.kassa ORDER BY count(*) DESC LIMIT 1")
+    "SELECT k.kassa FROM (SELECT chat_id FROM orders_v_deposits WHERE method = $1 ORDER BY deposit_id DESC LIMIT 50) d "
+    "JOIN orders_v_kassas k USING (chat_id) GROUP BY k.kassa ORDER BY count(*) DESC LIMIT 1")
 
 
 async def kassa_of(pool: Any, method: str | None) -> str | None:
@@ -50,13 +50,13 @@ async def kassa_of(pool: Any, method: str | None) -> str | None:
 
 async def order_of(pool: Any, chat_id: int, msg_id: int) -> tuple[str, str] | None:
     """(order_key, kind) of a request card: a deposit (triangle or receipt) or a withdrawal; None - not a request."""
-    dep = await pool.fetchval("SELECT deposit_id FROM orders_deposit_messages WHERE chat_id = $1 AND msg_id = $2 "
+    dep = await pool.fetchval("SELECT deposit_id FROM orders_v_deposit_messages WHERE chat_id = $1 AND msg_id = $2 "
                               "AND kind IN ('request', 'receipt')", chat_id, msg_id)
     if dep is not None:
         return f"d:{dep}", "deposit"
     # One key for the twins of a basic group (a message per account, D-ORDERS-19): 👀 seen by two accounts is one
     # request, one card.
-    main = await pool.fetchval("SELECT orders_ww_main(chat_id, msg_id) FROM orders_withdrawals WHERE chat_id = $1 "
+    main = await pool.fetchval("SELECT orders_ww_main(chat_id, msg_id) FROM orders_v_withdrawals WHERE chat_id = $1 "
                                "AND msg_id = $2", chat_id, msg_id)
     if main is not None:
         return f"w:{chat_id}:{main}", "withdrawal"
@@ -185,12 +185,12 @@ async def _order_kassa(mod: CashcardModule, kind: str, key: str) -> str | None:
     pool = mod.svc.db.pool
     if kind == "deposit":
         row = await pool.fetchrow(
-            "SELECT k.kassa, d.method FROM orders_deposits d LEFT JOIN orders_kassas k ON k.chat_id = d.chat_id "
+            "SELECT k.kassa, d.method FROM orders_v_deposits d LEFT JOIN orders_v_kassas k ON k.chat_id = d.chat_id "
             "WHERE d.deposit_id = $1", int(key[2:]))
     else:
         chat, msg = (int(x) for x in key[2:].split(":"))
         row = await pool.fetchrow(
-            "SELECT k.kassa, w.method FROM orders_withdrawals w LEFT JOIN orders_kassas k ON k.chat_id = w.chat_id "
+            "SELECT k.kassa, w.method FROM orders_v_withdrawals w LEFT JOIN orders_v_kassas k ON k.chat_id = w.chat_id "
             "WHERE w.chat_id = $1 AND w.msg_id = $2", chat, msg)
     if row is None:
         return None
@@ -199,7 +199,7 @@ async def _order_kassa(mod: CashcardModule, kind: str, key: str) -> str | None:
 
 async def sup_kassas(mod: CashcardModule) -> dict[int, str]:
     """The groups sup of one kassa (`/grole <ID> sup <КАССА>`, D-RM-29): marked chat id -> the kassa."""
-    rows = await mod.svc.db.pool.fetch("SELECT group_tg_id, sup_kassa FROM rm_groups WHERE sup_kassa IS NOT NULL")
+    rows = await mod.svc.db.pool.fetch("SELECT group_tg_id, sup_kassa FROM rm_v_groups WHERE sup_kassa IS NOT NULL")
     bound = {int(r["group_tg_id"]): str(r["sup_kassa"]) for r in rows}
     return {c: bound[bare_group_id(c)] for c in mod._groups(SUP) if bare_group_id(c) in bound}
 
@@ -257,20 +257,22 @@ async def _deposit_card(mod: CashcardModule, sup: int, deposit: int, ev: RawEven
         return back
     pool = mod.svc.db.pool
     text = await pool.fetchval(
-        "SELECT m.text FROM orders_deposit_messages d JOIN messages m ON m.chat_id = d.chat_id AND m.msg_id = d.msg_id "
+        "SELECT m.text FROM orders_v_deposit_messages d "
+        "JOIN messages m ON m.chat_id = d.chat_id AND m.msg_id = d.msg_id "
         "WHERE d.deposit_id = $1 AND d.kind IN ('request', 'receipt') AND m.text IS NOT NULL "
         "ORDER BY d.kind = 'receipt' DESC, m.version DESC LIMIT 1", deposit)
     parsed = json.loads(await pool.fetchval("SELECT orders_parse($1::text, NULL)::text", text) or "{}") if text else {}
     dep = await pool.fetchrow(
         "SELECT d.tg_id, d.mel_id, d.user_name, coalesce(d.receipt_amount, d.amount) AS amount, d.method, k.kassa "
-        "FROM orders_deposits d LEFT JOIN orders_kassas k ON k.chat_id = d.chat_id WHERE d.deposit_id = $1", deposit)
+        "FROM orders_v_deposits d LEFT JOIN orders_v_kassas k ON k.chat_id = d.chat_id WHERE d.deposit_id = $1",
+        deposit)
     tg = parsed.get("tg_id") or (dep["tg_id"] if dep is not None else None)
     kassa = (dep["kassa"] if dep is not None and mod.cfg().kassa_from_orders else None) or await kassa_of(
         pool, parsed.get("method") or (dep["method"] if dep is not None else None))
     reason = None
     if role == FAILCHECK:  # the 15 minutes are written into a later version of the triangle (D-CK-15)
         every = await pool.fetch(
-            "SELECT m.text FROM orders_deposit_messages d JOIN messages m ON m.chat_id = d.chat_id "
+            "SELECT m.text FROM orders_v_deposit_messages d JOIN messages m ON m.chat_id = d.chat_id "
             "AND m.msg_id = d.msg_id WHERE d.deposit_id = $1 AND m.text IS NOT NULL", deposit)
         reason = T.auto_reason("\n".join(r["text"] for r in every), mod.cfg().auto_reasons)
     card_id: int | None = await pool.fetchval(
@@ -307,8 +309,8 @@ async def _withdrawal_card(mod: CashcardModule, sup: int, key: str, ev: RawEvent
     pool = mod.svc.db.pool
     _, chat, msg = key.split(":")
     w = await pool.fetchrow(
-        "SELECT w.tg_id, w.mel_id, w.user_name, w.amount, w.method, w.code, k.kassa FROM orders_withdrawals w "
-        "LEFT JOIN orders_kassas k ON k.chat_id = w.chat_id WHERE w.chat_id = $1 AND w.msg_id = $2",
+        "SELECT w.tg_id, w.mel_id, w.user_name, w.amount, w.method, w.code, k.kassa FROM orders_v_withdrawals w "
+        "LEFT JOIN orders_v_kassas k ON k.chat_id = w.chat_id WHERE w.chat_id = $1 AND w.msg_id = $2",
         int(chat), int(msg))
     if w is None:
         return None
