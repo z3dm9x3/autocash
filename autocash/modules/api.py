@@ -221,6 +221,9 @@ class Module(ABC):
     retry_safe: ClassVar[bool] = False
     periodic_s: ClassVar[float | None] = None  # run `periodic()` this often, if set
     migrations: ClassVar[Path | None] = None  # the module's own SQL migrations (P-1: not in the core)
+    # The stores this module keeps its data in: module -> its migrations. They are applied first, even when that module
+    # is not connected (TZ-13: Autosup 1.0 keeps its appeals in Ticket System).
+    migrate_after: ClassVar[dict[str, Path]] = {}
     # An exception module (D-QK-1): `express()` sees every live new message in the Gateway, before the
     # buffer, and may write through the express lane of the Outbox (Services.express).
     express_path: ClassVar[bool] = False

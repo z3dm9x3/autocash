@@ -40,6 +40,28 @@ def is_connection_error(exc: BaseException) -> bool:
     )
 
 
+def migration_order(modules: dict[str, Path], after: dict[str, tuple[str, ...]]) -> list[str]:
+    """The modules by name, each after the connected modules it depends on (a cycle is an error)."""
+    out: list[str] = []
+    state: dict[str, int] = {}
+
+    def visit(name: str) -> None:
+        if state.get(name) == 2:
+            return
+        if state.get(name) == 1:
+            raise ValueError(f"a cycle of migration dependencies at {name}")
+        state[name] = 1
+        for dep in sorted(after.get(name, ())):
+            if dep in modules:
+                visit(dep)
+        state[name] = 2
+        out.append(name)
+
+    for name in sorted(modules):
+        visit(name)
+    return out
+
+
 class Database:
     def __init__(self, dsn: str, *, max_size: int = 6, command_timeout: float = 10.0,
                  reports_timeout_ms: int = 1000, reports_size: int = 2, modules_size: int = 10,
@@ -174,11 +196,14 @@ class Database:
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, max_retry_s)
 
-    async def migrate(self, modules: dict[str, Path] | None = None) -> list[str]:
-        """Core migrations, then the migrations of connected modules (named "<module>/<file>")."""
+    async def migrate(self, modules: dict[str, Path] | None = None,
+                      after: dict[str, tuple[str, ...]] | None = None) -> list[str]:
+        """Core migrations, then the migrations of connected modules (named "<module>/<file>"): by name, but a module
+        listed in `after` goes after the connected modules it depends on (TZ-13: Autosup 1.0 after Ticket System)."""
         applied: list[str] = []
         files = [(f.name, f) for f in sorted(MIGRATIONS_DIR.glob("*.sql"))]
-        for module, directory in sorted((modules or {}).items()):
+        for module in migration_order(modules or {}, after or {}):
+            directory = (modules or {})[module]
             files += [(f"{module}/{f.name}", f) for f in sorted(directory.glob("*.sql"))]
         async with self.pool.acquire() as conn:
             await conn.execute(

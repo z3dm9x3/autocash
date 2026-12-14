@@ -25,12 +25,12 @@ MODULES = {"cashcard": "modules/cashcard", "index": "modules/index", "orders": "
 # Not converted yet (TZ-14 step 5 order: AS1 / TS with TZ-13, then RM, SS; the rest after): module -> objects.
 EXCEPTIONS: dict[str, set[str]] = {
     "autosup_1_0": {"orders_deposit_messages", "orders_deposits", "orders_kassas", "orders_paid", "orders_withdrawals",
-                    "players", "players_links", "players_nodes", "rm_users", "ts_appeals", "ts_journal", "ts_search"},
+                    "players", "players_links", "players_nodes", "rm_users"},
     "bot": {"as1_appeals", "as1_case_types", "as1_categories", "as1_debug", "as1_drive", "as1_messages", "as1_stages",
             "orders_deposits", "orders_withdrawals", "players", "players_links", "players_nodes", "rm_users",
             "rm_groups", "bot_views"},
     "ticket_system": {"orders_deposit_messages", "orders_deposits", "orders_kassas", "orders_match",
-                      "orders_withdrawals", "players_links", "players_nodes", "rm_users", "as_account_settings"},
+                      "orders_withdrawals", "players_links", "players_nodes", "rm_users"},
 }
 REF = re.compile(r"\b(FROM|JOIN|UPDATE|INTO|DELETE FROM)\s+([a-z_][a-z0-9_]*)\b")
 

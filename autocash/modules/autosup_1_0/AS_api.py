@@ -17,6 +17,16 @@ from typing import Any, Protocol
 
 STAGE = "HANDOVER"  # «передано оператору»: the appeal waits for a person
 
+# The appeals are kept by Ticket System (TZ-13 part 3, D-AS-45, D-TS-17): as1_appeals / as1_messages are the views of
+# AS1 over its contracts. A message of the player finds the open appeal of its channel by FIND_OPEN (the channel
+# becomes the one that answers); a look without a message - by IS_OPEN. A message is kept by TAKE.
+FIND_OPEN = "SELECT ts_find_open($1::bigint, $2::bigint)"
+IS_OPEN = "SELECT appeal_id FROM ts_v_appeal_channels WHERE tg_id = $1 AND account_id = $2 AND open"
+TAKE = "SELECT ts_take($1::bigint, NULL, NULL, $2::bigint, $3, $4, $5, $6)"
+# The appeals that ever had the channel (pair) - the last one first.
+OF_CHANNEL = ("SELECT a.* FROM as1_appeals a WHERE a.id IN (SELECT appeal_id FROM ts_v_appeal_channels "
+              "WHERE tg_id = $1 AND account_id = $2)")
+
 
 class Channel(Protocol):
     """Who writes to the player of an appeal of another origin than the pool (the bot)."""
@@ -63,8 +73,7 @@ async def open_bot(pool: Any, tg_id: int, bot_id: int, *, category: str, case_ty
                    reason: str) -> int:
     """A new appeal of the bot; raises AppealOpen when the player has one open there (one per player and bot)."""
     async with pool.acquire() as conn, conn.transaction():
-        found = await conn.fetchval("SELECT id FROM as1_appeals WHERE tg_id = $1 AND account_id = $2 "
-                                    "AND status <> 'closed' FOR UPDATE", tg_id, bot_id)
+        found = await conn.fetchval(FIND_OPEN, tg_id, bot_id)
         if found is not None:
             raise AppealOpen(int(found))
         appeal_id: int = await conn.fetchval(
@@ -77,16 +86,14 @@ async def open_bot(pool: Any, tg_id: int, bot_id: int, *, category: str, case_ty
 
 async def active_bot(pool: Any, tg_id: int, bot_id: int) -> Any:
     """The open appeal of the player in the bot, or None."""
-    return await pool.fetchrow("SELECT * FROM as1_appeals WHERE tg_id = $1 AND account_id = $2 AND origin = 'bot' "
-                               "AND status <> 'closed'", tg_id, bot_id)
+    return await pool.fetchrow("SELECT * FROM as1_appeals WHERE id = (" + FIND_OPEN + ") AND origin = 'bot'",
+                               tg_id, bot_id)
 
 
 async def take_bot(pool: Any, appeal_id: int, msg_id: int, at: datetime, text: str, media: str | None = None,
                    file_name: str | None = None) -> None:
     """A message of the player kept in the appeal."""
-    await pool.execute("INSERT INTO as1_messages (appeal_id, msg_id, msg_date, text, media_type, file_name) "
-                       "VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
-                       appeal_id, msg_id, at, text, media, file_name)
+    await pool.execute(TAKE, appeal_id, msg_id, at, text, media, file_name)
     await pool.execute("UPDATE as1_appeals SET last_msg_at = greatest(coalesce(last_msg_at, $2), $2), "
                        "updated_at = now() WHERE id = $1", appeal_id, at)
 

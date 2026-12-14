@@ -2,22 +2,21 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from autocash.cli.run import AVAILABLE
+from autocash.core.app import module_migrations
 from autocash.core.storage.pg import Database
 
 
 async def test_empty_database_and_all_modules(pg_dsn: str) -> None:
-    modules: dict[str, Path] = {}
-    for name, cls in AVAILABLE.items():
-        if cls.migrations is not None:
-            modules[name] = cls.migrations
+    modules, after = module_migrations(cls() for cls in AVAILABLE.values())
+    assert set(modules) >= {"ticket_system", "autosup_1_0"}
     db = Database(pg_dsn)
     await db.connect()
     try:
-        first = await db.migrate(modules)
+        first = await db.migrate(modules, after)
         assert first and any("/" in m for m in first)  # the modules too, not only the core
-        assert await db.migrate(modules) == []
+        # TZ-13: the store of Ticket System before Autosup 1.0, which keeps its appeals there
+        assert first.index("ticket_system/018_ts_store.sql") < first.index("autosup_1_0/017_as1_on_ts.sql")
+        assert await db.migrate(modules, after) == []
     finally:
         await db.close()

@@ -27,7 +27,7 @@ from autocash.core import logcard
 from autocash.core.commands.rights import deny
 from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.core.trace.codes import Reason, Status
-from autocash.modules.autosup_1_0 import AS_search
+from autocash.modules.autosup_1_0 import AS_api, AS_search
 from autocash.modules.autosup_1_0.AS_search import Deposit
 
 if TYPE_CHECKING:
@@ -370,8 +370,8 @@ class Debug:
             await self.pool.execute("INSERT INTO as1_debug (tg_id, account_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
                                     tg, acc)
             self.states[(tg, acc)] = State()
-            live = await self.pool.fetchval("SELECT id FROM as1_appeals WHERE tg_id = $1 AND account_id = $2 "
-                                            "AND NOT debug AND status <> 'closed'", tg, acc)
+            live = await self.pool.fetchval("SELECT id FROM as1_appeals WHERE id = (" + AS_api.IS_OPEN + ") "
+                                            "AND NOT debug", tg, acc)
             if live is not None:  # one active appeal per player and account: the live one gives way
                 await self.mod.engine.close(int(live), "debug")
             self.mod.svc.notify(logcard.card("AS1", f"{MARK} debug включён", logcard.NOTICE)

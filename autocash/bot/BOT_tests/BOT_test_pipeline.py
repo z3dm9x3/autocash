@@ -4,13 +4,11 @@ keyboard, the card in the group botincome; «Закрыть обращение»
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 from autocash.bot.BOT_config import BotTexts
 from autocash.bot.BOT_module import BotModule
 from autocash.core.app import App
-from autocash.core.storage.pg import Database
 from autocash.modules.autosup_1_0.AS_module import Autosup10Module
 from autocash.modules.autosup_1_0.AW.AW_module import AwayModule
 from autocash.modules.players.players_module import PlayersModule
@@ -24,7 +22,6 @@ BOT = 8800
 PLAYER = 8801
 INCOME = -1001000000880
 T = BotTexts()
-AUTOSUP = Path(__file__).resolve().parents[2] / "modules" / "autosup" / "AS_migrations"
 
 
 def bot_sent(fake: FakeTelegram, chat_id: int) -> list[tuple[str, int]]:
@@ -33,11 +30,6 @@ def bot_sent(fake: FakeTelegram, chat_id: int) -> list[tuple[str, int]]:
 
 async def bot_app(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any], tmp_path: Any,
                   pg_dsn: str, testers: list[int] | None = None) -> App:
-    # Away needs the table as_away of Autosup 0.5 (off in production, its tables stay): its migrations only.
-    db = Database(pg_dsn)
-    await db.connect()
-    await db.migrate({"autosup": AUTOSUP})
-    await db.close()
     env = tmp_path / "bot.env"
     env.write_text("BOT_TOKEN=1:x\nOWNER_ID=1\n", encoding="utf-8")
     config["modules"] = {"role_manager": {}, "players": {}, "autosup_1_0": {"config": {"accounts": []}},

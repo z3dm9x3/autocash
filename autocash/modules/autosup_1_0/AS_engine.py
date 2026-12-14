@@ -60,7 +60,18 @@ class Engine:
 
     # ---- appeals ------------------------------------------------------------------------------------------------
     async def appeal(self, appeal_id: int) -> Any:
+        """The appeal with its answering channel; None - merged into another one (TS, the same order) or deleted."""
         return await self.pool.fetchrow("SELECT * FROM as1_appeals WHERE id = $1", appeal_id)
+
+    async def merged(self, appeal_id: int) -> None:
+        """The appeal was merged by Ticket System into another one about the same order (TZ-13 3.4.3): its processing
+        stops here, the kept appeal goes on (its channels - this one too)."""
+        keep = await self.pool.fetchval("SELECT merged_into FROM ts_v_appeals WHERE id = $1", appeal_id)
+        if keep is None:
+            return
+        await self.journal(appeal_id, "merged", None, keep, "та же заявка")
+        if await self.appeal(int(keep)) is not None:
+            await self.notify(int(keep), f"склеено с #{appeal_id} (та же заявка)", logcard.INFO)
 
     async def journal(self, appeal_id: int, what: str, before: Any, after: Any, note: str = "") -> None:
         await self.pool.execute("INSERT INTO as1_journal (appeal_id, field, before, after, note) "
@@ -82,10 +93,10 @@ class Engine:
     async def take(self, appeal_id: int, msg_id: int, at: datetime, text: str, media: str | None,
                    file_name: str | None) -> None:
         """A message of the player in the appeal: kept; a waiting stage reads it after his silence."""
-        await self.pool.execute(
-            "INSERT INTO as1_messages (appeal_id, msg_id, msg_date, text, media_type, file_name) "
-            "VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING", appeal_id, msg_id, at, text, media, file_name)
+        await self.pool.execute(AS_api.TAKE, appeal_id, msg_id, at, text, media, file_name)
         row = await self.appeal(appeal_id)
+        if row is None:
+            return
         stage = self.mod.directory.stages.get(row["stage"])
         first = stage is not None and stage.step == 1  # GREET, RETURN: the player says what the question is
         wait = self.mod.cfg().open_wait_s if first else self.mod.cfg().reply_wait_s
@@ -290,8 +301,7 @@ class Engine:
         if row["status"] == "open":
             await self.jump(appeal_id, start, category, case_type, why)
             return
-        busy = await self.pool.fetchval("SELECT id FROM as1_appeals WHERE tg_id = $1 AND account_id = $2 "
-                                        "AND status <> 'closed'", row["tg_id"], row["account_id"])
+        busy = await self.pool.fetchval(AS_api.IS_OPEN, row["tg_id"], row["account_id"])
         if row["status"] == "operator" or busy is not None:
             other = f"; у игрока открыто обращение #{busy}" if busy and busy != appeal_id else ""
             await self.notify(appeal_id, "требуется помощь оператора", logcard.IMPORTANT, reason=f"{why}{other}")
@@ -444,9 +454,8 @@ class Engine:
     async def returning(self, tg_id: int, account_id: int, *, debug: bool) -> dict[str, Any] | None:
         """The fields of a RETURN appeal when the last appeal of the pair was closed by the silence of the player
         less than RETURN_HOURS ago and has an order; None - an ordinary appeal."""
-        row = await self.pool.fetchrow(
-            "SELECT * FROM as1_appeals WHERE tg_id = $1 AND account_id = $2 AND debug = $3 ORDER BY id DESC LIMIT 1",
-            tg_id, account_id, debug)
+        row = await self.pool.fetchrow(AS_api.OF_CHANNEL + " AND a.debug = $3 ORDER BY a.id DESC LIMIT 1",
+                                       tg_id, account_id, debug)
         if row is None or row["status"] != "closed" or row["closed_at"] is None:
             return None
         f = fields_of(row)
@@ -575,6 +584,9 @@ class Engine:
         d = self.mod.directory
         for _ in range(MAX_HOPS):
             row = await self.appeal(appeal_id)
+            if row is None:
+                await self.merged(appeal_id)
+                return
             await self.journal(appeal_id, "result", row["stage"], result)
             move = d.transition(row["stage"], result, row["origin"])
             if move is None:
@@ -605,6 +617,9 @@ class Engine:
         """Enter a stage and run its action; a result given at once is returned (None: the stage waits)."""
         stage = self.mod.directory.stages[code]
         row = await self.appeal(appeal_id)
+        if row is None:
+            await self.merged(appeal_id)
+            return None
         now = datetime.now(UTC)
         wait_s = self.mod.debug.timer(row, stage.wait_s, AS_debug.FAST_WAIT_S)
         timeout_s = self.mod.debug.timer(row, stage.timeout_s, AS_debug.FAST_TIMEOUT_S)
@@ -737,6 +752,8 @@ class Engine:
     async def notify(self, appeal_id: int, what: str, kind: str, *, reason: str | None = None,
                      tags: list[str] | None = None) -> None:
         row = await self.appeal(appeal_id)
+        if row is None:
+            return
         d = self.mod.directory
         mark = f"{AS_debug.MARK} debug · " if row["debug"] else ""
         c = logcard.card(PREFIX, f"{mark}Обращение #{appeal_id} — {what}", kind)

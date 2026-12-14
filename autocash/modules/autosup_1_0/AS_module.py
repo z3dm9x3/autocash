@@ -78,6 +78,9 @@ class Autosup10Module(Module):
     private_dialogs: ClassVar[bool] = True
     config_model: ClassVar[type[BaseModel] | None] = AS10Config
     migrations: ClassVar[Path | None] = Path(__file__).parent / "AS_migrations"
+    # The appeals are kept by Ticket System (TZ-13 part 3, D-AS-45): its store is migrated first, connected or not.
+    migrate_after: ClassVar[dict[str, Path]] = {"ticket_system": Path(__file__).parents[1] / "ticket_system" /
+                                                "TS_migrations"}
     periodic_s: ClassVar[float | None] = 1.0
     timeout_s: ClassVar[float] = 15.0  # handle(): a dialog waits for its own lock only (TZ-06)
     # A message to the player that the Outbox could not send at all (TZ-09): the appeal goes to the operator.
@@ -129,8 +132,7 @@ class Autosup10Module(Module):
                 chat = int(c["chat_id"])
                 if c["p"] is None or (c["a"] is not None and c["a"] > c["p"]):
                     continue
-                if await pool.fetchval("SELECT 1 FROM as1_appeals WHERE tg_id = $1 AND account_id = $2 "
-                                       "AND status <> 'closed'", chat, acc):
+                if await pool.fetchval(AS_api.IS_OPEN, chat, acc):
                     continue
                 msgs = await pool.fetch(
                     "SELECT DISTINCT ON (msg_id) msg_id, msg_date, text, media_type, file_name, sender_role, origin "
@@ -231,8 +233,8 @@ class Autosup10Module(Module):
         """«Добрый день» of the operator (D-AS-38): the appeal at work stays; one at the operator is closed; the
         player's messages after the last message of the account before `at` (at most `start_hours`) are taken."""
         pool = self.svc.db.pool
-        row = await pool.fetchrow("SELECT id, status FROM as1_appeals WHERE tg_id = $1 AND account_id = $2 "
-                                  "AND status <> 'closed'", chat, acc)
+        row = await pool.fetchrow("SELECT id, status FROM as1_appeals WHERE id = (" + AS_api.FIND_OPEN + ")",
+                                  chat, acc)
         if row is not None and row["status"] != "operator":
             self._card(f"«Добрый день» в диалоге {chat}: обращение #{row['id']} уже в работе автосапа")
             return
@@ -264,8 +266,8 @@ class Autosup10Module(Module):
             "SELECT DISTINCT ON (m.msg_id) m.msg_id, m.text, m.media_type, m.file_name FROM messages m "
             "WHERE m.account_id = $1 AND m.chat_id = $2 AND m.sender_id = $2 AND m.event = 'new' AND m.msg_id < $3 "
             "AND m.msg_id > coalesce($4::bigint, 0) AND m.msg_date > now() - make_interval(secs => $5::float8) "
-            "AND NOT EXISTS (SELECT 1 FROM as1_messages x JOIN as1_appeals a ON a.id = x.appeal_id "
-            "WHERE a.tg_id = $2 AND a.account_id = $1 AND x.msg_id = m.msg_id) ORDER BY m.msg_id, m.version DESC",
+            "AND NOT EXISTS (SELECT 1 FROM ts_v_appeal_messages x WHERE x.tg_id = $2 AND x.account_id = $1 "
+            "AND x.msg_id = m.msg_id AND x.direction = 'in') ORDER BY m.msg_id, m.version DESC",
             acc, chat, before, last, self.cfg().start_hours * 3600))
 
     async def operator_busy(self, chat: int, acc: int, before: int) -> bool:
@@ -326,8 +328,7 @@ class Autosup10Module(Module):
         if row is not None and row["media_type"] == "pdf":
             self.pdf.start(rec.account_id, rec.chat_id, rec.msg_id)  # read in the background, outside the lock
         async with self.locks.of(rec.chat_id, rec.account_id):
-            appeal_id = await pool.fetchval("SELECT id FROM as1_appeals WHERE tg_id = $1 AND account_id = $2 "
-                                            "AND status <> 'closed'", rec.chat_id, rec.account_id)
+            appeal_id = await pool.fetchval(AS_api.FIND_OPEN, rec.chat_id, rec.account_id)
             card = None
             if appeal_id is not None and not debug and AS_receipt.order_numbers(rec.text or ""):
                 card = await pool.fetchval("SELECT status FROM as1_appeals WHERE id = $1", appeal_id)

@@ -17,6 +17,8 @@ from pathlib import Path
 
 import asyncpg
 
+from autocash.modules.autosup_1_0 import AS_api
+
 DEFAULT_ENV = Path(__file__).resolve().parents[4] / "secrets" / "AutoCash Secrets" / "pg.env"
 
 
@@ -44,8 +46,7 @@ async def say(conn: asyncpg.Connection, frm: int, to: int, text: str) -> None:
 
 async def show(conn: asyncpg.Connection, tg: int, account: int, n: int) -> None:
     await conn.execute("SET default_transaction_read_only = on")
-    for a in await conn.fetch("SELECT * FROM as1_appeals WHERE tg_id = $1 AND account_id = $2 ORDER BY id DESC "
-                              "LIMIT $3", tg, account, n):
+    for a in await conn.fetch(AS_api.OF_CHANNEL + " ORDER BY a.id DESC LIMIT $3", tg, account, n):
         print(f"#{a['id']} {a['status']} {a['category']}/{a['case_type']} {a['stage']} close={a['close_reason']} "
               f"timer={a['timer_at']} reply={a['reply_at']} timeout={a['timeout_at']} fields={a['fields']}")
         for j in await conn.fetch("SELECT at, field, before, after, note FROM as1_journal WHERE appeal_id = $1 "

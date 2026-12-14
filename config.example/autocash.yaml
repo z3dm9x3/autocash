@@ -109,17 +109,10 @@ queue:
 # template must be written from recorded kassa messages (tests/fixtures/messages/README.md).
 modules:
   role_manager: {}                     # the first module: users, groups, roles, rights (RM_readme.md)
-  players: {}                          # one person behind many TGIDs and MelIDs; needed by autosup (players_readme.md)
+  players: {}                          # one person behind many TGIDs and MelIDs (players_readme.md)
   cashcard: {}                         # CK: cards of tickets for the kassa in sup / failcheck (cashcard/CK_readme.md)
   index: {}                            # IX: cards u / p / g in the group with the role index (index/IX_readme.md)
-  autosup:                             # talks to players: the ID; hands messages to TS, logs tickets (AS_readme.md)
-    config:
-      grace_s: 60
-      accounts_dir: accounts           # working hours of each account: accounts/acc_<TGID> …/account.yaml
-      away_text: "Здравствуйте! Сейчас нерабочее время. Мы ответим вам в рабочие часы."  # out of hours
-  ticket_system:                       # tickets of players, C-ticket D / WW / Q; writes nothing (TS_readme.md)
-    config:
-      burst_s: 60                      # the first trigger within this minute types the ticket, none -> Q
+  ticket_system: {}                    # the store of appeals and tickets; writes nothing (TS_readme.md)
       # rules: [...]                   # replaces ALL default C-ticket rules (TS_rules.DEFAULT_RULES)
       # code_exclusions: [EPOS, Read, Cash]  # 4-char words that are never withdrawal codes (replaces the default list)
   quickkast:                           # QuickKast: the operator's trigger -> a template, express lane (QK_readme.md)

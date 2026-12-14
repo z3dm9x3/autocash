@@ -64,16 +64,14 @@ async def seed(app: App) -> None:
     await pool.execute("INSERT INTO orders_kassas (chat_id, title, kassa) VALUES ($1, 'Blade WW', 'Blade')", WW)
     await pool.execute("INSERT INTO orders_requisites (chat_id, msg_id, cashier_tg, cashier_msg, issued_at, source) "
                        "VALUES ($1, 5, $2, 4, now(), 'test')", WW, CASHIER)
-    appeal = await pool.fetchval(
-        "INSERT INTO ts_appeals (tg_id, account_id, first_msg_id, opened_at, decide_by, last_msg_at) "
-        "VALUES ($1, $2, 1, now(), now(), now()) RETURNING id", VASYA, ACCOUNT)
+    # The appeals of the store of TS (TZ-13): through its functions; one open per channel, the others closed.
+    opened = "SELECT ts_open($1, $2, 'pool', false, NULL, '{}', NULL, NULL, $3, 'TS')"
+    appeal = await pool.fetchval(opened, VASYA, ACCOUNT, "open")
     for n in range(5):
         tid = await pool.fetchval(
             "INSERT INTO ts_tickets (code, appeal_id, tg_id, mel_id, account_id, post_chat, created_at) "
             "VALUES ($1, $2, $3, '55', $4, $5, now() + make_interval(secs => $6)) RETURNING id",
-            f"0112-1100{n}-SW", appeal if n == 0 else await pool.fetchval(
-                "INSERT INTO ts_appeals (tg_id, account_id, first_msg_id, opened_at, decide_by, last_msg_at, status) "
-                "VALUES ($1, $2, 1, now(), now(), now(), 'done') RETURNING id", VASYA, ACCOUNT),
+            f"0112-1100{n}-SW", appeal if n == 0 else await pool.fetchval(opened, VASYA, ACCOUNT, "closed"),
             VASYA, ACCOUNT, TS_GROUP, n)
         if n == 4:  # the newest one was published: a link
             await pool.execute(

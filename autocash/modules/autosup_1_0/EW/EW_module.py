@@ -127,22 +127,14 @@ class EndworkModule(Module):
             if not schedule.is_open(at):
                 out.night += 1
         out.unresolved = len(set(first) - pairs)
-        if await pool.fetchval("SELECT to_regclass('as1_appeals') IS NOT NULL"):
-            # The appeals of Autosup 1.0 (pool and bot), not of 0.5 (off since 07.12): a temporary source until TS
-            # keeps the appeals (TZ-13 part 2.2 -> part 3, ts_v_appeals). Debug appeals and «how to» do not count.
-            row = await pool.fetchrow(
-                "SELECT count(*) AS n, count(*) FILTER (WHERE fields ? 'deposit_id' OR fields ? 'ww_chat') AS found "
-                "FROM as1_appeals WHERE opened_at >= $1 AND opened_at < $2 AND NOT debug "
-                "AND category IN ('DOP', 'WW') AND coalesce(case_type, '') NOT LIKE 'HOW2%'", start, end)
-            out.orders, out.found = int(row["n"]), int(row["found"])
-            return out
-        if await pool.fetchval("SELECT to_regclass('ts_appeals') IS NULL"):
-            return out  # no ticket_system: no orders to count
+        if await pool.fetchval("SELECT to_regclass('ts_v_appeals') IS NULL"):
+            return out  # no store of appeals: no orders to count
+        # The appeals of Ticket System (TZ-13 part 3; AS 1.0 and the bot): one per order - a merged one counts in the
+        # appeal it was merged into. Debug appeals and «how to» do not count.
         row = await pool.fetchrow(
-            "SELECT count(*) AS n, count(*) FILTER (WHERE EXISTS (SELECT 1 FROM ts_journal j WHERE j.entity = 'appeal' "
-            "  AND j.entity_id = a.id AND j.field = 'stage' AND j.after IN ('W-order', 'D-order'))) AS found "
-            "FROM ts_appeals a WHERE a.opened_at >= $1 AND a.opened_at < $2 "
-            "AND a.category IN ('deposit', 'withdrawal') AND a.case_type IS DISTINCT FROM 'Как вывести'", start, end)
+            "SELECT count(*) AS n, count(*) FILTER (WHERE subject_id IS NOT NULL) AS found "
+            "FROM ts_v_appeals WHERE opened_at >= $1 AND opened_at < $2 AND NOT debug AND status <> 'merged' "
+            "AND category IN ('DOP', 'WW') AND coalesce(case_type, '') NOT LIKE 'HOW2%'", start, end)
         out.orders, out.found = int(row["n"]), int(row["found"])
         return out
 

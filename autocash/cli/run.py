@@ -33,7 +33,6 @@ from autocash.core.reactions.module import ReactionsModule
 from autocash.core.telegram.api import TelegramClient
 from autocash.core.telegram.telethon_client import TelethonClient
 from autocash.modules.api import Module
-from autocash.modules.autosup.AS_module import AutosupModule
 from autocash.modules.autosup_1_0.AS_module import Autosup10Module
 from autocash.modules.autosup_1_0.AW.AW_module import AwayModule
 from autocash.modules.autosup_1_0.EW.EW_module import EndworkModule
@@ -59,7 +58,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 # Role Manager is the first module: the others act on groups by their roles.
-AVAILABLE: dict[str, type[Module]] = {"role_manager": RoleManagerModule, "autosup": AutosupModule,
+AVAILABLE: dict[str, type[Module]] = {"role_manager": RoleManagerModule,
                                       "ticket_system": TicketSystemModule, "demo": DemoModule,
                                       "players": PlayersModule, "deposits": DepositsModule,
                                       "reactions": ReactionsModule, "orders": OrdersModule,

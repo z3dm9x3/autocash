@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import time
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -226,7 +227,7 @@ class App:
 
     async def _start_pipeline(self) -> None:
         await self.db.wait_available()
-        await self.db.migrate({m.name: m.migrations for m in self.modules if m.migrations is not None})
+        await self.db.migrate(*module_migrations(self.modules))
         await self._flush_errors()
         for module in self.modules:
             await module.start()  # e.g. Role Manager loads the directory before any event is handled
@@ -693,3 +694,18 @@ class App:
                 await self.writer.flush()
                 return
         raise TimeoutError("pipeline did not become idle")
+
+
+def module_migrations(modules: Iterable[Module]) -> tuple[dict[str, Path], dict[str, tuple[str, ...]]]:
+    """The migrations of the modules and the order between them: the stores a module needs (`migrate_after`) go
+    first, connected or not (TZ-13)."""
+    found: dict[str, Path] = {}
+    after: dict[str, tuple[str, ...]] = {}
+    for m in modules:
+        if m.migrations is not None:
+            found[m.name] = m.migrations
+        for dep, path in m.migrate_after.items():
+            found.setdefault(dep, path)
+        if m.migrate_after:
+            after[m.name] = tuple(m.migrate_after)
+    return found, after

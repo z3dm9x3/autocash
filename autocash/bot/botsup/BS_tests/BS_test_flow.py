@@ -5,14 +5,12 @@ the handover - «Передал ваш вопрос оператору», the ca
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 from autocash.bot.BOT_config import BotConfig, BotsupConfig, BotTexts
 from autocash.bot.BOT_module import BotModule
 from autocash.bot.botsup import BS_flow
 from autocash.core.app import App
-from autocash.core.storage.pg import Database
 from autocash.modules.autosup_1_0.AS_module import Autosup10Module
 from autocash.modules.autosup_1_0.AW.AW_module import AwayModule
 from autocash.modules.orders.orders_module import OrdersModule
@@ -29,7 +27,6 @@ PLAYER = 8811
 INCOME = -1001000000881
 T = BotTexts()
 HANDOVER = T.handover if isinstance(T.handover, str) else T.handover[0]
-AUTOSUP = Path(__file__).resolve().parents[3] / "modules" / "autosup" / "AS_migrations"
 RECEIPT = "Пришлите чек об оплате в формате PDF"
 NUMBER = "Перешлите, пожалуйста, сообщение с номером заявки"
 FACT = "Стандартное время обработки от 1 до 30 минут"
@@ -45,10 +42,6 @@ FAREWELLS = ("Всегда рад помочь", "Если будут вопро
 
 async def bot_app(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any], tmp_path: Any,
                   pg_dsn: str) -> App:
-    db = Database(pg_dsn)  # Away needs the table as_away of Autosup 0.5: its migrations only
-    await db.connect()
-    await db.migrate({"autosup": AUTOSUP})
-    await db.close()
     env = tmp_path / "bot.env"
     env.write_text("BOT_TOKEN=1:x\n", encoding="utf-8")
     config["modules"] = {

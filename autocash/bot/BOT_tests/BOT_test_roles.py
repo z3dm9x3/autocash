@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[3]
 MIGRATIONS = {
     "role_manager": ROOT / "autocash/modules/role_manager/RM_migrations",
     "players": ROOT / "autocash/modules/players/players_migrations",
+    "ticket_system": ROOT / "autocash/modules/ticket_system/TS_migrations",
     "autosup_1_0": ROOT / "autocash/modules/autosup_1_0/AS_migrations",
     "bot": ROOT / "autocash/bot/BOT_migrations",
 }
@@ -77,7 +78,7 @@ class Chat:
 async def db(pg_dsn: str) -> AsyncIterator[Database]:
     database = Database(pg_dsn)
     await database.connect()
-    await database.migrate(MIGRATIONS)
+    await database.migrate(MIGRATIONS, {"autosup_1_0": ("ticket_system",)})
     yield database
     await database.close()
 
