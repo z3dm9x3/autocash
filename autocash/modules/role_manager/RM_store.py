@@ -91,12 +91,12 @@ async def set_scamer(pool: asyncpg.Pool, tg_id: int, on: bool, author: int) -> l
     """The mark scamer (D-RM-21). On: this user only. Off: every user of his player (the TGIDs of his PlayerID),
     so the player is no longer a scamer. Returns the TGIDs whose mark changed."""
     async with pool.acquire() as conn, conn.transaction():
-        if on or await conn.fetchval("SELECT to_regclass('players_nodes')") is None:
+        if on or await conn.fetchval("SELECT to_regclass('players_v_nodes')") is None:
             targets = [tg_id]
         else:
             rows = await conn.fetch(
-                "SELECT value::bigint AS tg FROM players_nodes WHERE kind = 'tg' AND player_id = "
-                "(SELECT player_id FROM players_nodes WHERE kind = 'tg' AND value = $1::text)", str(tg_id))
+                "SELECT value::bigint AS tg FROM players_v_nodes WHERE kind = 'tg' AND player_id = "
+                "(SELECT player_id FROM players_v_nodes WHERE kind = 'tg' AND value = $1::text)", str(tg_id))
             targets = sorted({tg_id, *(int(r["tg"]) for r in rows)})
         changed = [int(r["tg_id"]) for r in await conn.fetch(
             "UPDATE rm_users SET scamer = $2, updated_at = now(), updated_by = $3 "

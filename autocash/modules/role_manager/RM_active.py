@@ -39,11 +39,11 @@ async def refresh(pool: asyncpg.Pool, days: int = DAYS) -> list[asyncpg.Record]:
     """Sets the status of every dop / ww group (and drops it from a group that left these roles); returns the
     groups whose status changed: group_tg_id, title, role, active."""
     parts = []
-    if await _exists(pool, "orders_deposit_messages"):
-        parts.append("SELECT DISTINCT chat_id, 'dop'::text AS role FROM orders_deposit_messages "
+    if await _exists(pool, "orders_v_deposit_messages"):
+        parts.append("SELECT DISTINCT chat_id, 'dop'::text AS role FROM orders_v_deposit_messages "
                      "WHERE message_date >= now() - make_interval(days => $1)")
-    if await _exists(pool, "orders_withdrawals"):
-        parts.append("SELECT DISTINCT chat_id, 'ww'::text AS role FROM orders_withdrawals "
+    if await _exists(pool, "orders_v_withdrawals"):
+        parts.append("SELECT DISTINCT chat_id, 'ww'::text AS role FROM orders_v_withdrawals "
                      "WHERE message_date >= now() - make_interval(days => $1)")
     act = " UNION ".join(parts) or "SELECT NULL::bigint AS chat_id, NULL::text AS role WHERE false"
     sql = f"""

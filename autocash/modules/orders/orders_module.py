@@ -99,8 +99,8 @@ class OrdersModule(Module):
         return OrdersConfig.model_validate(mod.config if mod is not None else {})
 
     async def start(self) -> None:
-        if await self.svc.db.pool.fetchval("SELECT to_regclass('players_links') IS NULL OR "
-                                           "to_regclass('rm_users') IS NULL"):
+        if await self.svc.db.pool.fetchval("SELECT to_regclass('players_v_links') IS NULL OR "
+                                           "to_regclass('rm_v_users') IS NULL"):
             raise RuntimeError("orders needs the modules role_manager and players in `modules` of the configuration")
 
     async def periodic(self) -> None:

@@ -7,7 +7,7 @@ role, `defaults.template_by_role`): a card - `orders.card`, an answer «Рекв
 - A card goes through orders_take_card - the same SQL as Silent Seeker uses, so the scan and the live intake give
   the same result; an older version never replaces a newer one. An edit of a card comes as a new version of the
   message (pushed by Telegram), it is taken the same way. A forwarded copy is not a card.
-- The person of a card (ID) is a user: written to rm_users once (source cards, D-RM-18); his pair TGID - MelID
+- The person of a card (ID) is a user: rm_register_user, once (source cards, D-RM-18); his pair TGID - MelID
   goes to the players at once (active, or staff for the personnel).
 - A requisite: the cashier is the sender of the message the bot answered (read from `messages`, no call to
   Telegram); the request card is the message the cashier answered. The cashier gets the role casher if he has no
@@ -76,7 +76,7 @@ async def _kassa(conn: Any, chat_id: int) -> None:
     """A group that got its role after the kassas were filled: its kassa by its title (D-ORDERS-9)."""
     await conn.execute(
         "INSERT INTO orders_kassas (chat_id, title, kassa, role) "
-        "SELECT $1, g.title, orders_kassa_name(g.title), g.role FROM rm_groups g WHERE g.group_tg_id = $2 "
+        "SELECT $1, g.title, orders_kassa_name(g.title), g.role FROM rm_v_groups g WHERE g.group_tg_id = $2 "
         "ON CONFLICT (chat_id) DO NOTHING", chat_id, bare_group_id(chat_id))
 
 
@@ -89,12 +89,8 @@ async def _person(svc: Services, f: dict[str, Any], rec: MessageRecord, date: da
     pool = svc.db.pool
     directory = svc.runtime().directory
     async with pool.acquire() as conn, conn.transaction():
-        added = await conn.fetchval(
-            "INSERT INTO rm_users (tg_id, role, source, username) VALUES ($1, 'user', 'cards', $2) "
-            "ON CONFLICT (tg_id) DO NOTHING RETURNING tg_id", tg_id, f.get("username"))
-        if added is not None:
-            await conn.execute("INSERT INTO rm_history (author, entity, tg_id, before, after) "
-                               "VALUES (NULL, 'user', $1, NULL, 'user')", tg_id)
+        # The person of the card goes to Role Manager through its function (TZ-14, D-ARCH-1).
+        added = await conn.fetchval("SELECT rm_register_user($1, 'cards', $2) OR NULL", tg_id, f.get("username"))
         if f.get("name") or f.get("username"):
             await players_store.note_name(conn, tg_id, f.get("username"), f.get("name"))
     if added is not None:
@@ -139,17 +135,15 @@ async def _cashier(svc: Services, tg_id: int, chat_id: int) -> None:
     polygon = svc.runtime().group_role(chat_id) == POLYGON
     role = CASHER_POLYGON if polygon else "casher"
     async with pool.acquire() as conn, conn.transaction():
-        before = await conn.fetchval("SELECT role FROM rm_users WHERE tg_id = $1 FOR UPDATE", tg_id)
-        if before is not None and before not in USERS:  # user_vip is the same as user (D-RM-20)
-            return
         if not polygon and await conn.fetchval(
-                "SELECT 1 FROM players_links WHERE tg_id = $1 AND state = 'active' LIMIT 1", tg_id):
+                "SELECT 1 FROM players_v_links WHERE tg_id = $1 AND state = 'active' LIMIT 1", tg_id):
             return
-        await conn.execute(
-            "INSERT INTO rm_users (tg_id, role, source) VALUES ($1, $2, 'requisites') "
-            "ON CONFLICT (tg_id) DO UPDATE SET role = $2, updated_at = now()", tg_id, role)
-        await conn.execute("INSERT INTO rm_history (author, entity, tg_id, before, after) "
-                           "VALUES (NULL, 'user', $1, $2, $3)", tg_id, before, role)
+        # The role through the function of Role Manager (TZ-14): only from no role or user / user_vip (D-RM-20).
+        before = await conn.fetchval("SELECT rm_auto_role($1, $2, 'requisites', $3::text[])", tg_id, role,
+                                     sorted(USERS))
+        if before is None:
+            return
+        before = before or None
         kassa = await conn.fetchval("SELECT coalesce(kassa, title) FROM orders_kassas WHERE chat_id = $1", chat_id)
     svc.runtime().directory.set_user(tg_id, role)
     svc.notify(as_card(

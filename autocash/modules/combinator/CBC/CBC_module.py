@@ -782,8 +782,8 @@ class CBContentModule(Module):
         zone = ZoneInfo(self.cfg().timezone)
         # The @username from Role Manager when it runs (rm_users); without it the TGID alone.
         name = await self.svc.db.pool.fetchval(
-            "SELECT CASE WHEN to_regclass('rm_users') IS NULL THEN NULL ELSE "
-            "(xpath('/row/u/text()', query_to_xml(format('SELECT username AS u FROM rm_users WHERE tg_id = %s', "
+            "SELECT CASE WHEN to_regclass('rm_v_users') IS NULL THEN NULL ELSE "
+            "(xpath('/row/u/text()', query_to_xml(format('SELECT username AS u FROM rm_v_users WHERE tg_id = %s', "
             "$1::bigint), false, true, '')))[1]::text END", row["author"])
         who = f"@{name} (TGID {row['author']})" if name else f"TGID {row['author']}"
         title = self.svc.chats().get(row["chat_id"], ([], None))[1] or str(row["chat_id"])

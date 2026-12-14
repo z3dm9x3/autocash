@@ -193,7 +193,7 @@ async def cashiers(db: Any, kassa: str | None) -> list[str]:
     if kassa is None:
         return []
     rows = await db.fetch(
-        "SELECT DISTINCT u.username FROM orders_kassa_cashiers c JOIN rm_users u ON u.tg_id = c.tg_id "
+        "SELECT DISTINCT u.username FROM orders_kassa_cashiers c JOIN rm_v_users u ON u.tg_id = c.tg_id "
         "WHERE c.kassa = $1 AND u.role IN ('casher', 'casher_polygon') AND u.username IS NOT NULL "
         "ORDER BY u.username", kassa)
     return [str(r["username"]) for r in rows]

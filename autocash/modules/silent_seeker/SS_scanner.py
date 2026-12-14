@@ -230,9 +230,9 @@ class Scanner:
         known = {int(r["chat_id"]): r["title"] for r in await pool.fetch(
             "SELECT chat_id, title FROM sources WHERE chat_id = ANY($1::bigint[]) AND title IS NOT NULL", list(chats))}
         groups: dict[int, str] = {}
-        if await pool.fetchval("SELECT to_regclass('rm_groups') IS NOT NULL"):
+        if await pool.fetchval("SELECT to_regclass('rm_v_groups') IS NOT NULL"):
             groups = {int(r["group_tg_id"]): r["title"] for r in
-                      await pool.fetch("SELECT group_tg_id, title FROM rm_groups WHERE title IS NOT NULL")}
+                      await pool.fetch("SELECT group_tg_id, title FROM rm_v_groups WHERE title IS NOT NULL")}
         out = []
         for chat_id in sorted(chats):
             bare = bare_group_id(chat_id)
@@ -294,10 +294,10 @@ class Scanner:
                 await conn.execute(
                     "UPDATE ss_chats s SET last_msg_id = least(s.last_msg_id, x.m - 1) FROM ("
                     "  SELECT chat_id, min(msg_id) AS m FROM ("
-                    "    SELECT m.chat_id, m.msg_id FROM orders_deposit_messages m JOIN orders_deposits d USING "
+                    "    SELECT m.chat_id, m.msg_id FROM orders_v_deposit_messages m JOIN orders_v_deposits d USING "
                     "    (deposit_id) WHERE d.status IN ('open', 'receipt') AND m.kind IN ('request', 'receipt') "
                     "    AND m.source = 'ss' AND m.message_date > now() - make_interval(days => $2) "
-                    "    UNION ALL SELECT chat_id, msg_id FROM orders_withdrawals WHERE result = 'none' "
+                    "    UNION ALL SELECT chat_id, msg_id FROM orders_v_withdrawals WHERE result = 'none' "
                     "    AND source = 'ss' AND message_date > now() - make_interval(days => $2)) u "
                     "  WHERE chat_id = ANY($1::bigint[]) GROUP BY chat_id) x "
                     "WHERE s.chat_id = x.chat_id", ids, cfg.refresh_days)

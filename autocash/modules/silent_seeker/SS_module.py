@@ -108,7 +108,7 @@ class SilentSeekerModule(Module):
         return SSConfig.model_validate(mod.config if mod is not None else {})
 
     async def start(self) -> None:
-        if await self.svc.db.pool.fetchval("SELECT to_regclass('orders_deposits') IS NULL"):
+        if await self.svc.db.pool.fetchval("SELECT to_regclass('orders_v_deposits') IS NULL"):
             raise RuntimeError("silent_seeker needs the module orders in `modules` of the configuration")
         await self.scanner.restore()
 
