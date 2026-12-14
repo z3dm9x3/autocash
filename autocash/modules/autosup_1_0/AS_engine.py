@@ -381,7 +381,8 @@ class Engine:
         f = fields_of(row)
         if f.get("ww_chat") is not None:
             w = await self.pool.fetchrow(
-                "SELECT w.mel_id, k.kassa FROM orders_withdrawals w LEFT JOIN orders_kassas k ON k.chat_id = w.chat_id "
+                "SELECT w.mel_id, k.kassa FROM orders_v_withdrawals w "
+                "LEFT JOIN orders_v_kassas k ON k.chat_id = w.chat_id "
                 "WHERE w.chat_id = $1 AND w.msg_id = $2", int(f["ww_chat"]), int(f["ww_msg"]))
             return {"chat": int(f["ww_chat"]), "msg": int(f["ww_msg"]), "kassa": w["kassa"] if w else None,
                     "number": f.get("ww_code"), "mel": (w["mel_id"] if w else None) or await self._mel(row),
@@ -390,12 +391,12 @@ class Engine:
         d = await self.deposit_by_id(row, int(deposit)) if deposit is not None else None
         if d is None:
             return None
-        mel = await self.pool.fetchval("SELECT mel_id FROM orders_deposits WHERE deposit_id = $1", d.deposit_id)
+        mel = await self.pool.fetchval("SELECT mel_id FROM orders_v_deposits WHERE deposit_id = $1", d.deposit_id)
         return {"chat": d.chat_id, "msg": d.msg_id, "kassa": d.kassa, "number": d.deposit_id,
                 "mel": mel or await self._mel(row), "what": f"заявка {d.deposit_id}"}
 
     async def _mel(self, row: Any) -> str:
-        mel = await self.pool.fetchval("SELECT mel_id FROM players_links WHERE tg_id = $1 AND state = 'active' "
+        mel = await self.pool.fetchval("SELECT mel_id FROM players_v_links WHERE tg_id = $1 AND state = 'active' "
                                        "ORDER BY mel_id LIMIT 1", row["tg_id"])
         return str(mel or "")
 
@@ -432,15 +433,15 @@ class Engine:
 
     # ---- withdrawals -------------------------------------------------------------------------------------------------
     async def withdrawal_state(self, f: dict[str, Any]) -> tuple[str, datetime | None]:
-        """The state of the withdrawal of the appeal: paid (orders_paid: the requisites were paid in full) / success
+        """The state of the withdrawal of the appeal: paid (orders_v_paid: the requisites were paid in full) / success
         (✅, with the moment of ✅) / rejected (❌) / open (no result yet) / gone. A debug withdrawal (a card of
         asdebug, D-BOT-6) - from its cards."""
         if f.get("ww_debug"):
             return await self.mod.debug.withdrawal_state(f)
         w = await self.pool.fetchrow(
             "SELECT result, coalesce(edit_date, message_date) AS at, "
-            "EXISTS (SELECT 1 FROM orders_paid p WHERE p.chat_id = w.chat_id AND p.msg_id = w.msg_id) AS paid "
-            "FROM orders_withdrawals w WHERE chat_id = $1 AND msg_id = $2", int(f["ww_chat"]), int(f["ww_msg"]))
+            "EXISTS (SELECT 1 FROM orders_v_paid p WHERE p.chat_id = w.chat_id AND p.msg_id = w.msg_id) AS paid "
+            "FROM orders_v_withdrawals w WHERE chat_id = $1 AND msg_id = $2", int(f["ww_chat"]), int(f["ww_msg"]))
         if w is None:
             return "gone", None
         if w["paid"]:
@@ -739,7 +740,7 @@ class Engine:
         if not groups:
             return
         tg = int(row["tg_id"])
-        name = await self.pool.fetchval("SELECT username FROM rm_users WHERE tg_id = $1", tg)
+        name = await self.pool.fetchval("SELECT username FROM rm_v_users WHERE tg_id = $1", tg)
         case = row["case_type"]
         known = case not in (None, "N/A")
         text = (cfg.kpi_text if known else cfg.kpi_unknown_text).format(
@@ -1027,7 +1028,7 @@ async def _mels(e: Engine, row: Any) -> list[str]:
     if st is not None and st.as_mel:
         return [re.sub(r"\D", "", st.as_mel)]
     return [str(r["mel_id"]) for r in await e.pool.fetch(
-        "SELECT mel_id FROM players_links WHERE tg_id = $1 AND state = 'active' ORDER BY last_seen DESC",
+        "SELECT mel_id FROM players_v_links WHERE tg_id = $1 AND state = 'active' ORDER BY last_seen DESC",
         row["tg_id"])]
 
 
@@ -1117,7 +1118,7 @@ async def _bs_ww_candidate(e: Engine, row: Any, stage: Stage) -> str | None:
         if f.get("mel") and f["mel"] not in mels:
             mels.append(str(f["mel"]))
         r = await e.pool.fetchrow(
-            "SELECT chat_id, msg_id, code, amount, message_date FROM orders_withdrawals "
+            "SELECT chat_id, msg_id, code, amount, message_date FROM orders_v_withdrawals "
             "WHERE (tg_id = ANY($1::bigint[]) OR mel_id = ANY($2::text[])) AND code IS NOT NULL "
             "AND message_date > now() - make_interval(days => $3::int) ORDER BY message_date DESC LIMIT 1",
             tgs, mels, int(days))

@@ -20,17 +20,17 @@ TRIANGLE = "[ДЕПОЗИТ ТРЕУГОЛЬНИК]"
 
 
 async def ready(db: Any) -> bool:
-    return bool(await db.fetchval("SELECT to_regclass('orders_withdrawals') IS NOT NULL "
-                                  "AND to_regclass('players_links') IS NOT NULL"))
+    return bool(await db.fetchval("SELECT to_regclass('orders_v_withdrawals') IS NOT NULL "
+                                  "AND to_regclass('players_v_links') IS NOT NULL"))
 
 
 async def player_ids(db: Any, tg_id: int) -> tuple[list[int], list[str]]:
     """Every TGID and MelID of the player of `tg_id` (his own TGID first)."""
     tgs, mels = [tg_id], [str(r["mel_id"]) for r in await db.fetch(
-        "SELECT DISTINCT mel_id FROM players_links WHERE tg_id = $1 AND state = 'active'", tg_id)]
-    player = await db.fetchval("SELECT player_id FROM players_nodes WHERE kind = 'tg' AND value = $1", str(tg_id))
+        "SELECT DISTINCT mel_id FROM players_v_links WHERE tg_id = $1 AND state = 'active'", tg_id)]
+    player = await db.fetchval("SELECT player_id FROM players_v_nodes WHERE kind = 'tg' AND value = $1", str(tg_id))
     if player is not None:
-        for r in await db.fetch("SELECT kind, value FROM players_nodes WHERE player_id = $1", player):
+        for r in await db.fetch("SELECT kind, value FROM players_v_nodes WHERE player_id = $1", player):
             if r["kind"] == "tg" and int(r["value"]) not in tgs:
                 tgs.append(int(r["value"]))
             elif r["kind"] == "mel" and r["value"] not in mels:
@@ -73,14 +73,14 @@ _D_SELECT = (
     "SELECT d.deposit_id, d.amount, d.receipt_amount, d.status, d.created_at, k.kassa, r.chat_id, r.msg_id, "
     "d.receipt_file, d.requisite, d.receipt_at, d.requisite_at, d.final_at, d.cancel_reason, "
     "coalesce(m.fields->>'header', '') LIKE $1 AS triangle "
-    "FROM orders_deposits d "
-    "LEFT JOIN LATERAL (SELECT chat_id, msg_id, fields FROM orders_deposit_messages x "
+    "FROM orders_v_deposits d "
+    "LEFT JOIN LATERAL (SELECT chat_id, msg_id, fields FROM orders_v_deposit_messages x "
     "    WHERE x.deposit_id = d.deposit_id AND x.kind = 'request' ORDER BY x.message_date DESC LIMIT 1) m ON true "
     # The card the player is shown is the one WITH the receipt ([ДЕПОЗИТ]), never the request (a triangle): the
     # customer 2026-12-03, a hotfix.
-    "LEFT JOIN LATERAL (SELECT chat_id, msg_id FROM orders_deposit_messages x "
+    "LEFT JOIN LATERAL (SELECT chat_id, msg_id FROM orders_v_deposit_messages x "
     "    WHERE x.deposit_id = d.deposit_id AND x.kind = 'receipt' ORDER BY x.message_date DESC LIMIT 1) r ON true "
-    "LEFT JOIN orders_kassas k ON k.chat_id = coalesce(r.chat_id, m.chat_id) ")
+    "LEFT JOIN orders_v_kassas k ON k.chat_id = coalesce(r.chat_id, m.chat_id) ")
 
 
 def _deposit(r: Any) -> Deposit:
@@ -94,7 +94,7 @@ async def deposits(db: Any, tg_id: int, *, days: float, day: date | None = None,
                    numbers: Sequence[str] = ()) -> list[Deposit]:
     """The deposits of the player created in the last `days` (or on `day`): with `amount` - of that amount (asked or
     received); with `numbers` (of a file name) - a deposit whose number or amount is among them, if any is."""
-    if not await db.fetchval("SELECT to_regclass('orders_deposits') IS NOT NULL") or not await ready(db):
+    if not await db.fetchval("SELECT to_regclass('orders_v_deposits') IS NOT NULL") or not await ready(db):
         return []
     tgs, mels = await player_ids(db, tg_id)
     since, until = _window(days, day)
@@ -115,7 +115,7 @@ async def deposits(db: Any, tg_id: int, *, days: float, day: date | None = None,
 
 async def deposit_by_id(db: Any, deposit_id: int) -> Deposit | None:
     """A deposit by its number (Deposit ID, «Заявка #…» of the bot), whoever's it is."""
-    if not await db.fetchval("SELECT to_regclass('orders_deposits') IS NOT NULL"):
+    if not await db.fetchval("SELECT to_regclass('orders_v_deposits') IS NOT NULL"):
         return None
     row = await db.fetchrow(_D_SELECT + "WHERE d.deposit_id = $2", TRIANGLE + "%", deposit_id)
     return None if row is None else _deposit(row)
@@ -125,7 +125,7 @@ async def is_players(db: Any, tg_id: int, deposit_id: int) -> bool:
     """The deposit is of a TGID or a MelID of this player."""
     tgs, mels = await player_ids(db, tg_id)
     return bool(await db.fetchval(
-        "SELECT 1 FROM orders_deposits WHERE deposit_id = $1 AND (tg_id = ANY($2::bigint[]) "
+        "SELECT 1 FROM orders_v_deposits WHERE deposit_id = $1 AND (tg_id = ANY($2::bigint[]) "
         "OR mel_id = ANY($3::text[]))", deposit_id, tgs, mels))
 
 

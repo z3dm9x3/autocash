@@ -424,10 +424,10 @@ class Debug:
             text = f"{MARK} as: выкл — заявки только из групп asdebug"
         else:
             value = re.sub(r"\D", "", rest[0])
-            tg_of = await self.pool.fetchval("SELECT tg_id FROM players_links WHERE mel_id = $1 AND state = 'active' "
+            tg_of = await self.pool.fetchval("SELECT tg_id FROM players_v_links WHERE mel_id = $1 AND state = 'active' "
                                              "ORDER BY tg_id LIMIT 1", value) if value else None
             if tg_of is None and value and await self.pool.fetchval(
-                    "SELECT 1 FROM orders_deposits WHERE tg_id = $1 LIMIT 1", int(value)):
+                    "SELECT 1 FROM orders_v_deposits WHERE tg_id = $1 LIMIT 1", int(value)):
                 tg_of = int(value)
             if tg_of is None:
                 return await self.say(tg, acc, f"{MARK} as: не нашёл игрока {rest[0]} (TGID или MelID)", key=key)

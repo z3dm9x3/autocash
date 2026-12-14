@@ -18,7 +18,6 @@ searches and regulations as in a private dialog of the pool; what differs is the
 
 from __future__ import annotations
 
-import json
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
@@ -101,10 +100,7 @@ class BotChannel:
         if row["debug"]:
             text = f"🧪 {text}"
         if asks(msg.cfg, stage):
-            await msg.pool.execute(
-                "UPDATE as1_appeals SET fields = jsonb_set(fields, '{bs_stack}', "
-                "coalesce(fields->'bs_stack', '[]'::jsonb) || to_jsonb($2::text)) "
-                "WHERE id = $1 AND coalesce(fields->'bs_stack'->>-1, '') <> $2", appeal_id, stage.code)
+            await AS_api.push_stack(msg.pool, appeal_id, stage.code)
         stamp = int(datetime.now(UTC).timestamp() * 1000)
         await msg.send(text, markup=markup(msg, appeal_id, stage.code), rule=f"bs.{stage.code}",
                        dedup_key=f"bs:{appeal_id}:{stage.code}:{stamp}", **_prio(row))
@@ -220,8 +216,7 @@ async def back(msg: BotMessage, engine: Any, row: Any) -> None:
     if stack and stack[-1] == row["stage"]:
         stack.pop()
     if stack:
-        await msg.pool.execute("UPDATE as1_appeals SET fields = fields || jsonb_build_object('bs_stack', "
-                               "$2::jsonb) WHERE id = $1", appeal_id, json.dumps(stack))
+        await AS_api.set_stack(msg.pool, appeal_id, stack)
         await engine.jump(appeal_id, stack[-1], row["category"], row["case_type"], "кнопка «Назад»")
         return
     await engine.close(appeal_id, "back")

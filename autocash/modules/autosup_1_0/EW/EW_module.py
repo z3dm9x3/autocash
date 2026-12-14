@@ -99,7 +99,7 @@ class EndworkModule(Module):
 
     async def day(self, start: datetime, end: datetime) -> Day:
         pool = self.svc.db.pool
-        not_players = ("(SELECT tg_id FROM rm_users WHERE is_bot OR role NOT IN ('user', 'user_vip', 'guest') "
+        not_players = ("(SELECT tg_id FROM rm_v_users WHERE is_bot OR role NOT IN ('user', 'user_vip', 'guest') "
                        "UNION SELECT account_id FROM accounts)")
         answered = await pool.fetch(
             "SELECT DISTINCT account_id, chat_id FROM ("

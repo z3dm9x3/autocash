@@ -8,11 +8,12 @@
 
 | Владелец | Представления (чтение) | Функции (запись и сложные операции) |
 |---|---|---|
-| orders | `orders_v_deposits`, `orders_v_deposit_messages`, `orders_v_withdrawals`, `orders_v_kassas`, `orders_v_requisites`, `orders_v_kassa_cashiers`, `orders_v_kassa_senders` (миграция `orders/016_contracts.sql`) | `orders_take_card`, `orders_set_appeal_flag`, `orders_parse`, `orders_ww_main`, `orders_kassa_name`, `orders_add_requisites`, `orders_apply`, `orders_deposit_files`, `orders_deposit_recompute`, `orders_set_file` |
+| orders | `orders_v_deposits`, `orders_v_deposit_messages`, `orders_v_withdrawals`, `orders_v_kassas`, `orders_v_requisites`, `orders_v_kassa_cashiers`, `orders_v_kassa_senders` (миграция `orders/016_contracts.sql`), `orders_v_paid` (`orders/017_contracts_paid.sql`) | `orders_take_card`, `orders_set_appeal_flag`, `orders_parse`, `orders_ww_main`, `orders_kassa_name`, `orders_add_requisites`, `orders_apply`, `orders_deposit_files`, `orders_deposit_recompute`, `orders_set_file` |
 | role_manager | `rm_v_users`, `rm_v_groups`, `rm_v_roles` (`RM/028_rm_contracts.sql`) | `rm_register_user(tg, source, username)` — человек, увиденный другим модулем; `rm_auto_role(tg, role, source, from[])` — автоматическая роль (кассир) (`RM/029_rm_functions.sql`) |
 | players | `players_v_players`, `players_v_links`, `players_v_nodes`, `players_v_names` (`players/002_players_contracts.sql`) | функции `players_store` (вызов из Python) |
-| cashcard | `ck_v_cards` (`CK/006_ck_contracts.sql`) — для ORS `/stat sup` до ТЗ-13 | — |
-| ticket_system | `ts_v_tickets` (`TS/017_ts_contracts.sql`); `ts_v_appeals`, `ts_v_appeal_channels` — ТЗ-13 ч. 3 | `orders_set_appeal_flag` (флаг обращения у заявки) |
+| cashcard | `ck_v_cards` (`CK/006_ck_contracts.sql`) — для ORS `/stat sup` | — |
+| ticket_system | `ts_v_tickets`, `ts_v_appeals`, `ts_v_appeal_channels`, `ts_v_appeal_messages` (`TS/018_ts_store.sql`) | `ts_open`, `ts_find_open`, `ts_take`, `ts_update`, `ts_merge` (`TS_store`); `TS_flags.mark`, `TS_codes` (Python) |
+| autosup_1_0 | `as1_v_appeals`, `as1_v_messages`, `as1_v_categories`, `as1_v_case_types`, `as1_v_stages`, `as1_v_drive` (`AS1/018_as1_contracts.sql`) | `AS_api`: обращения бота (`open_bot`, `take_bot`, `close_bot`), `push_stack` / `set_stack`, `debug_on` / `debug_off` / `debug_as`, `drive` |
 
 Представления — `SELECT *` на момент миграции: PostgreSQL фиксирует список колонок, новые колонки таблицы в
 представление сами не попадают; изменение колонки, которую видит представление, требует правки представления в той
@@ -24,10 +25,10 @@
 |---|---|---|
 | cashcard | orders: deposits, deposit_messages, withdrawals, kassas; rm: groups, roles; функции `orders_parse`, `orders_ww_main` | **переведён** (только чтение) |
 | index | orders: deposits, withdrawals, kassas, requisites, kassa_cashiers; players: players, links, names, nodes; rm: users, groups; ts: tickets | **переведён** |
-| orders/ORS | cashcard: `ck_cards` (`/stat sup`) | **переведён** на `ck_v_cards`; после ТЗ-13 — `ts_v_*` |
-| autosup_1_0 | orders (чтение и запись: deposits, withdrawals, deposit_messages, paid), players, rm_users, ts_* | вместе с ТЗ-13 |
-| bot | as1_* (через AS1), orders, players, rm_users | вместе с ТЗ-13 |
-| ticket_system | orders, players, rm_users (запись!) | вместе с ТЗ-13 |
+| orders/ORS | cashcard: `ck_cards` (`/stat sup`) | **переведён** на `ck_v_cards` (обращения sup — карточки Cashcard, в TS их нет; поведение не меняется) |
+| autosup_1_0 | orders: deposits, deposit_messages, withdrawals, kassas, paid; players: links, nodes, players; rm_users; ts: через свои представления над `ts_v_*` и функции TS | **переведён** (выпуск 3, 2026-12-15) |
+| bot | as1: `as1_v_*` + `AS_api`; orders, players, rm: `*_v_*` | **переведён** (выпуск 3) |
+| ticket_system | orders: `TS_codes` (поиск вывода по коду) — `orders_v_*`; запись в rm была у кода 0.5 (удалён) | **переведён** (выпуск 3) |
 | role_manager | orders (чтение), players_nodes | **переведён** (выпуск 2) |
 | silent_seeker | orders (чтение) + функции orders; rm_groups, rm_users | **переведён** (выпуск 2) |
 | orders | players_links (чтение), rm_groups (чтение); пользователи и роль кассира — `rm_register_user`, `rm_auto_role` | **переведён** (выпуск 2) |

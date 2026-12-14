@@ -109,3 +109,40 @@ async def close_bot(pool: Any, appeal_id: int, reason: str) -> bool:
             return False
         await _journal(conn, appeal_id, "status", before, "closed", reason)
     return True
+
+
+# ---- the writes of the bot into the data of AS 1.0 (TZ-14, D-ARCH-1: the functions of the owner) -----------------
+async def push_stack(pool: Any, appeal_id: int, stage: str) -> None:
+    """Botsup: the stage the player saw with its buttons goes on the stack of «Назад» (once in a row)."""
+    await pool.execute(
+        "UPDATE as1_appeals SET fields = jsonb_set(fields, '{bs_stack}', "
+        "coalesce(fields->'bs_stack', '[]'::jsonb) || to_jsonb($2::text)) "
+        "WHERE id = $1 AND coalesce(fields->'bs_stack'->>-1, '') <> $2", appeal_id, stage)
+
+
+async def set_stack(pool: Any, appeal_id: int, stack: list[str]) -> None:
+    await pool.execute("UPDATE as1_appeals SET fields = fields || jsonb_build_object('bs_stack', $2::jsonb) "
+                       "WHERE id = $1", appeal_id, json.dumps(stack))
+
+
+async def debug_on(pool: Any, tg_id: int, account_id: int, *, fast: bool = True) -> None:
+    await pool.execute("INSERT INTO as1_debug (tg_id, account_id, fast) VALUES ($1, $2, $3) "
+                       "ON CONFLICT (tg_id, account_id) DO UPDATE SET fast = EXCLUDED.fast", tg_id, account_id, fast)
+
+
+async def debug_off(pool: Any, tg_id: int, account_id: int) -> None:
+    await pool.execute("DELETE FROM as1_debug WHERE tg_id = $1 AND account_id = $2", tg_id, account_id)
+
+
+async def debug_as(pool: Any, tg_id: int, account_id: int, as_tg: int | None, as_mel: str | None) -> None:
+    await pool.execute("UPDATE as1_debug SET as_tg = $3, as_mel = $4 WHERE tg_id = $1 AND account_id = $2",
+                       tg_id, account_id, as_tg, as_mel)
+
+
+async def drive(conn: Any, account_id: int, chat_id: int, text: str, *, action: str = "send",
+                target: int | None = None, priority: int | None = None) -> int:
+    """A message the running Autosup 1.0 sends from a pool account (the drive of the tests, D-AS-34)."""
+    return int(await conn.fetchval(
+        "INSERT INTO as1_drive (account_id, chat_id, text, action, target_msg_id, priority) "
+        "VALUES ($1, $2, $3, $4, $5, coalesce($6::int, 5)) RETURNING id", account_id, chat_id, text, action, target,
+        priority))

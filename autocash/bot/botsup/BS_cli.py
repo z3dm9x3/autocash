@@ -27,6 +27,8 @@ from typing import Any
 
 import asyncpg
 
+from autocash.modules.autosup_1_0 import AS_api
+
 ALEX = 8052249908  # the test player
 DMITRY = 8201927395  # posts the cards into asdebug
 BOT = 8826131190
@@ -59,11 +61,9 @@ class Drive:
 
     async def queue(self, account: int, chat: int, text: str, *, action: str = "send",
                     target: int | None = None) -> None:
-        drive_id = await self.conn.fetchval(
-            "INSERT INTO as1_drive (account_id, chat_id, text, action, target_msg_id, priority) "
-            "VALUES ($1, $2, $3, $4, $5, $6) RETURNING id", account, chat, text, action, target, PRIORITY)
+        drive_id = await AS_api.drive(self.conn, account, chat, text, action=action, target=target, priority=PRIORITY)
         for _ in range(60):
-            row = await self.conn.fetchrow("SELECT done_at, task_id, error FROM as1_drive WHERE id = $1", drive_id)
+            row = await self.conn.fetchrow("SELECT done_at, task_id, error FROM as1_v_drive WHERE id = $1", drive_id)
             if row["done_at"] is not None:
                 if row["error"]:
                     raise Failed(f"drive #{drive_id}: {row['error']}")
@@ -129,7 +129,7 @@ class Drive:
     # ---- the orders of asdebug ------------------------------------------------------------------------------------
     async def card(self, text: str) -> None:
         await self.queue(DMITRY, ASDEBUG, text)
-        task = await self.conn.fetchval("SELECT task_id FROM as1_drive WHERE account_id = $1 AND chat_id = $2 "
+        task = await self.conn.fetchval("SELECT task_id FROM as1_v_drive WHERE account_id = $1 AND chat_id = $2 "
                                         "ORDER BY id DESC LIMIT 1", DMITRY, ASDEBUG)
         await self.delivered(int(task))
         self.say_(f"asdebug: {text.splitlines()[0]} {text.splitlines()[1] if '\n' in text else ''}")
@@ -160,7 +160,7 @@ class Drive:
 
     # ---- the appeal ---------------------------------------------------------------------------------------------
     async def appeal(self) -> Any:
-        return await self.conn.fetchrow("SELECT * FROM as1_appeals WHERE tg_id = $1 AND account_id = $2 "
+        return await self.conn.fetchrow("SELECT * FROM as1_v_appeals WHERE tg_id = $1 AND account_id = $2 "
                                         "ORDER BY id DESC LIMIT 1", ALEX, BOT)
 
     async def expect(self, timeout: float = 60, **want: Any) -> None:

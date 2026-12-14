@@ -35,9 +35,9 @@ def _msk(at: datetime) -> str:
 async def build(pool: Any, appeal_id: int, bot_id: int, bot_username: str | None) -> logcard.Card:
     a = await pool.fetchrow(
         "SELECT a.*, c.title AS category_title, t.title AS case_title, s.title AS stage_title, "
-        "nullif(u.username, '') AS username FROM as1_appeals a "
-        "LEFT JOIN as1_categories c ON c.code = a.category LEFT JOIN as1_case_types t ON t.code = a.case_type "
-        "LEFT JOIN as1_stages s ON s.code = a.stage LEFT JOIN rm_users u ON u.tg_id = a.tg_id WHERE a.id = $1",
+        "nullif(u.username, '') AS username FROM as1_v_appeals a "
+        "LEFT JOIN as1_v_categories c ON c.code = a.category LEFT JOIN as1_v_case_types t ON t.code = a.case_type "
+        "LEFT JOIN as1_v_stages s ON s.code = a.stage LEFT JOIN rm_v_users u ON u.tg_id = a.tg_id WHERE a.id = $1",
         appeal_id)
     tg_id = int(a["tg_id"])
     closed = a["status"] == "closed"
@@ -60,7 +60,7 @@ async def build(pool: Any, appeal_id: int, bot_id: int, bot_username: str | None
     if closed and a["closed_at"] is not None:
         c.row("закрыто", f"{_msk(a['closed_at'])} ({_CLOSE_RU.get(a['close_reason'], a['close_reason'] or '')})")
     texts = [str(r["text"]) for r in await pool.fetch(
-        "SELECT text FROM as1_messages WHERE appeal_id = $1 AND text <> '' ORDER BY msg_date, msg_id", appeal_id)]
+        "SELECT text FROM as1_v_messages WHERE appeal_id = $1 AND text <> '' ORDER BY msg_date, msg_id", appeal_id)]
     joined = "\n".join(texts)
     if len(joined) > TEXT_MAX:
         joined = "…" + joined[-TEXT_MAX:]

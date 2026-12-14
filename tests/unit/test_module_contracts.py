@@ -22,16 +22,8 @@ MODULES = {"cashcard": "modules/cashcard", "index": "modules/index", "orders": "
            "players": "modules/players", "focus": "modules/focus", "quickkast": "modules/quickkast",
            "quickcast2": "modules/quickcast2", "combinator": "modules/combinator", "bot": "bot",
            "saved_sync": "modules/saved_sync"}
-# Not converted yet (TZ-14 step 5 order: AS1 / TS with TZ-13, then RM, SS; the rest after): module -> objects.
-EXCEPTIONS: dict[str, set[str]] = {
-    "autosup_1_0": {"orders_deposit_messages", "orders_deposits", "orders_kassas", "orders_paid", "orders_withdrawals",
-                    "players", "players_links", "players_nodes", "rm_users"},
-    "bot": {"as1_appeals", "as1_case_types", "as1_categories", "as1_debug", "as1_drive", "as1_messages", "as1_stages",
-            "orders_deposits", "orders_withdrawals", "players", "players_links", "players_nodes", "rm_users",
-            "rm_groups", "bot_views"},
-    "ticket_system": {"orders_deposit_messages", "orders_deposits", "orders_kassas", "orders_match",
-                      "orders_withdrawals", "players_links", "players_nodes", "rm_users"},
-}
+# Not converted yet: module -> objects. Empty since TZ-14 step 5.4 (AS 1.0, the bot and TS, 2026-12-15).
+EXCEPTIONS: dict[str, set[str]] = {}
 REF = re.compile(r"\b(FROM|JOIN|UPDATE|INTO|DELETE FROM)\s+([a-z_][a-z0-9_]*)\b")
 
 
@@ -72,6 +64,6 @@ def test_modules_use_only_the_contracts_of_other_modules() -> None:
 
 
 def test_converted_modules_have_no_exceptions() -> None:
-    """On the contracts already: Cashcard, Index, ORS (release 1); RM, SS, CBC, orders, players, QK (release 2).
-    Left: AS1, the bot and TS - with TZ-13 (their storage of appeals moves to TS)."""
-    assert set(EXCEPTIONS) == {"autosup_1_0", "bot", "ticket_system"}
+    """On the contracts: Cashcard, Index, ORS (release 1); RM, SS, CBC, orders, players, QK (release 2); AS 1.0, the
+    bot and TS (release 3, with TZ-13). Criterion 3 of TZ-14: the list is empty."""
+    assert EXCEPTIONS == {}

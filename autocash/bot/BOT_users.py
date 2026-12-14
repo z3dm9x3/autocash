@@ -1,4 +1,4 @@
-"""Who writes to the bot (D-BOT-3): the user and his role are those of Role Manager (`rm_users`, the common database
+"""Who writes to the bot (D-BOT-3): the user and his role are those of Role Manager (`rm_v_users`, the common database
 of Autocash); the bot keeps no list of users. A person Role Manager does not know is `user`.
 
 Roles of the bot are the roles of RM brought to the folders of `data/`: user_vip → user, casher_polygon → casher.
@@ -46,7 +46,7 @@ def above_manager(user: BotUser) -> bool:
 async def load(pool: Any, tg_id: int) -> BotUser:
     row = await pool.fetchrow(
         "SELECT u.role, nullif(u.username, '') AS username, v.view_role FROM (SELECT $1::bigint AS tg_id) x "
-        "LEFT JOIN rm_users u ON u.tg_id = x.tg_id LEFT JOIN bot_views v ON v.tg_id = x.tg_id", tg_id)
+        "LEFT JOIN rm_v_users u ON u.tg_id = x.tg_id LEFT JOIN bot_views v ON v.tg_id = x.tg_id", tg_id)
     return BotUser(tg_id, row["username"], bot_role(row["role"]), row["view_role"], row["role"])
 
 
@@ -59,20 +59,20 @@ async def set_view(pool: Any, tg_id: int, role: str | None) -> None:
 
 
 # ---- the player behind a TGID (Role Manager, players) -----------------------------------------------------------
-_PLAYER_TGS = ("SELECT $1::bigint AS tg UNION SELECT n2.value::bigint FROM players_nodes n1 "
-               "JOIN players_nodes n2 ON n2.player_id = n1.player_id AND n2.kind = 'tg' "
+_PLAYER_TGS = ("SELECT $1::bigint AS tg UNION SELECT n2.value::bigint FROM players_v_nodes n1 "
+               "JOIN players_v_nodes n2 ON n2.player_id = n1.player_id AND n2.kind = 'tg' "
                "WHERE n1.kind = 'tg' AND n1.value = $1::text")
 
 
 async def is_scamer(pool: Any, tg_id: int) -> bool:
     """The mark scamer (D-RM-21): on this TGID or on any TGID of his player."""
     return bool(await pool.fetchval(
-        f"SELECT EXISTS (SELECT 1 FROM rm_users WHERE scamer AND tg_id IN ({_PLAYER_TGS}))", tg_id))
+        f"SELECT EXISTS (SELECT 1 FROM rm_v_users WHERE scamer AND tg_id IN ({_PLAYER_TGS}))", tg_id))
 
 
 async def mel_ids(pool: Any, tg_id: int) -> list[str]:
     """The MelIDs of his player (players)."""
     rows = await pool.fetch(
-        "SELECT DISTINCT n2.value FROM players_nodes n1 JOIN players_nodes n2 ON n2.player_id = n1.player_id "
+        "SELECT DISTINCT n2.value FROM players_v_nodes n1 JOIN players_v_nodes n2 ON n2.player_id = n1.player_id "
         "AND n2.kind = 'mel' WHERE n1.kind = 'tg' AND n1.value = $1::text ORDER BY n2.value LIMIT 5", str(tg_id))
     return [str(r["value"]) for r in rows]

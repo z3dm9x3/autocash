@@ -1769,3 +1769,11 @@ orders больше не пишет в `rm_users` / `rm_history` сам: чел�
 функции 0.5 в `TS_api` (остались имя и конфиг — ключи прежние, чтобы живой конфиг проходил схему), фоновая
 классификация TS. Readme 0.5 — `knowledge/archive/AS05_readme.md`. Таблицы 0.5 (`as_*`) — `ts_legacy_as_*`.
 1.0 и BS кода 0.5 не используют (часы — `core/pool/hours`, ТЗ-13 ч. 1).
+
+## D-ARCH-3. Контракты данных, выпуск 3: AS 1.0, бот, TS (2026-12-15, ТЗ-14 шаг 5.4)
+
+Список исключений сторожа пуст. AS 1.0 и TS читают orders / players / rm только через `*_v_*` (новое у orders —
+`orders_v_paid`). У AS 1.0 свой контракт для бота: `as1_v_appeals`, `as1_v_messages`, `as1_v_categories`,
+`as1_v_case_types`, `as1_v_stages`, `as1_v_drive`; записи бота в данные AS 1.0 (стек кнопок botsup, debug-режим,
+drive тестов) — функции `AS_api`. ORS `/stat sup` остаётся на `ck_v_cards`: шаг 4 ТЗ предлагал TS, но обращения sup —
+карточки Cashcard, в TS их нет; перевод изменил бы отчёт (против п. 4 приёмки).

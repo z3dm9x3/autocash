@@ -17,7 +17,7 @@ from datetime import datetime
 from typing import Any
 
 _COLUMNS = "w.chat_id, w.msg_id, w.code, w.tg_id, w.mel_id, w.amount, w.result, w.message_date, k.kassa"
-_FROM = "FROM orders_withdrawals w LEFT JOIN orders_kassas k ON k.chat_id = w.chat_id"
+_FROM = "FROM orders_v_withdrawals w LEFT JOIN orders_v_kassas k ON k.chat_id = w.chat_id"
 _ORDER = "ORDER BY array_position($1::text[], w.code), w.message_date DESC, w.msg_id DESC LIMIT 1"
 
 
@@ -47,25 +47,25 @@ async def find(db: Any, tg_id: int, codes: Sequence[str]) -> Withdrawal | None:
     codes = list(dict.fromkeys(codes))
     if not codes:
         return None
-    if not await db.fetchval("SELECT to_regclass('orders_withdrawals') IS NOT NULL "
-                             "AND to_regclass('players_links') IS NOT NULL"):
+    if not await db.fetchval("SELECT to_regclass('orders_v_withdrawals') IS NOT NULL "
+                             "AND to_regclass('players_v_links') IS NOT NULL"):
         return None
     row = await db.fetchrow(f"SELECT {_COLUMNS} {_FROM} WHERE w.code = ANY($1::text[]) AND w.tg_id = $2 {_ORDER}",
                             codes, tg_id)
     if row is not None:
         return _hit(row, "tg")
     mels = [r["mel_id"] for r in await db.fetch(
-        "SELECT DISTINCT mel_id FROM players_links WHERE tg_id = $1 AND state = 'active'", tg_id)]
+        "SELECT DISTINCT mel_id FROM players_v_links WHERE tg_id = $1 AND state = 'active'", tg_id)]
     if mels:
         row = await db.fetchrow(
             f"SELECT {_COLUMNS} {_FROM} WHERE w.code = ANY($1::text[]) AND w.mel_id = ANY($2::text[]) {_ORDER}",
             codes, mels)
         if row is not None:
             return _hit(row, "mel")
-    player = await db.fetchval("SELECT player_id FROM players_nodes WHERE kind = 'tg' AND value = $1", str(tg_id))
+    player = await db.fetchval("SELECT player_id FROM players_v_nodes WHERE kind = 'tg' AND value = $1", str(tg_id))
     if player is None:
         return None
-    nodes = await db.fetch("SELECT kind, value FROM players_nodes WHERE player_id = $1", player)
+    nodes = await db.fetch("SELECT kind, value FROM players_v_nodes WHERE player_id = $1", player)
     tgs = [int(r["value"]) for r in nodes if r["kind"] == "tg"]
     mels = [r["value"] for r in nodes if r["kind"] == "mel"]
     row = await db.fetchrow(

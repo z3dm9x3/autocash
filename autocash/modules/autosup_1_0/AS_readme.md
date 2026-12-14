@@ -327,3 +327,10 @@ HOW2DOP-INSTR и HOW2WW-INSTR не меняются. В тестах (conftest, 
 - PDF чека скачивается и читается **вне замка** (`AS_locks.PdfCache`, кэш 1 ч): чтение начинается, как только PDF
   пришёл; шаг поиска заявки без готового текста не ждёт — стадия входит заново через 2 с (`PDF_WAIT_S`).
 - `timeout_s` обработки AS1 — 15 с.
+
+## Контракты (ТЗ-14, D-ARCH-3)
+
+Другие модули (бот, botsup) читают данные AS 1.0 только через `as1_v_appeals`, `as1_v_messages`, `as1_v_categories`,
+`as1_v_case_types`, `as1_v_stages`, `as1_v_drive` (`018_as1_contracts.sql`) и пишут только функциями `AS_api`:
+`open_bot` / `take_bot` / `close_bot`, `push_stack` / `set_stack` (кнопка «Назад» botsup), `debug_on` / `debug_off` /
+`debug_as`, `drive`. Сам AS 1.0 читает orders, players и RM через их `*_v_*`, обращения — через TS (`ts_v_*`, `ts_*`).
