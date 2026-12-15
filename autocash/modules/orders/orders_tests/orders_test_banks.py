@@ -205,11 +205,20 @@ async def test_a_paid_group_gets_100_on_every_card_once_and_an_unpaid_one_nothin
     # the card as in sup / failcheck (D-ORDERS-24): the code - a link to the withdrawal, the receipts, the closing
     assert [(r["chat_id"], r["priority"]) for r in logs] == [(LOGGROUP, 10), (LOGGROUP, 10)]
     first = logs[0]["text"].split("\n")
-    assert first[0].startswith("MelID: ") and first[1].startswith("TGID: "), first
-    assert first[2:5] == ["Вывод", "Касса: Hermes Cash", "Заявка: Aa11"], first
-    assert first[5].startswith("Сумма: ") and first[6] == "Чеки: 1, 4" and first[7].startswith("Закрыта: "), first
-    assert "Заявка: Bb22" in logs[1]["text"]
+    assert first[0].startswith("Заявка Aa11 · Hermes Cash · "), first
+    assert first[1].startswith("1 [") and first[2].startswith("4 [3000] - "), first
+    assert first[3].startswith("Закрыто за "), first
+    assert logs[1]["text"].startswith("Заявка Bb22 · ")
     ents = logs[0]["entities"] if isinstance(logs[0]["entities"], list) else json.loads(logs[0]["entities"])
     assert [e["url"] for e in ents] == [f"https://t.me/c/{bare_group_id(WW)}/1",
                                         f"https://t.me/c/{bare_group_id(DOP)}/601",
                                         f"https://t.me/c/{bare_group_id(DOP)}/504"]
+
+
+def test_the_closing_time_and_the_amounts_of_the_log() -> None:
+    assert orders_paid.closed_in(48 * 60) == "48 минут"
+    assert orders_paid.closed_in(2 * 86400 + 3 * 3600 + 5 * 60) == "2 дня 3 часа 5 минут"
+    assert orders_paid.closed_in(86400 + 21 * 60) == "1 день 21 минуту"
+    assert orders_paid.closed_in(11 * 3600) == "11 часов"
+    assert orders_paid.closed_in(20) == "меньше минуты"
+    assert (orders_paid.money(Decimal("1500.00")), orders_paid.money(Decimal("1500.5"))) == ("1500", "1500.50")
