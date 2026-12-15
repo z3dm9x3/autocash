@@ -82,7 +82,6 @@ class OrdersConfig(BaseModel):
     paid_reaction: str = "💯"
     paid_priority: int = 8  # the Outbox: 1 the highest, 10 the lowest
     # The log of the closed withdrawals in the group wwlogs (D-ORDERS-17); the deposits go after the text.
-    paid_log_text: str = "Заявка {code} на кассе {kassa} была закрыта\nЧеки: "
     paid_log_priority: int = 10
     # A withdrawal older than this (the backfill from 23.11, D-ORDERS-22): its 💯 goes with the lowest priority and
     # no log in wwlogs. None: every one as usual.

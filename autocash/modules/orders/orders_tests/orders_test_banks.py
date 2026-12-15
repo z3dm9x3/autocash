@@ -202,9 +202,14 @@ async def test_a_paid_group_gets_100_on_every_card_once_and_an_unpaid_one_nothin
     # the log of the closed withdrawals (D-ORDERS-17): one per card, the paying deposits are links to the DOP cards
     logs = await pool.fetch("SELECT chat_id, text, entities, priority FROM outbound_tasks "
                             "WHERE rule = 'orders_paid_log' ORDER BY dedup_key")
-    assert [(r["chat_id"], r["text"], r["priority"]) for r in logs] == [
-        (LOGGROUP, "Заявка Aa11 на кассе Hermes Cash была закрыта\nЧеки: 1, 4", 10),
-        (LOGGROUP, "Заявка Bb22 на кассе Hermes Cash была закрыта\nЧеки: 1, 4", 10)]
+    # the card as in sup / failcheck (D-ORDERS-24): the code - a link to the withdrawal, the receipts, the closing
+    assert [(r["chat_id"], r["priority"]) for r in logs] == [(LOGGROUP, 10), (LOGGROUP, 10)]
+    first = logs[0]["text"].split("\n")
+    assert first[0].startswith("MelID: ") and first[1].startswith("TGID: "), first
+    assert first[2:5] == ["Вывод", "Касса: Hermes Cash", "Заявка: Aa11"], first
+    assert first[5].startswith("Сумма: ") and first[6] == "Чеки: 1, 4" and first[7].startswith("Закрыта: "), first
+    assert "Заявка: Bb22" in logs[1]["text"]
     ents = logs[0]["entities"] if isinstance(logs[0]["entities"], list) else json.loads(logs[0]["entities"])
-    assert [e["url"] for e in ents] == [f"https://t.me/c/{bare_group_id(DOP)}/601",
+    assert [e["url"] for e in ents] == [f"https://t.me/c/{bare_group_id(WW)}/1",
+                                        f"https://t.me/c/{bare_group_id(DOP)}/601",
                                         f"https://t.me/c/{bare_group_id(DOP)}/504"]

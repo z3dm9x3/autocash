@@ -208,7 +208,7 @@ Ticket System функцией `orders_set_appeal_flag(ключ, флаг)` (к�
 - `stat_prepare_text` («Подготавливаю отчёт по {kassa}...»), `stat_all_name` («Rucash») — уведомление перед карточкой `/stat` (ORS).
 - `stat_timeout_ms` (30000) — сколько `/stat` может считать карточку; пул отчётов режет запрос на 1 с, а таблица депозитов большая (ORS).
 - `appeals_source` («cashcard») — откуда `/stat` берёт обращения (ORS, D-ORDERS-18).
-- `paid_log_text`, `paid_log_priority` (10) — журнал в `wwlogs` (D-ORDERS-17).
+- `paid_log_priority` (10) — журнал в `wwlogs` (D-ORDERS-17): карточка закрытого вывода как в sup / failcheck — MelID, TGID, Вывод, Касса, Заявка (код — ссылка на карточку вывода), Сумма, Чеки (ссылки), «Закрыта: дд.мм чч:мм (через сколько от заявки)» (D-ORDERS-24).
 - `paid_sweep` (true), `paid_reaction` («💯»), `paid_priority` (8) — 💯 на оплаченный вывод (D-ORDERS-16).
 
 ```yaml

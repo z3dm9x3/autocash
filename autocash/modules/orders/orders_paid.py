@@ -10,8 +10,10 @@ result of a withdrawal never changes in the WW groups (customer), so a 💯 is n
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from autocash.core.config.loader import bare_group_id
 from autocash.core.outbox.OBX_tasks import OutboundDraft
@@ -19,6 +21,7 @@ from autocash.modules.orders import orders_match
 
 log = logging.getLogger(__name__)
 
+MSK = ZoneInfo("Europe/Moscow")
 LOG_ROLE = "wwlogs"  # the group of the log of the closed withdrawals (D-ORDERS-17)
 
 OVERLAP = timedelta(seconds=60)  # a row committed late with an earlier updated_at is still seen
@@ -63,7 +66,7 @@ async def sweep(svc: Any, module: str, cfg: Any) -> int:
                 await react(svc, module, card.chat_id, card.msg_id, cfg.paid_reaction,
                             cfg.paid_old_priority if old else cfg.paid_priority)
                 if not old:  # the backfill of the old ones: only the 💯 (D-ORDERS-22)
-                    await _log(svc, module, cfg, card, kassa, group.paying)
+                    await _log(svc, module, cfg, card, kassa, group.paying, group.closed_at)
                 await db.execute(
                     "INSERT INTO orders_paid (chat_id, msg_id, kassa, req, amount, paid, deposit_ids, closed_at) "
                     "VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING", card.chat_id, card.msg_id,
@@ -98,29 +101,63 @@ def _utf16(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
 
 
-async def _log(svc: Any, module: str, cfg: Any, card: orders_match.Card, kassa: str, paying: list[int]) -> None:
-    """«Заявка <код> на кассе <касса> была закрыта / Чеки: <номера депозитов>» in the group wwlogs: the numbers are
-    links to the cards with the receipt in the DOP groups (customer 2026-12-04; none - the request card, the
-    triangle; a basic group: plain numbers). One per card (D-ORDERS-17)."""
+def duration(seconds: float) -> str:
+    """3 д 4 ч · 2 ч 5 мин · 12 мин · <1 мин (as on the boards of the tickets)."""
+    s = max(0, int(seconds))
+    days, rest = divmod(s, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes = rest // 60
+    if days:
+        return f"{days} д {hours} ч"
+    if hours:
+        return f"{hours} ч {minutes} мин"
+    return f"{minutes} мин" if minutes else "<1 мин"
+
+
+def money(amount: Any) -> str:
+    return f"{Decimal(str(amount)):.2f}" if amount is not None else "—"
+
+
+async def _log(svc: Any, module: str, cfg: Any, card: orders_match.Card, kassa: str, paying: list[int],
+               closed_at: datetime | None = None) -> None:
+    """The card of a closed withdrawal in the group wwlogs, in the form of the cards of sup / failcheck (customer
+    2026-12-15, D-ORDERS-24): MelID, TGID, Вывод, Касса, Заявка (its code - a link to the card of the withdrawal),
+    Сумма, Чеки (the paying deposits - links to the cards with the receipt, else the triangle; a basic group has no
+    links), Закрыта: dd.mm HH:MM (how long after the request). One per card (D-ORDERS-17)."""
     rt = svc.runtime()
     groups = sorted(c for c in svc.chats() if c < 0 and rt.group_role(c) == LOG_ROLE)
     if not groups or not paying:
         return
-    rows = await svc.db.pool.fetch(
+    pool = svc.db.pool
+    rows = await pool.fetch(
         "SELECT DISTINCT ON (deposit_id) deposit_id, chat_id, msg_id FROM orders_deposit_messages "
         "WHERE deposit_id = ANY($1::bigint[]) AND kind IN ('receipt', 'request') "
         "ORDER BY deposit_id, kind = 'receipt' DESC, message_date DESC", paying)
     where = {int(r["deposit_id"]): (int(r["chat_id"]), int(r["msg_id"])) for r in rows}
-    text = cfg.paid_log_text.format(code=card.code or "—", kassa=kassa)
+    name = (await pool.fetchval("SELECT user_name FROM orders_withdrawals WHERE chat_id = $1 AND msg_id = $2",
+                                card.chat_id, card.msg_id) or "").strip()
     entities: list[dict[str, Any]] = []
+    text = ""
+
+    def add(part: str, url: str | None = None) -> None:
+        nonlocal text
+        if url is not None:
+            entities.append({"_": "MessageEntityTextUrl", "offset": _utf16(text), "length": _utf16(part),
+                             "url": url})
+        text += part
+
+    add(f"MelID: {card.mel_id or '—'}\n")
+    add(f"TGID: {card.tg_id if card.tg_id is not None else '—'}" + (f" @{name.lstrip('@')}" if name else "") + "\n")
+    add(f"Вывод\nКасса: {kassa or '—'}\nЗаявка: ")
+    add(card.code or "—", _link(card.chat_id, card.msg_id))
+    add(f"\nСумма: {money(card.amount)}\nЧеки: ")
     for i, dep in enumerate(paying):
         if i:
-            text += ", "
-        url = _link(*where[dep]) if dep in where else None
-        if url is not None:
-            entities.append({"_": "MessageEntityTextUrl", "offset": _utf16(text), "length": _utf16(str(dep)),
-                             "url": url})
-        text += str(dep)
+            add(", ")
+        add(str(dep), _link(*where[dep]) if dep in where else None)
+    if closed_at is not None:
+        add(f"\nЗакрыта: {closed_at.astimezone(MSK):%d.%m %H:%M} "
+            f"({duration((closed_at - card.at).total_seconds())})")
     await svc.outbox(OutboundDraft(
         chat_id=groups[0], text=text, entities=entities or None, rule="orders_paid_log", kind="notify",
         priority=cfg.paid_log_priority, dedup_key=f"orders:paid_log:{card.chat_id}:{card.msg_id}"), module)
