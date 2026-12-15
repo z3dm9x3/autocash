@@ -29,7 +29,7 @@ from autocash.core.pool import hours as AS_accounts
 from autocash.modules.api import Context, Event, Module, Services
 from autocash.modules.autosup_1_0 import AS_api, AS_debug, AS_directory, AS_drive, AS_locks, AS_receipt
 from autocash.modules.autosup_1_0.AS_engine import Engine
-from autocash.modules.role_manager.RM_module import SERVICE_USERS
+from autocash.modules.role_manager.RM_contract import SERVICE_USERS
 
 log = logging.getLogger(__name__)
 
@@ -409,11 +409,11 @@ class Autosup10Module(Module):
     async def _read_pdf(self, account_id: int, tg_id: int, msg_id: int) -> str | None:
         """The text of the PDF of the player (downloaded by the account of the dialog, PDFR); None: not read. Runs in
         the background (AS_locks.PdfCache), never under the lock of a dialog (TZ-06)."""
-        from autocash.modules.pdf_reader import PDFR_reader
+        from autocash.modules.pdf_reader import PDFR_contract
 
         download = self.svc.download
         if download is None:
             return None
         with tempfile.TemporaryDirectory(prefix="as1_receipt_") as folder:
             path = await download(account_id, tg_id, msg_id, str(Path(folder) / "receipt.pdf"), urgent=True)
-            return None if path is None else await PDFR_reader.to_text(path)
+            return None if path is None else await PDFR_contract.to_text(path)

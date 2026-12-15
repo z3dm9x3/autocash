@@ -21,9 +21,9 @@ from autocash.core import logcard
 from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.modules.autosup_1_0 import AS_api, AS_debug, AS_greet, AS_locks, AS_receipt, AS_search, AS_variants
 from autocash.modules.autosup_1_0.AS_directory import Stage
-from autocash.modules.orders import orders_match
-from autocash.modules.ticket_system import TS_codes, TS_flags
-from autocash.modules.ticket_system.TS_rules import code_candidates
+from autocash.modules.orders import orders_contract
+from autocash.modules.ticket_system import TS_contract
+from autocash.modules.ticket_system.TS_contract import code_candidates
 
 if TYPE_CHECKING:
     from autocash.modules.autosup_1_0.AS_module import Autosup10Module
@@ -425,7 +425,7 @@ class Engine:
                               reason=f"ни один аккаунт не состоит в группе {card['chat']}")
             return
         text = texts[min(k, len(texts)) - 1].format(deposit=card["number"], code=card["number"], mel=card["mel"])
-        tags = " ".join(f"@{u}" for u in await orders_match.cashiers(self.pool, card["kassa"]))
+        tags = " ".join(f"@{u}" for u in await orders_contract.cashiers(self.pool, card["kassa"]))
         await self.mod.outbox(OutboundDraft(
             chat_id=int(card["chat"]), text=f"{tags}\n{text}" if tags else text, rule="as1.kassa", kind="notify",
             reply_to=int(card["msg"]), dedup_key=f"as1:{appeal_id}:kassa:{k}", priority=10 if row["debug"] else 5))
@@ -719,15 +719,15 @@ class Engine:
         in orders, kept by Ticket System (D-TS-16). Debug appeals mark nothing."""
         f = fields_of(row) if row is not None else {}
         if f.get("ww_chat") is not None:
-            key = TS_flags.withdrawal_key(int(f["ww_chat"]), int(f["ww_msg"]))
+            key = TS_contract.withdrawal_key(int(f["ww_chat"]), int(f["ww_msg"]))
         elif f.get("deposit_id") is not None:
-            key = TS_flags.deposit_key(int(f["deposit_id"]))
+            key = TS_contract.deposit_key(int(f["deposit_id"]))
         else:
             return
         if row["debug"]:
             return
         try:
-            await TS_flags.mark(self.pool, key, TS_flags.AUTO, f"as1:{row['id']}", on=on)
+            await TS_contract.mark(self.pool, key, TS_contract.AUTO, f"as1:{row['id']}", on=on)
         except Exception:
             log.exception("AS1: the flag of the order %s is not set", key)
 
@@ -933,7 +933,7 @@ async def _find_withdrawal(e: Engine, row: Any, stage: Stage) -> str | None:
         if dbg is not None:
             return await _take_withdrawal(e, row, dbg)
     tg = st.as_tg if st is not None and st.as_tg is not None else int(row["tg_id"])
-    w = await TS_codes.find(e.pool, tg, codes)
+    w = await TS_contract.find(e.pool, tg, codes)
     if w is None:
         await e.journal(int(row["id"]), "withdrawal", None, None, f"коды {', '.join(codes)}: не найден")
         return "not_found"
@@ -1063,10 +1063,10 @@ async def _bs_mel_save(e: Engine, row: Any, stage: Stage) -> str | None:
                          "WHERE id = $1", row["id"], mel)
     note = "debug: в players не записан"
     if not row["debug"]:
-        from autocash.modules.players import players_store
+        from autocash.modules.players import players_contract
 
         try:
-            await players_store.add_link(e.pool, int(row["tg_id"]), mel, source="botsup", ref=f"as1:{row['id']}")
+            await players_contract.add_link(e.pool, int(row["tg_id"]), mel, source="botsup", ref=f"as1:{row['id']}")
             note = "записан в players"
         except Exception:
             log.exception("AS1: the MelID %s of %s is not linked", mel, row["tg_id"])

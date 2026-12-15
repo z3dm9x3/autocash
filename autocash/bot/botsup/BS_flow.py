@@ -28,8 +28,8 @@ from autocash.bot.BOT_router import BotMessage
 from autocash.core import logcard
 from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.core.pool import hours as AS_accounts
-from autocash.modules.autosup_1_0 import AS_api, AS_variants
-from autocash.modules.autosup_1_0.AS_engine import fields_of
+from autocash.modules.autosup_1_0 import AS_contract as AS_api
+from autocash.modules.autosup_1_0.AS_contract import fields_of
 
 ORIGIN = "bot"
 PRESS = "bs:"
@@ -78,7 +78,7 @@ def off_hours(cfg: BotConfig, at: datetime | None = None) -> bool:
 
 async def variant(msg: BotMessage, pool: str, texts: str | list[str]) -> str:
     """One of the variants of a bot text the player has not seen yet (AS_variants, D-AS-43)."""
-    return await AS_variants.pick(msg.pool, msg.user.tg_id, pool, [texts] if isinstance(texts, str) else texts)
+    return await AS_api.pick(msg.pool, msg.user.tg_id, pool, [texts] if isinstance(texts, str) else texts)
 
 
 async def with_hours(msg: BotMessage, text: str) -> str:

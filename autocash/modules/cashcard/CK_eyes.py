@@ -24,7 +24,7 @@ from autocash.core.config.loader import bare_group_id
 from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.core.telegram.api import RawEvent
 from autocash.modules.cashcard import CK_text as T
-from autocash.modules.ticket_system import TS_flags
+from autocash.modules.ticket_system import TS_contract as TS_flags
 
 if TYPE_CHECKING:
     from autocash.modules.cashcard.CK_module import CashcardModule

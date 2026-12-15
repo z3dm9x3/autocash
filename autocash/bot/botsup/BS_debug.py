@@ -19,9 +19,9 @@ from typing import Any
 from autocash.bot import BOT_users as users
 from autocash.bot.BOT_router import Send
 from autocash.bot.BOT_users import BotUser
-from autocash.modules.autosup_1_0 import AS_api, AS_debug
+from autocash.modules.autosup_1_0 import AS_contract as AS_api
 
-MARK = AS_debug.MARK
+MARK = AS_api.DEBUG_MARK
 HELP = (f"{MARK} Ботсап debug:\n/bsd — включить (заявки и выводы — карточки группы asdebug, регламенты 30 мин → 120 с, "
         "48 ч → 180 с)\n/bsd off — выключить, удалить отладочные обращения\n/bsd restart — удалить текущее обращение\n"
         "/bsd info — карточка обращения\n/bsd as <MelID|off> — MelID игрока для «Ваш ID — …?»")
@@ -43,7 +43,7 @@ async def command(user: BotUser, bot_id: int, args: list[str], send: Send) -> No
         if word == "on":
             if st is None:
                 await AS_api.debug_on(debug.pool, tg, bot_id)
-                debug.states[(tg, bot_id)] = AS_debug.State(fast=True)
+                debug.states[(tg, bot_id)] = AS_api.DebugState(fast=True)
                 live = await AS_api.active_bot(debug.pool, tg, bot_id)
                 if live is not None and not live["debug"]:
                     await mod.engine.close(int(live["id"]), "debug")

@@ -30,8 +30,7 @@ from autocash.core.config.loader import bare_group_id
 from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.core.pool.state import CHAT_GONE
 from autocash.core.telegram.api import FloodWait, RawEvent, TelegramError
-from autocash.modules.orders.orders_live import media_name
-from autocash.modules.orders.orders_settle import settle_cards
+from autocash.modules.orders.orders_contract import media_name, settle_cards
 from autocash.modules.silent_seeker import SS_memory
 
 if TYPE_CHECKING:

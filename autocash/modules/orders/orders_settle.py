@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any
 
-from autocash.modules.players import players_store
+from autocash.modules.players import players_contract as players_store
 
 if TYPE_CHECKING:
     from autocash.modules.api import Services

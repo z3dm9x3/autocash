@@ -25,7 +25,7 @@ from autocash.core import logcard
 from autocash.core.alerts import as_card
 from autocash.core.config.loader import bare_group_id
 from autocash.core.directory import CASHER_POLYGON, NOT_PLAYERS, POLYGON, USER, USERS
-from autocash.modules.players import players_store
+from autocash.modules.players import players_contract as players_store
 
 if TYPE_CHECKING:
     from autocash.core.record import MessageRecord

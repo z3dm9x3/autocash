@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 from autocash.bot import BOT_tasks as tasks
 from autocash.bot.BOT_config import BotConfig
 from autocash.core.outbox.OBX_tasks import OutboundDraft
-from autocash.modules.cashcard import CK_text as T
+from autocash.modules.cashcard import CK_contract as T
 
 log = logging.getLogger(__name__)
 TEXT_LINK = "MessageEntityTextUrl"

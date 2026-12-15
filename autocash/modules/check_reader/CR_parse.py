@@ -24,7 +24,7 @@ import yaml
 from pydantic import BaseModel, Field, model_validator
 
 from autocash.core import logcard
-from autocash.modules.pdf_reader.PDFR_reader import PdfDocument
+from autocash.modules.pdf_reader.PDFR_contract import PdfDocument
 
 MSK = ZoneInfo("Europe/Moscow")
 BANKS_FILE = Path(__file__).with_name("CR_banks.yaml")

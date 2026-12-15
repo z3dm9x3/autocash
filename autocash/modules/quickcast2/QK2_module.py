@@ -37,7 +37,7 @@ from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.core.telegram.api import RawEvent
 from autocash.core.trace.codes import Reason, Status
 from autocash.modules.api import Context, Event, Module, Services
-from autocash.modules.quickkast.QK_catalog import Catalog, Resolved, shared
+from autocash.modules.quickkast.QK_contract import Catalog, Resolved, shared
 
 log = logging.getLogger(__name__)
 

@@ -28,7 +28,7 @@ from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.core.record import MessageRecord
 from autocash.core.trace.codes import Reason, Status
 from autocash.modules.api import Context, Event, Module, Services
-from autocash.modules.orders.ORS import ORS_stat
+from autocash.modules.orders import orders_contract
 from autocash.modules.role_manager import RM_active as active
 from autocash.modules.role_manager import RM_store as store
 from autocash.modules.role_manager.RM_ids import RMIdError, bare, resolve
@@ -416,7 +416,7 @@ class RoleManagerModule(Module):
         except RMIdError as exc:
             return f"Не выполнено: {exc}"
         try:
-            kassa, _ = await ORS_stat.find_kassa(pool, name)
+            kassa, _ = await orders_contract.find_kassa(pool, name)
         except ValueError as exc:
             return f"Не выполнено: {exc}"
         other = await pool.fetchval("SELECT group_tg_id FROM rm_groups WHERE lower(sup_kassa) = lower($1) "

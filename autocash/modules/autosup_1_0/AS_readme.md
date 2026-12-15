@@ -331,6 +331,6 @@ HOW2DOP-INSTR и HOW2WW-INSTR не меняются. В тестах (conftest, 
 ## Контракты (ТЗ-14, D-ARCH-3)
 
 Другие модули (бот, botsup) читают данные AS 1.0 только через `as1_v_appeals`, `as1_v_messages`, `as1_v_categories`,
-`as1_v_case_types`, `as1_v_stages`, `as1_v_drive` (`018_as1_contracts.sql`) и пишут только функциями `AS_api`:
+`as1_v_case_types`, `as1_v_stages`, `as1_v_drive` (`018_as1_contracts.sql`) и пишут только функциями контракта `AS_contract.py` (ТЗ-15; внутри — `AS_api`):
 `open_bot` / `take_bot` / `close_bot`, `push_stack` / `set_stack` (кнопка «Назад» botsup), `debug_on` / `debug_off` /
 `debug_as`, `drive`. Сам AS 1.0 читает orders, players и RM через их `*_v_*`, обращения — через TS (`ts_v_*`, `ts_*`).

@@ -40,3 +40,7 @@ doc = await PDFR_reader.to_document(path_or_bytes)  # PdfDocument: text, created
 | `PDFR_tests/PDFR_test_reader.py` | текст, путь и байты, битый и слишком большой файл, PDF без текста |
 
 Тесты: `timeout 120 python -m pytest -q autocash/modules/pdf_reader`.
+
+## Контракт (ТЗ-15, D-ARCH-4)
+
+Другие модули импортируют у этого модуля только `PDFR_contract.py`: `to_text`, `to_document`, `PdfDocument`, `PdfError`.

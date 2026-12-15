@@ -27,7 +27,7 @@ from autocash.core.telegram.api import FloodWait, TelegramError
 from autocash.core.trace.codes import Reason, Status
 from autocash.modules.api import Context, Event, Module, Services
 from autocash.modules.check_reader import CR_parse
-from autocash.modules.pdf_reader import PDFR_reader
+from autocash.modules.pdf_reader import PDFR_contract as PDFR_reader
 
 log = logging.getLogger(__name__)
 

@@ -37,7 +37,7 @@ from autocash.modules.orders import (
 )
 from autocash.modules.orders.orders_store import Found
 from autocash.modules.orders.ORS import ORS_args, ORS_stat, ORS_sup
-from autocash.modules.players import players_store
+from autocash.modules.players import players_contract as players_store
 
 log = logging.getLogger(__name__)
 

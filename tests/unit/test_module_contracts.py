@@ -64,3 +64,48 @@ def test_converted_modules_have_no_exceptions() -> None:
     """On the contracts: Cashcard, Index, ORS (release 1); RM, SS, CBC, orders, players, QK (release 2); AS 1.0, the
     bot and TS (release 3, with TZ-13). Criterion 3 of TZ-14: the list is empty."""
     assert EXCEPTIONS == {}
+
+
+# ---- TZ-15 (D-ARCH-4): another module is imported only through its contract file -------------------------------
+CONTRACT = re.compile(r"^(?:[A-Z]+|orders|players)_contract$")
+IMPORT_EXCEPTIONS: dict[str, set[str]] = {}  # module -> "autocash.modules.<other>.<file>" not converted yet
+
+
+def _owner_of(dotted: str) -> str | None:
+    parts = dotted.split(".")
+    if dotted.startswith("autocash.modules.") and len(parts) >= 3:
+        return parts[2]
+    if dotted.startswith("autocash.bot"):
+        return "bot"
+    return None
+
+
+def test_modules_import_only_the_contracts_of_other_modules() -> None:
+    bad = []
+    for me, folder in MODULES.items():
+        allowed = IMPORT_EXCEPTIONS.get(me, set())
+        for path in (ROOT / folder).rglob("*.py"):
+            if any(part.endswith("_tests") or part == "tests" or part == "conftest.py" for part in path.parts):
+                continue
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                targets: list[str] = []
+                if isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                    if _owner_of(node.module) not in (None, me) and node.module.count(".") == 2:
+                        targets = [f"{node.module}.{a.name}" for a in node.names]  # from autocash.modules.X import F
+                    else:
+                        targets = [node.module]
+                elif isinstance(node, ast.Import):
+                    targets = [a.name for a in node.names]
+                for target in targets:
+                    owner = _owner_of(target)
+                    if owner in (None, me) or target == "autocash.modules.api" or target in allowed:
+                        continue
+                    if owner == "api" or CONTRACT.match(target.split(".")[3] if target.count(".") >= 3 else ""):
+                        continue
+                    bad.append(f"{path.relative_to(ROOT)}:{node.lineno}: {target}")
+    assert bad == [], "imports of other modules not through their contract:\n" + "\n".join(sorted(set(bad)))
+
+
+def test_import_exceptions_are_empty() -> None:
+    """Criterion 2 of TZ-15: no exceptions left."""
+    assert IMPORT_EXCEPTIONS == {}

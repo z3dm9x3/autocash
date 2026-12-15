@@ -27,7 +27,7 @@ from typing import Any
 
 import asyncpg
 
-from autocash.modules.autosup_1_0 import AS_api
+from autocash.modules.autosup_1_0 import AS_contract as AS_api
 
 ALEX = 8052249908  # the test player
 DMITRY = 8201927395  # posts the cards into asdebug

@@ -42,3 +42,20 @@
 раньше, правила не видела, а §4 CONTEXT.md называл таблицы (`rm_users`, `orders_kassas`) без пометки «внутренние».
 Сторож при этом не проверял новые модули (список папок был задан вручную). Теперь: правило — в §1 CONTEXT.md и в
 Definition of Done (AGENTS.md, правило 7); сторож сам находит все папки `autocash/modules/*` и `bot`.
+
+## Файлы контрактов и вызовы (ТЗ-15, D-ARCH-4, 2026-12-15)
+
+Другой модуль импортирует у владельца только `<ПРЕФИКС>_contract.py` (сторож — `test_modules_import_only_the_contracts_of_other_modules`).
+
+| Владелец | Файл | Состав | Кто вызывает |
+|---|---|---|---|
+| ticket_system | `TS_contract.py` | `find_open`, `open`, `take`, `said`, `update`, `close`, `merge`; `mark`, `AUTO`, `MANUAL`, `deposit_key`, `withdrawal_key`; `find`, `Withdrawal`, `code_candidates` | AS 1.0 (`AS_engine`), Cashcard (`CK_eyes`) |
+| autosup_1_0 | `AS_contract.py` | обращения бота, движок для botsup (`bound`, `CHANNELS`, `fields_of`), стек «Назад», debug, `drive`, `pick` | бот, botsup |
+| orders | `orders_contract.py` | `cashiers`, `find_kassa`, `media_name`, `settle_cards` | AS 1.0, RM, SS |
+| players | `players_contract.py` | `add_link`, `note_name`, `idents`, `resolve`, `heal` | orders, AS 1.0 |
+| role_manager | `RM_contract.py` | `bare`, `SERVICE_USERS` | AS 1.0, AW, бот |
+| quickkast | `QK_contract.py` | `Catalog`, `Resolved`, `shared` | QK2 |
+| pdf_reader | `PDFR_contract.py` | `to_text`, `to_document`, `PdfDocument`, `PdfError` | AS 1.0, Check Reader |
+| cashcard | `CK_contract.py` | `units`, `duration`, `link`, `slot_now`, `working` | бот (табло задач) |
+
+Импорт классов чужих модулей вне тестов — нет (шаг 4 ТЗ-15: при инвентаризации не найдено).

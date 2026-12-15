@@ -277,3 +277,7 @@ TS работает, только если в конфиге есть `modules.t
 ## Контракты (ТЗ-14, D-ARCH-1)
 
 Другие модули читают данные этого модуля только через представления `ts_v_*` и пишут только через его функции; список — `knowledge/contracts.md`. Изменение колонки, видимой в представлении, — правка представления в той же миграции.
+
+## Контракт (ТЗ-15, D-ARCH-4)
+
+Другие модули импортируют у этого модуля только `TS_contract.py`: обращения (`find_open`, `open`, `take`, `said`, `update`, `close`, `merge`), флаг обращения заявки (`mark`, `AUTO`, `MANUAL`, `deposit_key`, `withdrawal_key`), поиск вывода по коду (`find`, `Withdrawal`, `code_candidates`). Представления `ts_v_*`; SQL `ts_open`, `ts_find_open`, `ts_take`, `ts_update`, `ts_merge`.

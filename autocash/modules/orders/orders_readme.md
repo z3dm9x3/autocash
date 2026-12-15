@@ -279,3 +279,7 @@ modules:
 ## Реакции на сообщениях заявок (D-ORDERS-23)
 
 Поле `reactions` в `orders_deposit_messages` и `orders_withdrawals`: свои эмодзи каждого аккаунта пула и общие количества (`all`). Обновляется событиями реакций и проверенными задачами реакций Outbox; orders — книга реакций Outbox (`orders_reactions.py`): Outbox спрашивает, у кого уже есть реакция на сообщении, и отдаёт задачу другому аккаунту.
+
+## Контракт (ТЗ-15, D-ARCH-4)
+
+Другие модули импортируют у этого модуля только `orders_contract.py`: `cashiers` (кассиры кассы), `find_kassa` (касса по имени, ORS), `media_name`, `settle_cards`. Представления `orders_v_*`; SQL `orders_take_card`, `orders_set_appeal_flag`, `orders_parse` и др. (`knowledge/contracts.md`).

@@ -22,7 +22,7 @@ from autocash.core.pool import hours as AS_accounts
 from autocash.core.pool.hours import Schedule, ScheduleError
 from autocash.core.pool.pool import ACCOUNT_ADDED
 from autocash.modules.api import Context, Event, Module, Services
-from autocash.modules.role_manager.RM_module import SERVICE_USERS
+from autocash.modules.role_manager.RM_contract import SERVICE_USERS
 
 log = logging.getLogger(__name__)
 

@@ -85,3 +85,7 @@ QK не идёт обычным путём (буфер → PG → сортиро
 | `QK_tests/QK_test_quickkast.py` | триггеры, x/v, FloodWait, приоритет над медленным антифлудом, команды |
 
 Тесты: `timeout 900 python -m pytest -q autocash/modules/quickkast`.
+
+## Контракт (ТЗ-15, D-ARCH-4)
+
+Другие модули импортируют у этого модуля только `QK_contract.py`: каталог шаблонов для QK2 (`Catalog`, `Resolved`, `shared`).

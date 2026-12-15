@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo
 from autocash.bot import BOT_users as users
 from autocash.bot.BOT_config import BotConfig, TaskKind
 from autocash.core import logcard
-from autocash.modules.role_manager.RM_ids import bare
+from autocash.modules.role_manager.RM_contract import bare
 
 if TYPE_CHECKING:
     from autocash.bot.BOT_router import BotMessage

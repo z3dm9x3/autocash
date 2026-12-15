@@ -19,7 +19,7 @@ from typing import Any
 from autocash.bot import BOT_card, BOT_menu
 from autocash.bot.BOT_router import BotMessage
 from autocash.bot.botsup import BS_flow
-from autocash.modules.autosup_1_0 import AS_api
+from autocash.modules.autosup_1_0 import AS_contract as AS_api
 
 
 async def handle(msg: BotMessage) -> None:

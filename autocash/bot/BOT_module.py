@@ -26,7 +26,7 @@ from autocash.core import logcard
 from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.core.telegram.api import RawEvent
 from autocash.modules.api import Context, Event, Module, Services
-from autocash.modules.autosup_1_0 import AS_api
+from autocash.modules.autosup_1_0 import AS_contract as AS_api
 
 log = logging.getLogger(__name__)
 NAME = "bot"
