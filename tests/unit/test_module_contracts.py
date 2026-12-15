@@ -15,13 +15,10 @@ ROOT = Path(__file__).resolve().parents[2] / "autocash"
 OWNERS = {"orders": ("orders_",), "players": ("players",), "role_manager": ("rm_",), "ticket_system": ("ts_",),
           "cashcard": ("ck_",), "autosup_1_0": ("as1_",), "focus": ("fc_",), "silent_seeker": ("ss_",),
           "quickcast2": ("qk2_",), "quickkast": ("qk_",)}
-# consumer module -> its folder (its own submodules are part of it)
-MODULES = {"cashcard": "modules/cashcard", "index": "modules/index", "orders": "modules/orders",
-           "role_manager": "modules/role_manager", "silent_seeker": "modules/silent_seeker",
-           "autosup_1_0": "modules/autosup_1_0", "ticket_system": "modules/ticket_system",
-           "players": "modules/players", "focus": "modules/focus", "quickkast": "modules/quickkast",
-           "quickcast2": "modules/quickcast2", "combinator": "modules/combinator", "bot": "bot",
-           "saved_sync": "modules/saved_sync"}
+# consumer module -> its folder (its own submodules are part of it): every folder of autocash/modules and the bot, found
+# by itself - a new module is watched from its first file (2026-12-15: check_reader, drop were outside a fixed list).
+MODULES = {p.name: f"modules/{p.name}" for p in sorted((ROOT / "modules").iterdir())
+           if p.is_dir() and not p.name.startswith(("_", "."))} | {"bot": "bot"}
 # Not converted yet: module -> objects. Empty since TZ-14 step 5.4 (AS 1.0, the bot and TS, 2026-12-15).
 EXCEPTIONS: dict[str, set[str]] = {}
 REF = re.compile(r"\b(FROM|JOIN|UPDATE|INTO|DELETE FROM)\s+([a-z_][a-z0-9_]*)\b")

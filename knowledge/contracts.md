@@ -8,7 +8,7 @@
 
 | Владелец | Представления (чтение) | Функции (запись и сложные операции) |
 |---|---|---|
-| orders | `orders_v_deposits`, `orders_v_deposit_messages`, `orders_v_withdrawals`, `orders_v_kassas`, `orders_v_requisites`, `orders_v_kassa_cashiers`, `orders_v_kassa_senders` (миграция `orders/016_contracts.sql`), `orders_v_paid` (`orders/017_contracts_paid.sql`) | `orders_take_card`, `orders_set_appeal_flag`, `orders_parse`, `orders_ww_main`, `orders_kassa_name`, `orders_add_requisites`, `orders_apply`, `orders_deposit_files`, `orders_deposit_recompute`, `orders_set_file` |
+| orders | `orders_v_deposits`, `orders_v_deposit_messages`, `orders_v_withdrawals`, `orders_v_kassas`, `orders_v_requisites`, `orders_v_kassa_cashiers`, `orders_v_kassa_senders` (миграция `orders/016_contracts.sql`), `orders_v_paid` (`orders/017_contracts_paid.sql`), `orders_v_cassa` (`orders/019_contracts_cassa.sql`); `orders_v_cassa_sheet` — вместе с таблицей `orders_cassa_sheet` (D-ORDERS-21) | `orders_take_card`, `orders_set_appeal_flag`, `orders_parse`, `orders_ww_main`, `orders_kassa_name`, `orders_add_requisites`, `orders_apply`, `orders_deposit_files`, `orders_deposit_recompute`, `orders_set_file` |
 | role_manager | `rm_v_users`, `rm_v_groups`, `rm_v_roles` (`RM/028_rm_contracts.sql`) | `rm_register_user(tg, source, username)` — человек, увиденный другим модулем; `rm_auto_role(tg, role, source, from[])` — автоматическая роль (кассир) (`RM/029_rm_functions.sql`) |
 | players | `players_v_players`, `players_v_links`, `players_v_nodes`, `players_v_names` (`players/002_players_contracts.sql`) | функции `players_store` (вызов из Python) |
 | cashcard | `ck_v_cards` (`CK/006_ck_contracts.sql`) — для ORS `/stat sup` | — |
@@ -35,3 +35,10 @@
 | players | — (в коде чужих таблиц нет; `rm_*` только в миграции переноса 001) | без нарушений |
 | quickkast, quickcast2 | — (ложное срабатывание первого скана) | без нарушений |
 | combinator (CBC) | rm_users (чтение) | **переведён** (выпуск 2) |
+
+## Как не нарушить (2026-12-15)
+
+Причина нарушений 14.12 (бот, задачи кассиров D-BOT-8): код написан 11.12, до правила (14.12); сессия, начатая
+раньше, правила не видела, а §4 CONTEXT.md называл таблицы (`rm_users`, `orders_kassas`) без пометки «внутренние».
+Сторож при этом не проверял новые модули (список папок был задан вручную). Теперь: правило — в §1 CONTEXT.md и в
+Definition of Done (AGENTS.md, правило 7); сторож сам находит все папки `autocash/modules/*` и `bot`.
