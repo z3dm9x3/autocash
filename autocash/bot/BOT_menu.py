@@ -30,6 +30,13 @@ def operator_title(msg: BotMessage) -> str:
     return button.title if button is not None else "Позвать оператора"
 
 
+def item(button: BotButton) -> dict[str, str]:
+    """A button of a menu: a link (`action: url`) or a press `m:<code>`."""
+    if button.action == "url" and button.url:
+        return {"text": button.title, "url": button.url}
+    return {"text": button.title, "data": PRESS + button.code}
+
+
 def nav(msg: BotMessage, back_data: str, operator_data: str) -> list[dict[str, str]]:
     """The last row under every step: «« Назад», «Позвать оператора»."""
     return [{"text": msg.texts.back_button, "data": back_data},
@@ -42,9 +49,9 @@ async def show(msg: BotMessage, code: str = "") -> None:
     button, parent = msg.cfg.button(code) if code else (None, None)
     rows: list[list[dict[str, Any]]]
     if button is None or button.action != "menu":
-        rows = [[{"text": b.title, "data": PRESS + b.code}] for b in msg.cfg.menu if visible(b, facts)]
+        rows = [[item(b)] for b in msg.cfg.menu if visible(b, facts)]
         await msg.send(msg.texts.menu, markup={"inline": rows}, rule="bot.menu")
         return
-    rows = [[{"text": b.title, "data": PRESS + b.code}] for b in button.items if visible(b, facts)]
+    rows = [[item(b)] for b in button.items if visible(b, facts)]
     rows.append(nav(msg, BACK + (parent.code if parent is not None else ""), PRESS + msg.cfg.operator_code))
     await msg.send(button.text or button.title, markup={"inline": rows}, rule="bot.menu")

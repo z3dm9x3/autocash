@@ -247,6 +247,16 @@ class OutboxCfg(Strict):
     fuse_floor: float = 0.125
     bufferbox_reaction: str = "🕊"
     bufferbox_delete_priority: int = 10
+    # Who of the pool writes (D-OBX-16): "<module>.<rule>" or "<module>" -> user | bot | any, for the tasks whose
+    # module did not name a sender; the rule wins over the module. Without an entry - the natural rule.
+    sender: dict[str, Literal["user", "bot", "any"]] = {}
+    # The share of its writes a minute up to which an account takes a task itself (D-OBX-17): above it the router
+    # gives the task to another account under its own share; nobody under - the least loaded (never a refusal).
+    # By kind of the account, and per account (TGID) over the kind.
+    share: dict[str, float] = {"bot": 0.85, "user": 0.50}
+    share_accounts: dict[int, float] = {}
+    # A reaction is checked after it is put: the message is read by an account of the chat this long after.
+    react_check_after_s: float = 3.0
 
 
 class RetentionCfg(Strict):

@@ -59,8 +59,11 @@ async def sweep(svc: Any, module: str, cfg: Any) -> int:
                 if await db.fetchval("SELECT 1 FROM orders_paid WHERE chat_id = $1 AND msg_id = $2",
                                      card.chat_id, card.msg_id):
                     continue
-                await react(svc, module, card.chat_id, card.msg_id, cfg.paid_reaction, cfg.paid_priority)
-                await _log(svc, module, cfg, card, kassa, group.paying)
+                old = cfg.paid_log_from is not None and card.at < cfg.paid_log_from
+                await react(svc, module, card.chat_id, card.msg_id, cfg.paid_reaction,
+                            cfg.paid_old_priority if old else cfg.paid_priority)
+                if not old:  # the backfill of the old ones: only the 💯 (D-ORDERS-22)
+                    await _log(svc, module, cfg, card, kassa, group.paying)
                 await db.execute(
                     "INSERT INTO orders_paid (chat_id, msg_id, kassa, req, amount, paid, deposit_ids, closed_at) "
                     "VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING", card.chat_id, card.msg_id,

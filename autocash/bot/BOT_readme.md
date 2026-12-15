@@ -14,13 +14,15 @@
 | `BOT_menu.py` | главное меню и подменю (`action: menu`), строка «« Назад» / «Позвать оператора» |
 | `botsup/` | **Botsup** (BS, D-BOT-5): «Вопрос по депозиту / выводу» ведёт движок AS 1.0 с кнопками бота — `botsup/BS_readme.md` |
 | `BOT_card.py` | карточка обращения в формате AS1 (logcard), текст игрока последним полем; отправка и правка |
+| `BOT_tasks.py` | задачи кассиров (D-BOT-8): касса кассира, группа задач менеджера, карточка, нажатия |
+| `BOT_board.py` | табло группы задач (как у sup) |
 | `BOT_users.py` | роль из Role Manager, вид бота (`bot_views`); метка scamer и MelID игрока (RM, players) |
 | `BOT_config.py` | конфиг (`modules.bot.config`): меню, тексты, `.env` |
 | `BOT_login.py` | вход по токену и файл сессии бота для пула |
 | `data/<роль>/` | логика роли: пакет с `async def handle(msg: BotMessage)`; есть `user` и `casher` (D-BOT-7); `support`, `manager`, `admin`, `dev` — пустые |
 | `.env` | `BOT_TOKEN` — из Cash Support Bot (aiogram), нужен только `BOT_login`; секрет, не выводить |
-| `BOT_migrations/` | `001_bot_users.sql` (удалена в 002), `002_bot_rm_roles.sql` (`bot_views`) |
-| `BOT_tests/` | `BOT_test_roles.py` (роутер на PG), `BOT_test_pipeline.py` (бот в пуле на фейковом Telegram) |
+| `BOT_migrations/` | `001_bot_users.sql` (удалена в 002), `002_bot_rm_roles.sql` (`bot_views`), `003_bot_tasks.sql` (`bot_tasks`, `bot_task_drafts`, `bot_boards`) |
+| `BOT_tests/` | `BOT_test_roles.py` (роутер на PG), `BOT_test_pipeline.py` (бот в пуле на фейковом Telegram), `BOT_test_tasks.py` (задачи кассира, карточка, табло) |
 
 ## Подключение
 
@@ -52,7 +54,7 @@ python -m autocash.bot.BOT_login --sessions "<каталог sessions пула>"
 - `action: menu` — подменю (`items`) с последней строкой «« Назад» (меню выше) / «Позвать оператора»: «Вопрос по
   депозиту» → «Как пополнить», «Депозит не поступил»; «Вопрос по выводу» → «Как вывести», «Вывод не поступил».
 - `action: flow` — botsup (D-BOT-5, `botsup/BS_readme.md`): обращение ведёт движок AS 1.0 с кнопками бота.
-- Кнопка с `action: none` — ничего. `action: appeal` («Позвать оператора» — категория OTHER,
+- Кнопка с `action: none` — ничего. `action: url` — кнопка-ссылка (`url`), нажатие боту не приходит. `action: appeal` («Позвать оператора» — категория OTHER,
   «Почему меня заблокировали?» — BLOCK / BLOCK-GEN):
   - обращение AS 1.0 через `AS_api.open_bot`: `origin = bot`, аккаунт — бот, статус `operator`, стадия HANDOVER;
     одно открытое на игрока в боте (повтор — `appeal_exists`);
@@ -65,12 +67,52 @@ python -m autocash.bot.BOT_login --sessions "<каталог sessions пула>"
 - Обращение у оператора: сообщения игрока — в `as1_messages`, меню не приходит, карточка правится (строка `текст`).
   «Закрыть обращение» → закрыто (`player`), `appeal_closed` с удалением нижнего меню, карточка — `— закрыто`.
 
-## Флоу casher (D-BOT-7)
+## Флоу casher (D-BOT-7, D-BOT-8)
 
 - Роль RM `casher` или `casher_polygon` (читается на каждое сообщение, в т. ч. `/start`) → `data/casher/`.
-- Пока только вход: на любое сообщение — `casher_start` («Вы — кассир.»), кассиру Полигона — `casher_polygon_start`
-  («Вы — кассир Полигона.»); нажатия — ничего. admin / dev с `/bot role casher` видят обычного кассира.
-- Исходная роль RM — `BotUser.rm_role`. Меню кассира — следующий шаг.
+- На любое сообщение — меню задач (`tasks.kinds`, кнопки под сообщением): «Записаться на полигон», «Создать конкурс»,
+  «Другая задача». Шаги идут правкой того же сообщения:
+  - **Записаться на полигон** — дата (следующие `days` = 5 дней, с завтра) → время (`hours_from`…`hours_to`,
+    11:00–18:00 МСК) → задача сразу, текст карточки — «12.12 (пт) 14:00»; «« Назад» на каждом шаге;
+  - **Создать конкурс**, **Другая задача** — «Напишите текст задачи…» (+ «Отмена»): следующее сообщение кассира —
+    текст задачи (черновик `bot_task_drafts`).
+  - Кассиру — «Задача #N «…» отправлена менеджеру.»; группы нет — `no_group` и ⚠️ в `logs`.
+- Касса и менеджер кассира — из Google-таблицы касс по его TGID (`orders_cassa_sheet`, столбцы «ID TG», «Название
+  кассы», «Менеджер»; D-ORDERS-21) — так и у кассиров Полигона; две кассы — через запятую. Нет в таблице — касса группы
+  его последнего выданного реквизита (`orders_requisites` → `orders_kassas.cassa_id`) и её `orders_cassa.manager`
+  (его тоже ставит таблица); ничего — «—».
+- Группа задач (`BOT_tasks.target`): группа роли `mgr` (`/grole manager <Имя>`, D-RM-31), где состоит бот, с именем
+  менеджера = менеджер кассира (без регистра: «НАстя» = «Настя»); нет — общая группа задач (`/grole manager` без
+  имени). Менеджеры в таблице: Данил, Богдан, Лена, Настя, Vlad, Катя.
+
+### Карточка задачи (группа задач менеджера)
+
+Без заголовков полей; первая строка жирным, после нажатия — строка статуса:
+```
+Запись на полигон
+Палпи
+@kassir
+12.12 (пт) 14:00
+🔄 В работе — @lena
+```
+Кнопки: «Взять в работу» / «Отказать» → (взята) «Выполнено» / «Отклонено» → без кнопок. Нажимает роль RM manager,
+admin или dev; нажатие других — ничего (карточка «Кнопка задачи без прав» в `logs`, раз в 10 мин на человека);
+повторное и старое нажатие — ничего. После каждого нажатия кассиру в бот — `notify_taken` / `notify_refused` /
+`notify_done` / `notify_declined` («Задача #N «…» взята в работу.» и т. д.). Статусы `bot_tasks.status`: new → taken | refused; taken → done | declined.
+Правка карточки — Outbox `edit` с кнопками (D-BOT-8).
+
+### Табло группы задач (`BOT_board.py`)
+
+Как табло sup (D-CK-11): с `work_from` (07:00) каждые `board_every_h` (5) ч до `work_to` (24:00) МСК — новое,
+закрепляется; старое удаляется, когда новое доставлено. Правится при изменении списка (не чаще `edit_every_s`),
+вне часов — не правится. Строки — открытые задачи группы (новые и в работе), ссылка на карточку:
+```
+Задачи (2)
+1. Палпи · Запись на полигон · @kassir — 3 ч 5 мин
+2. MONGI · Другая задача · @kassir2 — 12 мин · в работе
+Итого: 2 · Запись на полигон 1 · Другая задача 1
+Актуально на 11.12 14:05
+```
 
 ## Команды (личка бота, только admin и dev по роли RM)
 
@@ -99,7 +141,7 @@ modules:
       bot_account: null        # какой бот пула; null - любой
       card_role: botincome
       testers: [8052249908]   # аккаунты пула, которым бот отвечает как игрокам (тест: AS_cli say <Alex> <бот> ...)
-      menu: [{code, title, action: none|appeal|menu|flow, items, stage, category, case_type, when: {scamer: true}}]
+      menu: [{code, title, action: none|appeal|menu|flow|url, url, items, stage, category, case_type, when: {scamer: true}}]
       operator_code: operator
       botsup: {operator_hours, bare, buttons}   # botsup/BS_readme.md
       texts: {...}
@@ -111,4 +153,6 @@ outbox.antiflood.bot          # лимиты бота: 300/мин, 1 с на ч�
 Ядро: `Module.stop()`, `Module.callback_path` / `callback()` (событие `callback`), `OutboundDraft.markup`
 (миграция ядра `023_outbox_markup.sql`), `Services.outbox`, `chats`, `accounts`, `logcard`. AS 1.0: `AS_api`,
 `as1_appeals.origin` (`AS1/010_as1_bot.sql`); botsup — движок AS1 (`AS_api.CHANNELS`, `bound()`, `Engine.press`). RM: `rm_users` (username, scamer); players: `players_nodes`. Away
-пропускает аккаунты-боты.
+пропускает аккаунты-боты. Задачи кассиров (D-BOT-8): Outbox `edit` с `markup`; RM — роль группы `mgr`,
+`rm_groups.manager_name`; orders — `orders_requisites`, `orders_kassas`, `orders_cassa` (`manager`),
+`orders_cassa_main`; Cashcard — чистые функции `CK_text` (слоты, часы, длительности, ссылки).

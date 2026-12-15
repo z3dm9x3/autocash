@@ -31,3 +31,16 @@ def test_not_a_pdf_and_too_big_raise() -> None:
 
 def test_a_pdf_without_text_is_empty() -> None:
     assert pdf_text(make_pdf([])) == ""
+
+
+def test_the_document_gives_its_creation_time_and_producer() -> None:
+    from datetime import UTC, datetime, timedelta, timezone
+
+    from autocash.modules.pdf_reader.PDFR_reader import pdf_document
+
+    utc = pdf_document(make_pdf(["Summa 100 RUB"], created="D:20261204154854Z"))
+    assert utc.created == datetime(2026, 12, 4, 15, 48, 54, tzinfo=UTC) and utc.producer == "PDFR test"
+    msk = pdf_document(make_pdf(["Summa 100 RUB"], created="D:20261125172306+03'00'"))
+    assert msk.created == datetime(2026, 11, 25, 17, 23, 6, tzinfo=timezone(timedelta(hours=3)))
+    bare = pdf_document(make_pdf(["Summa 100 RUB"]))
+    assert bare.created is None and bare.producer == "" and bare.text == "Summa 100 RUB"

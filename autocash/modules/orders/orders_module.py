@@ -9,7 +9,9 @@ action delete: the sender first, then the other accounts).
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, ClassVar
@@ -21,9 +23,18 @@ from autocash.core.commands import render
 from autocash.core.commands.rights import can_run, deny
 from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.core.record import MessageRecord
+from autocash.core.telegram.api import RawEvent
 from autocash.core.trace.codes import Reason, Status
 from autocash.modules.api import Context, EntityDecl, Event, Module, Services
-from autocash.modules.orders import orders_banks, orders_cassa, orders_live, orders_paid, orders_store
+from autocash.modules.orders import (
+    orders_banks,
+    orders_cassa,
+    orders_live,
+    orders_paid,
+    orders_reactions,
+    orders_sheet,
+    orders_store,
+)
 from autocash.modules.orders.orders_store import Found
 from autocash.modules.orders.ORS import ORS_args, ORS_stat, ORS_sup
 from autocash.modules.players import players_store
@@ -73,6 +84,14 @@ class OrdersConfig(BaseModel):
     # The log of the closed withdrawals in the group wwlogs (D-ORDERS-17); the deposits go after the text.
     paid_log_text: str = "Заявка {code} на кассе {kassa} была закрыта\nЧеки: "
     paid_log_priority: int = 10
+    # A withdrawal older than this (the backfill from 23.11, D-ORDERS-22): its 💯 goes with the lowest priority and
+    # no log in wwlogs. None: every one as usual.
+    paid_log_from: datetime | None = datetime.fromisoformat("2026-12-01T00:00:00+03:00")
+    paid_old_priority: int = 20
+    # The Google sheet of the kassas (D-ORDERS-21): the manager of a kassa, the kassa of a cashier (the bot, D-BOT-8).
+    sheet_id: str = ""  # the id of the sheet (config/autocash.yaml); "" - not read
+    sheet_tab: str = "Лист2"  # all the kassas
+    sheet_every_min: float = 60.0
 
 
 class OrdersModule(Module):
@@ -88,6 +107,22 @@ class OrdersModule(Module):
     config_model: ClassVar[type[BaseModel] | None] = OrdersConfig
     timeout_s: ClassVar[float] = 30.0
     periodic_s: ClassVar[float | None] = 60.0  # the sweep of the paid withdrawals (D-ORDERS-16)
+    reaction_path: ClassVar[bool] = True  # the reactions on the messages of the requests (D-ORDERS-23)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._react_bg: set[asyncio.Task[None]] = set()
+
+    def reaction(self, event: RawEvent, received: float) -> None:
+        task = asyncio.create_task(self._reaction(event))
+        self._react_bg.add(task)
+        task.add_done_callback(self._react_bg.discard)
+
+    async def _reaction(self, event: RawEvent) -> None:
+        try:
+            await orders_reactions.on_event(self.svc.db.pool, event)
+        except Exception:
+            log.exception("orders: the reactions of %s/%s", event.chat_id, event.msg_id)
 
     @property
     def svc(self) -> Services:
@@ -102,12 +137,27 @@ class OrdersModule(Module):
         if await self.svc.db.pool.fetchval("SELECT to_regclass('players_v_links') IS NULL OR "
                                            "to_regclass('rm_v_users') IS NULL"):
             raise RuntimeError("orders needs the modules role_manager and players in `modules` of the configuration")
+        self.svc.set_reaction_book(orders_reactions.ReactionBook(self.svc.db.pool))  # D-OBX-17
 
     async def periodic(self) -> None:
         cfg = self.cfg()
+        await self._sheet(cfg)
         await orders_cassa.announce(self.svc, NAME)  # «новая касса» in logs (D-ORDERS-20)
         if cfg.paid_sweep:
             await orders_paid.sweep(self.svc, NAME, cfg)
+
+    async def _sheet(self, cfg: OrdersConfig) -> None:
+        """The sheet of the kassas once in `sheet_every_min` (D-ORDERS-21); a failure - `errors`, a try in 10 min."""
+        now = time.monotonic()
+        if not cfg.sheet_id or now < getattr(self, "_sheet_next", 0.0):
+            return
+        try:
+            await orders_sheet.sync(self.svc, cfg.sheet_id, cfg.sheet_tab)
+            self._sheet_next = now + cfg.sheet_every_min * 60
+        except Exception as exc:
+            self._sheet_next = now + 600
+            log.warning("orders: the sheet of the kassas: %r", exc)
+            self.svc.error("orders.sheet", exc=exc)
 
     # ---- /dev ------------------------------------------------------------------------------------
     def wants(self, record: MessageRecord) -> bool:

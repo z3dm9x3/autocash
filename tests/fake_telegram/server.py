@@ -48,6 +48,7 @@ class FakeMessage:
     fwd_msg_id: int | None = None
     media_from: tuple[int, int] | None = None  # sent with the media of this (chat, message)
     emoji: tuple[tuple[str, int], ...] | None = None  # the reactions now (set_reactions): read with the history
+    mine: dict[int, tuple[str, ...]] = field(default_factory=dict)  # account -> its own reactions (react)
     service: bool = False  # a service message (group created, user joined): the history drops it, as Telethon does
     file_text: str | None = None  # a text document sent by the Outbox (D-SS-13): its content
     sender_bot: bool = False  # the sender is a bot (Telegram's flag)
@@ -82,6 +83,7 @@ class FakeTelegram:
         self.forwards: list[tuple[int, int, int, int, int]] = []
         self.edits: list[tuple[int, int, int, str]] = []  # (account_id, chat_id, msg_id, new text)
         self.reactions: list[tuple[int, int, int, str]] = []  # (account_id, chat_id, msg_id, emoji)
+        self.react_limit = 0  # own reactions of an account on a message (0: any number, 1: no premium)
         self.clicks: list[tuple[int, int, int, str]] = []  # (account, bot, msg_id, data): Outbox "click"
         self.reads: list[tuple[int, int, int]] = []  # (account_id, chat_id, max_id) - the action read
         self.invites: list[tuple[int, int, int]] = []  # (account_id, chat_id, user_id) - the action invite
@@ -304,14 +306,26 @@ class FakeTelegram:
         chat.members.add(user_id)
         self.invites.append((account_id, chat_id, user_id))
 
-    def react(self, account_id: int, chat_id: int, msg_id: int, emoji: str) -> None:
+    def react(self, account_id: int, chat_id: int, msg_id: int, emoji: str, keep: tuple[str, ...] = ()) -> None:
+        """The whole list of own reactions of the account is set (Telegram); `react_limit` - how many one account may
+        have on a message (1: no premium)."""
         self._api_call(account_id, "react")
         chat = self.chats.get(chat_id)
         if chat is None or account_id not in chat.members:
             raise TelegramError("CHANNEL_PRIVATE")
-        if self._message(account_id, chat, msg_id) is None:
+        msg = self._message(account_id, chat, msg_id)
+        if msg is None:
             raise TelegramError("MESSAGE_ID_INVALID")
         self.reactions.append((account_id, chat_id, msg_id, emoji))
+        wanted = () if emoji == "-" else tuple(dict.fromkeys((*keep, emoji)))
+        mine = wanted[-self.react_limit:] if self.react_limit and wanted else wanted
+        counts = dict(msg.emoji or ())
+        for e in msg.mine.get(account_id, ()):
+            counts[e] = counts.get(e, 0) - 1
+        for e in mine:
+            counts[e] = counts.get(e, 0) + 1
+        msg.mine[account_id] = mine
+        msg.emoji = tuple((e, n) for e, n in counts.items() if n > 0)
 
     def forward(self, account_id: int, chat_id: int, from_chat_id: int, msg_id: int, random_id: int,
                 reply_to: int | None = None) -> int:
@@ -351,6 +365,8 @@ class FakeTelegram:
                     emoji[e] = emoji.get(e, 0) + 1
         counts = tuple((e, n) for e, n in emoji.items() if n > 0)
         msg.emoji = counts
+        for acc, own in (mine or {}).items():
+            msg.mine[acc] = tuple(own)
         for account_id in sorted(chat.members):
             client = self.clients.get(account_id)
             if client is None or client.handler is None or not client.online or client.deaf:
@@ -360,7 +376,7 @@ class FakeTelegram:
                 chat_kind=chat.kind, reactions=count, my_reactions=(mine or {}).get(account_id, ()), emoji=counts)))
 
     def edit_text(self, account_id: int, chat_id: int, msg_id: int, text: str,
-                  entities: list[dict[str, Any]] | None = None) -> None:
+                  entities: list[dict[str, Any]] | None = None, markup: dict[str, Any] | None = None) -> None:
         self._api_call(account_id, "edit")
         chat = self.chats.get(chat_id)
         if chat is None or account_id not in chat.members:
@@ -370,8 +386,13 @@ class FakeTelegram:
             raise TelegramError("MESSAGE_ID_INVALID")
         if msg.sender_id != account_id:
             raise TelegramError("MESSAGE_AUTHOR_REQUIRED")
-        if msg.text == text and msg.entities == entities:
+        key = (account_id, chat_id, msg_id)
+        if msg.text == text and msg.entities == entities and self.markups.get(key) == markup:
             raise TelegramError("MESSAGE_NOT_MODIFIED")
+        if markup:  # D-BOT-8: an edit of a bot sets its buttons; without them the inline buttons are gone
+            self.markups[key] = markup
+        else:
+            self.markups.pop(key, None)
         msg.entities = entities
         self.edit(msg, text)
         self.edits.append((account_id, chat_id, msg_id, text))
@@ -416,7 +437,8 @@ class FakeTelegram:
         if chat is None or account_id not in chat.members:
             raise TelegramError("CHANNEL_PRIVATE")
         wanted = set(ids)
-        return [self._event("edit" if m.edit_date else "new", m, chat, account_id) for m in chat.messages
+        return [replace(self._event("edit" if m.edit_date else "new", m, chat, account_id), emoji=m.emoji or (),
+                        my_reactions=m.mine.get(account_id, ())) for m in chat.messages
                 if not m.deleted and m.id_for(account_id) in wanted]
 
     def history(self, account_id: int, chat_id: int, after_id: int, since: datetime, limit: int) -> list[RawEvent]:
@@ -522,9 +544,9 @@ class FakeClient:
         await asyncio.sleep(0)
         return self.server.forward(self.account_id, chat_id, from_chat_id, msg_id, random_id, reply_to)
 
-    async def send_reaction(self, chat_id: int, msg_id: int, emoji: str) -> None:
+    async def send_reaction(self, chat_id: int, msg_id: int, emoji: str, keep: tuple[str, ...] = ()) -> None:
         await asyncio.sleep(0)
-        self.server.react(self.account_id, chat_id, msg_id, emoji)
+        self.server.react(self.account_id, chat_id, msg_id, emoji, keep)
 
     async def press_button(self, chat_id: int, msg_id: int, data: str) -> None:
         await asyncio.sleep(0)
@@ -549,9 +571,12 @@ class FakeClient:
         self.server.add_member(self.account_id, chat_id, user_id)
 
     async def edit_message(self, chat_id: int, msg_id: int, text: str, *,
-                           entities: list[dict[str, Any]] | None = None) -> None:
+                           entities: list[dict[str, Any]] | None = None,
+                           markup: dict[str, Any] | None = None) -> None:
         await asyncio.sleep(0)
-        self.server.edit_text(self.account_id, chat_id, msg_id, text, entities)
+        if markup is not None and self.kind != "bot":
+            raise TelegramError("BOT_ONLY", "buttons are for bots")
+        self.server.edit_text(self.account_id, chat_id, msg_id, text, entities, markup)
 
     async def resolve_username(self, username: str) -> int:
         await asyncio.sleep(0)

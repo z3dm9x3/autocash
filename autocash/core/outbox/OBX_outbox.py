@@ -56,8 +56,8 @@ from autocash.core.outbox.OBX_express import Express
 from autocash.core.outbox.OBX_fuse import Fuse
 from autocash.core.outbox.OBX_internal import FAILED_PROTOCOL
 from autocash.core.outbox.OBX_router import Decision, choose, choose_reader
-from autocash.core.outbox.OBX_tasks import OutboundDraft, insert_outbound, next_step
-from autocash.core.pool.limiter import CLIENT_REPLY, COMMAND_REPLY, NOTIFY
+from autocash.core.outbox.OBX_tasks import SENDERS, OutboundDraft, insert_outbound, natural_sender, next_step
+from autocash.core.pool.limiter import CLIENT_REPLY, COMMAND_REPLY, NOTIFY, READ
 from autocash.core.pool.pool import Account, AccountPool
 from autocash.core.pool.scheduler import SEND, Scheduler
 from autocash.core.pool.state import BLOCKED, CHAT_GONE, WAIT_REASON, WRITE_FORBIDDEN, AccountState
@@ -88,7 +88,7 @@ _LOAD = """
 SELECT id, priority, chat_id, dialog_account_id, stage, account_id, finished_at, kind, action, binding,
        extract(epoch FROM expires_at)::float8 AS expires, extract(epoch FROM not_before)::float8 AS not_before,
        prefer_account_id, target_msg_id, may_resend, extract(epoch FROM queued_at)::float8 AS queued,
-       fwd_chat_id, fwd_msg_id, relay_task, relay_for, relay_msg
+       fwd_chat_id, fwd_msg_id, relay_task, relay_for, relay_msg, module, rule, sender, markup IS NOT NULL AS buttons
 FROM outbound_tasks WHERE id = $1
 """
 # The relay of a forward is delivered (D-OBX-10): the forward takes the copy in bufferbox.
@@ -169,6 +169,10 @@ class _Task:
     counted: bool = False  # this attempt is already counted in outbound_tasks.attempts (the send started)
     attempts: int = 0
     simplified: list[str] | None = None  # sent without these optional parts (TZ-09)
+    sender: str = "any"  # who of the pool writes it (D-OBX-16): user / bot / any
+    # action react (D-OBX-17): the own reactions of the accounts of the pool on the message (the reaction book of a
+    # module, orders); None - not asked yet / unknown.
+    reacted: dict[int, tuple[str, ...]] | None = None
 
 
 class Outbox:
@@ -201,6 +205,11 @@ class Outbox:
         # The error journal (TZ-00) and the wake of the protocol dispatcher (outbox.failed, TZ-09); set by the App.
         self.on_error: Callable[..., str] | None = None
         self.wake_protocols: Callable[[], None] = lambda: None
+        # The reaction book (D-OBX-17), set by a module (orders): `of(chat, msg)` -> {account: own emoji} of the
+        # accounts of the pool on the message, None - unknown; `done(chat, msg, account, own, counts)` - a reaction
+        # task checked by a read. The core knows no orders: only this hook.
+        self.reaction_book: Any = None
+        self._checks: set[asyncio.Task[None]] = set()
         self._failure_last = 0.0
         self._failure_count = 0
         self.delivered = 0
@@ -406,6 +415,11 @@ class Outbox:
                          may_resend=bool(row["may_resend"]), queued=row["queued"], fwd_chat=row["fwd_chat_id"],
                          fwd_msg=row["fwd_msg_id"], relay_task=row["relay_task"], relay_for=row["relay_for"],
                          relay_msg=row["relay_msg"])
+            task.sender = self._sender_of(row)
+            if row["sender"] is not None and self._wrong_kind(task):
+                await self._finish(task, None, Status.NOT_DELIVERED, Reason.SENDER_KIND)
+                self.failed += 1
+                return
             if task.action == "delete":
                 # Accounts that already failed to delete the message are not tried again (also after a restart).
                 task.tried = {int(r["account_id"]) for r in await self._db.pool.fetch(
@@ -437,6 +451,13 @@ class Outbox:
             return
         if await self._relay(task):
             return  # the copy in bufferbox is on its way (D-OBX-10)
+        if (task.action == "react" and task.reacted is None and task.target is not None and task.chat_id < 0
+                and self.reaction_book is not None):
+            try:
+                task.reacted = await self.reaction_book.of(task.chat_id, int(task.target)) or {}
+            except Exception:
+                log.exception("outbox: the reaction book of %s/%s", task.chat_id, task.target)
+                task.reacted = {}
         decision, reason, until = self._choose(task)
         if decision is None:
             assert reason is not None
@@ -522,10 +543,28 @@ class Outbox:
         await self._finish(task, None, Status.NOT_DELIVERED, f"{BUFFER_RELAY_FAILED}:{reason or ''}".rstrip(":"))
         self.failed += 1
 
-    def _senders(self, chat_id: int) -> list[int]:
+    def _sender_of(self, row: Any) -> str:
+        """Who of the pool writes the task (D-OBX-16): the module's word, else outbox.sender of the config
+        ("module.rule", then "module"), else the natural rule."""
+        if row["sender"] in SENDERS:
+            return str(row["sender"])
+        by = self._store.current.config.outbox.sender
+        module = row["module"] or ""
+        named = by.get(f"{module}.{row['rule']}") or by.get(module)
+        return named or natural_sender(row["action"], bool(row["buttons"]))
+
+    def _wrong_kind(self, task: _Task) -> bool:
+        """A task the module bound to an account of another kind than the sender it named."""
+        if task.sender == "any" or not task.bound or task.dialog_account_id is None:
+            return False
+        acc = self._pool.accounts.get(task.dialog_account_id)
+        return acc is not None and acc.kind != task.sender
+
+    def _senders(self, chat_id: int, sender: str = "any") -> list[int]:
         pool = self._pool
         return [a for a, can_send in pool.membership.members(chat_id).items()
-                if can_send and pool.state(a) is AccountState.ACTIVE]
+                if can_send and pool.state(a) is AccountState.ACTIVE
+                and (sender == "any" or (a in pool.accounts and pool.accounts[a].kind == sender))]
 
     def _delete_left(self, task: _Task) -> list[int]:
         """Accounts that may still try to delete the message (any state): members of the chat not tried yet."""
@@ -542,7 +581,9 @@ class Outbox:
         if (task.bound and task.dialog_account_id is not None and account_id != task.dialog_account_id
                 and not task.resend):
             return False
-        return task.chat_id > 0 or task.pinned == account_id or account_id in self._senders(task.chat_id)
+        if task.chat_id > 0 or task.pinned == account_id:
+            return True
+        return account_id in self._senders(task.chat_id, "any" if task.bound and not task.resend else task.sender)
 
     def _dialog_account(self, task: _Task) -> int | None:
         if task.dialog_account_id is not None:
@@ -587,12 +628,33 @@ class Outbox:
             acc = pool.accounts.get(fixed)
             until = acc.limiter.paused_until() if acc is not None and state is AccountState.PAUSED else None
             return None, WAIT_REASON[state], until
-        decision = choose(self._senders(task.chat_id), self.antiflood,
+        skip = {a for a, own in (task.reacted or {}).items() if own} if task.action == "react" else set()
+        decision = choose(self._senders(task.chat_id, task.sender), self.antiflood,
                           lambda a: self._queues[a].qsize() if a in self._queues else 0,
-                          self._scheduler.account_for(SEND, task.chat_id))
+                          self._scheduler.account_for(SEND, task.chat_id),
+                          share=self._share, limit=partial(self._limit, task.kind), rank=self._rank, skip=skip)
         if decision is None:
             return None, Reason.NO_ACCOUNT_IN_CHAT, None
         return decision, None, None
+
+    # ---- the shares of the accounts (D-OBX-17) ------------------------------------------------------
+    def _share(self, account_id: int) -> float:
+        """Up to which part of its writes a minute the account takes a task itself: the account, else its kind."""
+        cfg = self._store.current.config.outbox
+        if account_id in cfg.share_accounts:
+            return float(cfg.share_accounts[account_id])
+        acc = self._pool.accounts.get(account_id)
+        return float(cfg.share.get(acc.kind if acc is not None else "user", 0.5))
+
+    def _limit(self, kind: str, account_id: int) -> int:
+        cfg = self._store.current.config.outbox.antiflood.get(kind)
+        per_minute = cfg.per_account_per_minute if cfg is not None else 20
+        return max(1, int(per_minute * self.fuse.factor(account_id)))
+
+    def _rank(self, account_id: int) -> int:
+        """A bot takes a task of «any» before a person (D-OBX-17)."""
+        acc = self._pool.accounts.get(account_id)
+        return 0 if acc is not None and acc.kind == "bot" else 1
 
     def _choose_edit(self, task: _Task) -> tuple[Decision | None, Reason | None, float | None]:
         """An edit that may be resent (D-FC-3): its sender while it can; past `edit_resend_after_s` without it (or
@@ -610,6 +672,7 @@ class Outbox:
             reason = WAIT_REASON.get(state, Reason.NO_ACCOUNT_IN_CHAT)
             return None, reason, min(until or deadline, deadline)
         task.resend = True
+        senders = self._senders(task.chat_id, task.sender)  # a new message: of the sender's kind (D-OBX-16)
         found = choose([a for a in senders if a != sender] or senders, self.antiflood,
                        lambda a: self._queues[a].qsize() if a in self._queues else 0,
                        self._scheduler.account_for(SEND, task.chat_id))
@@ -951,10 +1014,12 @@ class Outbox:
         account, client, chat_id = acc.account_id, acc.client, task.chat_id
         msg_id, text = int(row["target_msg_id"]), row["text"]
         entities = _entities(row["entities"])
+        raw_markup = row["markup"]  # buttons of a bot (D-BOT-8): the new ones; none - the old ones are removed
+        markup = (json.loads(raw_markup) if isinstance(raw_markup, str) else raw_markup) if raw_markup else None
         self._own.register(chat_id, text)
         try:
             await acc.limiter.call(_BUDGET.get(task.kind, NOTIFY), "edit", lambda: asyncio.wait_for(
-                client.edit_message(chat_id, msg_id, text, entities=entities), cfg.confirm_timeout_s))
+                client.edit_message(chat_id, msg_id, text, entities=entities, markup=markup), cfg.confirm_timeout_s))
         except FloodWait as exc:
             await self._write(_ATTEMPT, task.id, account, "flood_wait", exc.args[0])
             self._release(task)
@@ -1036,6 +1101,10 @@ class Outbox:
         account, client, chat_id = acc.account_id, acc.client, task.chat_id
         method = "click" if click else "read" if read else "invite" if invite else "react" if emoji else "pin"
 
+        keep: tuple[str, ...] = ()
+        if emoji and emoji != CLEAR_REACTION:
+            keep = tuple(e for e in (task.reacted or {}).get(account, ()) if e != emoji)  # added, not replaced
+
         def call() -> Any:
             if click:
                 return client.press_button(chat_id, msg_id, click)
@@ -1044,7 +1113,7 @@ class Outbox:
             if invite:
                 return client.add_member(chat_id, msg_id)
             if emoji:
-                return client.send_reaction(chat_id, msg_id, emoji)
+                return client.send_reaction(chat_id, msg_id, emoji, keep)
             return client.pin_message(chat_id, msg_id)
         try:
             await acc.limiter.call(_BUDGET.get(task.kind, NOTIFY), method, lambda: asyncio.wait_for(
@@ -1068,6 +1137,56 @@ class Outbox:
                            attempt=(task.id, account, "read" if read else "invited" if invite
                                     else "reacted" if emoji else "pinned", None))
         self.delivered += 1
+        if emoji and chat_id < 0:
+            check = asyncio.create_task(self._check_reaction(task.id, chat_id, msg_id, account, emoji, keep))
+            self._checks.add(check)
+            check.add_done_callback(self._checks.discard)
+
+    async def _check_reaction(self, task_id: int, chat_id: int, msg_id: int, account: int, emoji: str,
+                              keep: tuple[str, ...]) -> None:
+        """A reaction task is final after a read of the message (D-OBX-17): any account of the chat reads it (the
+        least read), its own reactions only the account itself (a basic group numbers per account, a taking back
+        is seen only in the own list). Done - the reaction book learns the own reactions; not - a card in logs."""
+        try:
+            await asyncio.sleep(self._store.current.config.outbox.react_check_after_s)
+            pool = self._pool
+            reader = account
+            if emoji != CLEAR_REACTION and str(chat_id).startswith("-100"):
+                members = [a for a in pool.membership.members(chat_id) if pool.state(a) is AccountState.ACTIVE]
+                reader = self.pick_reader(members, None) or account
+            acc = pool.accounts.get(reader)
+            if acc is None:
+                return
+            events = await acc.limiter.call(READ, "getMessages", partial(acc.client.get_messages, chat_id, [msg_id]))
+            if not events:
+                self._reaction_failed(task_id, chat_id, msg_id, account, emoji, "сообщение не найдено")
+                return
+            ev = events[0]
+            counts = tuple(ev.emoji or ())
+            have = dict(counts)
+            own: tuple[str, ...] | None
+            if reader == account:
+                own = tuple(ev.my_reactions or ())
+                missing = list(own) if emoji == CLEAR_REACTION else [e for e in (*keep, emoji) if e not in own]
+            else:
+                missing = [e for e in (*keep, emoji) if have.get(e, 0) <= 0]
+                own = tuple(dict.fromkeys((*keep, emoji))) if not missing else None
+            if own is not None and self.reaction_book is not None:
+                await self.reaction_book.done(chat_id, msg_id, account, own, counts)
+            if missing:
+                what = "осталась " + " ".join(missing) if emoji == CLEAR_REACTION else "нет " + " ".join(missing)
+                self._reaction_failed(task_id, chat_id, msg_id, account, emoji, what)
+        except Exception as exc:
+            log.warning("outbox: the check of the reaction of task %s failed: %r", task_id, exc)
+
+    def _reaction_failed(self, task_id: int, chat_id: int, msg_id: int, account: int, emoji: str, what: str) -> None:
+        """Not as asked: into the journal `errors` (D-ERR-1, counted by the daily report), no card of its own."""
+        log.warning("outbox: reaction %s of task %s by %s on %s/%s not as asked: %s", emoji, task_id, account, chat_id,
+                    msg_id, what)
+        if self.on_error is not None:
+            self.on_error("outbox_reaction", "outbox", account_id=account, chat_id=chat_id, msg_id=msg_id,
+                          task_id=task_id,
+                          details=f"реакция {'снять все' if emoji == CLEAR_REACTION else emoji}: {what}")
 
     async def _delete(self, acc: Account, task: _Task, msg_id: int, attempts: int, cfg: Any) -> None:
         """Action "delete" (D-OBX-8). Telegram refused, or deleted nothing: the next account of the chat tries."""

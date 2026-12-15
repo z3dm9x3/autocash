@@ -37,10 +37,12 @@ from autocash.modules.autosup_1_0.AS_module import Autosup10Module
 from autocash.modules.autosup_1_0.AW.AW_module import AwayModule
 from autocash.modules.autosup_1_0.EW.EW_module import EndworkModule
 from autocash.modules.cashcard.CK_module import CashcardModule
+from autocash.modules.check_reader.CR_module import CheckReaderModule
 from autocash.modules.combinator.CB_module import CombinatorModule
 from autocash.modules.combinator.CBC.CBC_module import CBContentModule
 from autocash.modules.demo.module import DemoModule
 from autocash.modules.deposits.module import DepositsModule
+from autocash.modules.drop.DRP_module import DropModule
 from autocash.modules.focus.FC_module import FocusModule
 from autocash.modules.index.IX_module import IndexModule
 from autocash.modules.orders.orders_module import OrdersModule
@@ -48,7 +50,6 @@ from autocash.modules.players.players_module import PlayersModule
 from autocash.modules.quickcast2.QK2_module import QuickCast2Module
 from autocash.modules.quickkast.QK_module import QuickKastModule
 from autocash.modules.role_manager.RM_module import RoleManagerModule
-from autocash.modules.saved_sync.SVS_module import SavedSyncModule
 from autocash.modules.silent_seeker.SS_module import SilentSeekerModule
 from autocash.modules.temp.TEMP_module import TempModule  # TEMP: delete with the module
 from autocash.modules.ticket_system.TS_module import TicketSystemModule
@@ -67,7 +68,8 @@ AVAILABLE: dict[str, type[Module]] = {"role_manager": RoleManagerModule,
                                       "cbc": CBContentModule, "focus": FocusModule,
                                       "index": IndexModule, "cashcard": CashcardModule, "away": AwayModule,
                                       "endwork": EndworkModule, "autosup_1_0": Autosup10Module,
-                                      "bot": BotModule, "saved_sync": SavedSyncModule,
+                                      "bot": BotModule, "drop": DropModule,
+                                      "check_reader": CheckReaderModule,
                                       "temp": TempModule}  # TEMP: delete with the module
 
 

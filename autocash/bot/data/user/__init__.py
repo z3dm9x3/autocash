@@ -77,8 +77,7 @@ async def press(msg: BotMessage, appeal: Any) -> None:
         await msg.send(msg.texts.appeal_exists, rule="bot.appeal.exists")
         return
     await msg.send(await BS_flow.with_hours(msg, msg.texts.appeal_open),
-                   markup={"keyboard": [[msg.texts.close_button]]},
-                   rule="bot.appeal.open")
+                   markup={"keyboard": [[msg.texts.close_button]]}, rule="bot.appeal.open")
     await BOT_card.send(msg, appeal_id)
 
 

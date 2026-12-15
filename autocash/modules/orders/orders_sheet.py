@@ -1,0 +1,95 @@
+"""orders: the Google sheet of the kassas (D-ORDERS-21) - read every `sheet_every_min` minutes as CSV.
+
+The sheet is open by its link: the CSV export of one tab (`sheet_tab`, «Лист2» - all the kassas) is read without a key.
+Its rows replace `orders_cassa_sheet`; the manager of a row goes to `orders_cassa.manager` of the kassa with the same
+name. The bot takes the kassa and the manager of a cashier from it by his TGID (D-BOT-8). A failed read keeps the last
+rows and goes to the journal `errors`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import csv
+import io
+import logging
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from autocash.modules.api import Services
+
+log = logging.getLogger(__name__)
+
+URL = "https://docs.google.com/spreadsheets/d/{id}/gviz/tq?tqx=out:csv&sheet={tab}"
+# The columns by the start of their header (the sheet keeps English codes after some of them).
+COLUMNS = {"structure": "Структура", "epos": "Касса", "name": "cash_name", "manager": "Менеджер",
+           "city": "cash_city", "cashier_tg": "cashier_tg_id"}
+
+
+@dataclass(frozen=True, slots=True)
+class Row:
+    row_no: int
+    structure: str
+    epos: str
+    name: str
+    manager: str
+    city: str
+    cashier_tg: int | None
+
+
+def parse(text: str) -> list[Row]:
+    """The rows of the CSV with a name of a kassa; the header finds the columns."""
+    reader = list(csv.reader(io.StringIO(text)))
+    if not reader:
+        return []
+    head = [h.strip() for h in reader[0]]
+    index: dict[str, int] = {}
+    for key, start in COLUMNS.items():
+        found = next((i for i, h in enumerate(head) if h.startswith(start)), None)
+        if found is None:
+            raise ValueError(f"в таблице касс нет столбца «{start}»")
+        index[key] = found
+    rows = []
+    for n, raw in enumerate(reader[1:], start=2):
+        def cell(key: str, raw: list[str] = raw) -> str:
+            i = index[key]
+            return raw[i].strip() if i < len(raw) else ""
+        name = cell("name")
+        if not name:
+            continue
+        tg = cell("cashier_tg")
+        rows.append(Row(n, cell("structure"), cell("epos"), name, cell("manager"), cell("city"),
+                        int(tg) if tg.isdigit() else None))
+    return rows
+
+
+def _fetch(url: str, timeout_s: float) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": "autocash"})
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        data: bytes = resp.read()
+    return data.decode("utf-8")
+
+
+async def sync(svc: Services, sheet_id: str, tab: str, timeout_s: float = 30.0) -> int:
+    """Read the sheet and replace its rows; the managers of the kassas. The number of rows."""
+    url = URL.format(id=sheet_id, tab=urllib.parse.quote(tab))
+    rows = parse(await asyncio.to_thread(_fetch, url, timeout_s))
+    if not rows:
+        raise ValueError("таблица касс пуста")
+    pool = svc.db.pool
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.execute("DELETE FROM orders_cassa_sheet WHERE tab = $1", tab)
+        await conn.executemany(
+            "INSERT INTO orders_cassa_sheet (row_no, tab, structure, epos, name, manager, city, cashier_tg, cassa_id) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, "
+            "(SELECT cassa_id FROM orders_cassa_names WHERE key = orders_cassa_key($5)))",
+            [(r.row_no, tab, r.structure, r.epos, r.name, r.manager or None, r.city, r.cashier_tg) for r in rows])
+        changed: Any = await conn.execute(
+            "UPDATE orders_cassa c SET manager = s.manager, updated_at = now() FROM ("
+            "SELECT DISTINCT ON (cassa_id) cassa_id, manager FROM orders_cassa_sheet "
+            "WHERE tab = $1 AND cassa_id IS NOT NULL AND manager IS NOT NULL ORDER BY cassa_id, row_no) s "
+            "WHERE c.cassa_id = s.cassa_id AND c.manager IS DISTINCT FROM s.manager", tab)
+    log.info("orders: the sheet of the kassas: %d rows, managers changed: %s", len(rows), changed)
+    return len(rows)

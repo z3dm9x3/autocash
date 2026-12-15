@@ -1097,11 +1097,11 @@ class CBContentModule(Module):
                 mailer = self._contest_mailer(row)
                 bot = await self._resolve(mailer, cfg.bot)
                 first = OutboundDraft(
-                    chat_id=bot, text=row["plain"], entities=entities, rule="cbc.contest.bot",
+                    chat_id=bot, text=row["plain"], entities=entities, rule="cbc.contest.bot", sender="user",
                     via_account=mailer, dedup_key=f"{key}:bot:0", media_chat_id=row["media_chat"],
                     media_msg_id=row["media_msg"])
                 first.chain = [chain_step(OutboundDraft(
-                    chat_id=bot, text=cfg.command, rule="cbc.contest.command", via_account=mailer,
+                    chat_id=bot, text=cfg.command, rule="cbc.contest.command", via_account=mailer, sender="user",
                     dedup_key=f"{key}:bot:1", priority=PRIORITY), reply_prev=True)]
                 await self._outbox(first)
                 return
@@ -1361,10 +1361,11 @@ class CBContentModule(Module):
             if pic is not None and pic["card_msg"] is not None:
                 run["media_chat"], run["media_msg"] = pic["card_chat"], pic["card_msg"]
         first = OutboundDraft(
-            chat_id=bot, text=text, entities=entities, rule="cbc.post", via_account=account, dedup_key=f"{key}:0",
+            chat_id=bot, text=text, entities=entities, rule="cbc.post", via_account=account, sender="user",
+            dedup_key=f"{key}:0",
             media_chat_id=run["media_chat"], media_msg_id=run["media_msg"], priority=PRIORITY,
             not_before_s=max(0.0, run["run_at"].timestamp() - time.time()) or None)
-        first.chain = [chain_step(OutboundDraft(chat_id=bot, text=cfg.command, rule="cbc.command",
+        first.chain = [chain_step(OutboundDraft(chat_id=bot, text=cfg.command, rule="cbc.command", sender="user",
                                                 via_account=account, dedup_key=f"{key}:1", priority=PRIORITY),
                                   reply_prev=True)]
         await self._outbox(first)

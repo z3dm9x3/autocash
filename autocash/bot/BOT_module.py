@@ -17,6 +17,7 @@ from typing import Any, ClassVar
 
 from pydantic import BaseModel
 
+from autocash.bot import BOT_board, BOT_tasks
 from autocash.bot import BOT_users as users
 from autocash.bot.BOT_config import BotConfig
 from autocash.bot.BOT_router import BotMessage, Router
@@ -37,6 +38,7 @@ class BotModule(Module):
     callback_path: ClassVar[bool] = True
     config_model: ClassVar[type[BaseModel] | None] = BotConfig
     migrations: ClassVar[Path | None] = Path(__file__).parent / "BOT_migrations"
+    periodic_s: ClassVar[float | None] = 15.0  # the boards of the task groups (D-BOT-8)
 
     def __init__(self) -> None:
         self.router: Router | None = None
@@ -97,8 +99,28 @@ class BotModule(Module):
                                      file_name=media["file_name"] if media else None)
 
     # ---- a press of a button ---------------------------------------------------------------------------------------
+    async def periodic(self) -> None:
+        if self.svc.outbox is None:
+            return
+        outbox = self.svc.outbox
+
+        async def send(draft: OutboundDraft) -> int | None:
+            return await outbox(draft, NAME)
+
+        try:
+            await BOT_board.tick(self.svc, self.cfg(), send)
+        except Exception as exc:
+            log.exception("bot: the boards of the task groups")
+            self.svc.error("bot.board", exc=exc)
+
     def callback(self, event: RawEvent, received: float) -> None:
-        if event.chat_id is None or event.chat_id <= 0 or event.sender_id is None or not self.is_bot(event.account_id):
+        if event.chat_id is None or event.sender_id is None or not self.is_bot(event.account_id):
+            return
+        if event.chat_id < 0:  # a button of a task card in a task group (D-BOT-8)
+            if (event.text or "").startswith(BOT_tasks.PRESS):
+                task = asyncio.create_task(self._group_press(event), name="bot-task-press")
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
             return
         task = asyncio.create_task(self._press(event, received), name="bot-press")
         self._tasks.add(task)
@@ -119,6 +141,17 @@ class BotModule(Module):
                             .row("от", logcard.User(event.sender_id), logcard.Code(str(event.sender_id)))
                             .row("ошибка", repr(exc)[:300]), dedup_key=f"bot:err:{type(exc).__name__}")
 
+    async def _group_press(self, event: RawEvent) -> None:
+        assert event.chat_id is not None and event.sender_id is not None
+        log.info("bot: press %r of %s in %s on message %s", event.text, event.sender_id, event.chat_id, event.msg_id)
+        try:
+            send = self._sender(event.account_id, event.chat_id, f"bot:press:{uuid.uuid4()}")
+            await BOT_tasks.press(self.svc.db.pool, self.cfg(), send, event.chat_id, event.msg_id, event.sender_id,
+                                  event.text or "", self.svc.notify)
+        except Exception as exc:
+            log.exception("bot: press of %s in %s", event.sender_id, event.chat_id)
+            self.svc.error("bot.task.press", exc=exc, chat_id=event.chat_id, msg_id=event.msg_id)
+
     # ---- the Outbox ------------------------------------------------------------------------------------------------
     def _sender(self, bot_id: int, user_chat: int, base: str) -> Any:
         """send(text, ...) for one message or press: tasks of the Outbox from the bot, dedup keys from `base`."""
@@ -128,9 +161,11 @@ class BotModule(Module):
                        chat_id: int | None = None, dedup_key: str | None = None, edit: int | None = None,
                        entities: list[dict[str, Any]] | None = None, priority: int | None = None) -> int | None:
             chat = chat_id if chat_id is not None else user_chat
+            # A new message in a group - any bot of the pool there (D-OBX-16); the dialog and an edit - this bot.
             draft = OutboundDraft(
                 chat_id=chat, text=text, rule=rule, kind="client_reply" if chat > 0 else "notify",
-                via_account=bot_id, markup=markup, action="edit" if edit is not None else "send",
+                via_account=bot_id if chat > 0 or edit is not None else None, sender="bot",
+                markup=markup, action="edit" if edit is not None else "send",
                 target_msg_id=edit, entities=entities, dedup_key=dedup_key or f"{base}:{next(counter)}")
             if priority is not None:
                 draft.priority = priority

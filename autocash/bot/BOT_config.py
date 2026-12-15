@@ -48,10 +48,12 @@ class BotTexts(BaseModel):
 
 class BotButton(BaseModel):
     """A button of the menu of user (D-BOT-2, D-BOT-5). action: none - does nothing yet; appeal - an appeal to the
-    operator at once; menu - the next menu (`items`); flow - botsup: an appeal led by AS 1.0 from the stage `stage`."""
+    operator at once; menu - the next menu (`items`); flow - botsup: an appeal led by AS 1.0 from the stage `stage`;
+    url - a link button (`url`), Telegram opens it, the bot gets no press."""
     code: str
     title: str
-    action: str = "none"  # none | appeal | menu | flow
+    action: str = "none"  # none | appeal | menu | flow | url
+    url: str = ""  # url: the link (t.me/<bot>?start=<payload> - Telegram sends «/start <payload>» to that bot)
     category: str = "OTHER"  # appeal / flow: the category of AS 1.0 (as1_categories)
     case_type: str = "N/A"  # appeal / flow: the case type of AS 1.0 (as1_case_types)
     stage: str = ""  # flow: the stage of AS 1.0 the appeal starts in
@@ -115,6 +117,67 @@ DEFAULT_MENU = [
 ]
 
 
+class TaskKind(BaseModel):
+    """A kind of task of a cashier (D-BOT-8): the button in the bot and the first line of the card."""
+    code: str
+    button: str  # the button of the menu of the cashier
+    title: str  # the type of the request: the first line of the card, the board
+    slot: bool = False  # the date (next `days` days) and the hour are chosen first; the card has them as its text
+    ask_text: bool = True  # the cashier writes the text of the task
+
+
+class TasksConfig(BaseModel):
+    """The tasks of the cashiers to the task groups of the managers (D-BOT-8)."""
+    kinds: list[TaskKind] = [
+        TaskKind(code="polygon", button="Записаться на полигон", title="Запись на полигон", slot=True,
+                 ask_text=False),
+        TaskKind(code="contest", button="Создать конкурс", title="Создать конкурс"),
+        TaskKind(code="other", button="Другая задача", title="Другая задача"),
+    ]
+    group_role: str = "mgr"  # the role of the task groups (/grole manager [Имя], D-RM-31)
+    days: int = 5  # Запись на полигон: the next days offered, from tomorrow
+    hours_from: int = 11  # ... and the hours (MSK), both ends included
+    hours_to: int = 18
+    zone: str = "Europe/Moscow"
+    # The board (as the board of sup, D-CK-11): from `work_from` every `board_every_h` hours before `work_to`, pinned.
+    work_from: str = "07:00"
+    work_to: str = "24:00"
+    board_every_h: float = 5.0
+    edit_every_s: float = 10.0
+    board_title: str = "Задачи"
+
+    def kind(self, code: str) -> TaskKind | None:
+        return next((k for k in self.kinds if k.code == code), None)
+
+
+class TaskTexts(BaseModel):
+    menu: str = "Выберите задачу:"
+    date: str = "Выберите дату:"
+    time: str = "Выберите время на {date}:"
+    ask_text: str = "Напишите текст задачи «{kind}» одним сообщением."
+    sent: str = "Задача #{id} «{kind}» отправлена менеджеру."
+    no_group: str = "Сейчас задачу некому принять. Попробуйте позже."
+    cancel: str = "Отмена"
+    cancelled: str = "Задача отменена."
+    back: str = "« Назад"
+    take: str = "Взять в работу"
+    refuse: str = "Отказать"
+    done: str = "Выполнено"
+    decline: str = "Отклонено"
+    # the last line of the card after a press; {who} - @username of the manager
+    status_taken: str = "🔄 В работе — {who}"
+    status_refused: str = "❌ Отказано — {who}"
+    status_done: str = "✅ Выполнено — {who}"
+    status_declined: str = "❌ Отклонено — {who}"
+    # to the cashier in the bot after a press; {id}, {kind}, {who} - @username of the manager
+    notify_taken: str = "Задача #{id} «{kind}» взята в работу."
+    notify_refused: str = "По задаче #{id} «{kind}» отказано."
+    notify_done: str = "Задача #{id} «{kind}» выполнена."
+    notify_declined: str = "Задача #{id} «{kind}» отклонена."
+    no_cassa: str = "—"  # the kassa of a cashier the base does not know (cashiers of Polygon)
+    weekdays: list[str] = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
+
+
 class BotConfig(BaseModel):
     env_file: str = "autocash/bot/.env"  # relative to the project root
     api_account: str = ""  # a folder of accounts/ to take TG_API_ID / TG_API_HASH from; "" - the first account
@@ -126,6 +189,8 @@ class BotConfig(BaseModel):
     menu: list[BotButton] = DEFAULT_MENU
     operator_code: str = "operator"  # the button of the menu that calls the operator (also under every step)
     botsup: BotsupConfig = BotsupConfig()
+    tasks: TasksConfig = TasksConfig()  # the flow of casher (D-BOT-8)
+    task_texts: TaskTexts = TaskTexts()
     texts: BotTexts = BotTexts()
 
     def button(self, code: str) -> tuple[BotButton | None, BotButton | None]:

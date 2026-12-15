@@ -43,6 +43,7 @@ class Reason(StrEnum):
     CANCELLED_BY_USER = "CANCELLED_BY_USER"  # /cancel (stage 1c, knowledge/decisions.md D-1c-4)
     SCHEDULED = "SCHEDULED"  # an outbound task waits for its not_before (D-OBX-8)
     DELETE_FAILED = "DELETE_FAILED"  # no account of the pool could delete the message (D-OBX-8)
+    SENDER_KIND = "SENDER_KIND"  # the task is bound to an account of another kind than its sender (D-OBX-16)
     OBSOLETE = "OBSOLETE"  # a question to the player not sent yet, and he answered it meanwhile (D-AS-27)
 
 

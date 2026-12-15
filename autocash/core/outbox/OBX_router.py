@@ -34,9 +34,29 @@ def choose_reader(candidates: list[int], antiflood: Antiflood, duty: int | None 
 
 
 def choose(candidates: list[int], antiflood: Antiflood, queued: Callable[[int], int],
-           preferred: int | None = None) -> Decision | None:
+           preferred: int | None = None, *, share: Callable[[int], float] | None = None,
+           limit: Callable[[int], int] | None = None, rank: Callable[[int], int] | None = None,
+           skip: set[int] | frozenset[int] = frozenset()) -> Decision | None:
+    """The account for a task. Without `share`: the least loaded. With it (D-OBX-17): the accounts in `skip` (a
+    reaction of theirs is on the message already) go last; by `rank` (a bot before a person), the first group with
+    an account under its share (the load of the minute / its `limit`) gives the least loaded of them; nobody under -
+    the least loaded against its share. A share is where an account tries to give a task away, not a refusal."""
     if not candidates:
         return None
     load = {a: antiflood.recent(a) + queued(a) for a in candidates}
-    best = min(candidates, key=lambda a: (load[a], a != preferred, antiflood.last_write(a), a))
+
+    def order(a: int) -> tuple[int, bool, float, int]:
+        return load[a], a != preferred, antiflood.last_write(a), a
+
+    if share is None:
+        return Decision(min(candidates, key=order), len(candidates) > 1, load)
+    pool = [a for a in candidates if a not in skip] or list(candidates)
+    lim = limit or (lambda a: 20)
+    ratio = {a: load[a] / max(1, lim(a)) for a in pool}
+    by_rank = rank or (lambda a: 0)
+    for level in sorted({by_rank(a) for a in pool}):
+        under = [a for a in pool if by_rank(a) == level and ratio[a] < share(a)]
+        if under:
+            return Decision(min(under, key=order), len(candidates) > 1, load)
+    best = min(pool, key=lambda a: (ratio[a] / max(share(a), 0.01), by_rank(a), *order(a)))
     return Decision(best, len(candidates) > 1, load)

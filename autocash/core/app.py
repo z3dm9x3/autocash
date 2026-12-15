@@ -315,6 +315,7 @@ class App:
                              chats=self._chats, resolve=self._resolve,
                              accounts=self._active_accounts, usernames=self._usernames,
                              read_messages=self._read_messages,
+                             set_reaction_book=lambda book: setattr(self.outbox, "reaction_book", book),
                                   error=partial(self._module_error, module.name)))
         if module.reaction_path:
             self.gateway.reaction_hooks.append(module.reaction)

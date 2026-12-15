@@ -192,6 +192,9 @@ class Services:
     # (kind, *, error=None, exc=None, details=None, account_id=None, chat_id=None, msg_id=None, trace_id=None,
     # task_id=None) -> rid. Errors go there, not to separate cards: the daily report 00:00 counts them.
     error: Callable[..., str] = lambda *args, **kwargs: ""
+    # The reaction book of the Outbox (D-OBX-17): a module that knows the reactions on its messages (orders) sets it;
+    # an object with `of(chat, msg)` and `done(chat, msg, account, own, counts)` (autocash.core.outbox.OBX_outbox).
+    set_reaction_book: Callable[[Any], None] = lambda book: None
 
 
 TraceResolver = Callable[[str], Awaitable[list[str]]]

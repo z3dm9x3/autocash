@@ -60,6 +60,7 @@ PlayerID (D-RM-21); **бот** — `rm_users.is_bot` (`/urole <TGID> bot`), ег
 | `bothold` | full | хранилище обращений в работе | — (пока метка) | D-RM-27 |
 | `botsup` | full | рабочий чат оператора | — (пока метка) | D-RM-27 |
 | `botlog` | presence | логи бота | — (пока метка) | только запись, как wwlogs; D-RM-27 |
+| `mgr` (manager) | presence | группа задач менеджера | bot | `/grole manager <Имя>` — имя менеджера (`rm_groups.manager_name`, как касса у sup), без имени — общая; в списках — `manager`; D-RM-31 |
 
 Роль `kpi` удалена (D-RM-28): строка Autosup 1.0 о передаче оператору идёт в группу `focus`.
 Группа `logs` — не роль, а `service_chats.logs` в `config/autocash.yaml`.

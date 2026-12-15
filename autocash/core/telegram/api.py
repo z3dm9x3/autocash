@@ -150,8 +150,10 @@ class TelegramClient(Protocol):
         """Press the inline button with `data` under the message of a bot (Outbox action "click", D-BOT-6)."""
         ...
 
-    async def send_reaction(self, chat_id: int, msg_id: int, emoji: str) -> None:
-        """Put the reaction `emoji` on a message (Outbox action "react", D-OBX-9)."""
+    async def send_reaction(self, chat_id: int, msg_id: int, emoji: str, keep: tuple[str, ...] = ()) -> None:
+        """Put the reaction `emoji` on a message (Outbox action "react", D-OBX-9) next to the own reactions `keep`
+        (Telegram takes the whole list of the account: what is not in it is taken back, D-OBX-17);
+        `CLEAR_REACTION` - every own reaction taken back."""
         ...
 
     async def download_media(self, chat_id: int, msg_id: int, path: str) -> str | None:
@@ -168,10 +170,12 @@ class TelegramClient(Protocol):
         ...
 
     async def edit_message(self, chat_id: int, msg_id: int, text: str, *,
-                           entities: list[dict[str, Any]] | None = None) -> None:
+                           entities: list[dict[str, Any]] | None = None,
+                           markup: dict[str, Any] | None = None) -> None:
         """Replace the text of an own message (Outbox action "edit", D-CB-2). The same text: Telegram
         answers MESSAGE_NOT_MODIFIED (TelegramError). `entities` (D-FC-4): `text` is plain and goes with this
-        formatting as is, as in send_message."""
+        formatting as is, as in send_message. `markup` (D-BOT-8, bots only): the buttons of the message after the
+        edit; None - a message of a bot loses its inline buttons."""
         ...
 
     async def resolve_username(self, username: str) -> int:

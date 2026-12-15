@@ -1,0 +1,238 @@
+"""Tasks of the cashiers to their managers (D-BOT-8): the card in the task group, its buttons, the presses.
+
+The card has no field titles (customer 2026-12-11) - the type of the request (bold), the kassa, @username of the
+cashier, the text; after a press - one more line with the status and the manager. Buttons: «Взять в работу» /
+«Отказать» → «Выполнено» / «Отклонено» → none.
+
+The task group: the group of the role `tasks.group_role` (mgr, `/grole manager <Имя>`, D-RM-31) whose manager is the
+manager of the kassa of the cashier (`rm_groups.manager_name` = `orders_cassa.manager`, no case); none - the common
+task group (mgr without a name). The kassa of a cashier - the kassa of the group of his latest issued requisite.
+Data of the buttons: `t:<action>:<task id>`.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
+
+from autocash.bot import BOT_users as users
+from autocash.bot.BOT_config import BotConfig, TaskKind
+from autocash.core import logcard
+from autocash.modules.role_manager.RM_ids import bare
+
+if TYPE_CHECKING:
+    from autocash.bot.BOT_router import BotMessage
+
+MODULE = "Бот"
+PRESS = "t:"
+OPEN = ("new", "taken")
+# action → (status from, status to, text of the status line)
+MOVES: dict[str, tuple[str, str, str]] = {
+    "take": ("new", "taken", "status_taken"),
+    "refuse": ("new", "refused", "status_refused"),
+    "done": ("taken", "done", "status_done"),
+    "decline": ("taken", "declined", "status_declined"),
+}
+
+
+def units(text: str) -> int:
+    """The length of a text in UTF-16 units (Telegram offsets)."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def card_key(task_id: int) -> str:
+    """The dedup key of the card: its delivered message is found by it."""
+    return f"bot:task:{task_id}:card"
+
+
+def slot_text(cfg: BotConfig, at: datetime) -> str:
+    local = at.astimezone(ZoneInfo(cfg.tasks.zone))
+    return f"{local:%d.%m} ({cfg.task_texts.weekdays[local.weekday()]}) {local:%H:%M}"
+
+
+def day_text(cfg: BotConfig, day: date) -> str:
+    return f"{day:%d.%m} ({cfg.task_texts.weekdays[day.weekday()]})"
+
+
+def slot_at(cfg: BotConfig, day: date, hour: int) -> datetime:
+    return datetime(day.year, day.month, day.day, hour, tzinfo=ZoneInfo(cfg.tasks.zone)).astimezone(UTC)
+
+
+# ---- the card ------------------------------------------------------------------------------------------------------
+def _who(username: str | None, tg_id: int) -> str:
+    return f"@{username}" if username else str(tg_id)
+
+
+def buttons(cfg: BotConfig, task_id: int, status: str) -> dict[str, Any] | None:
+    t = cfg.task_texts
+    if status == "new":
+        return {"inline": [[{"text": t.take, "data": f"{PRESS}take:{task_id}"},
+                            {"text": t.refuse, "data": f"{PRESS}refuse:{task_id}"}]]}
+    if status == "taken":
+        return {"inline": [[{"text": t.done, "data": f"{PRESS}done:{task_id}"},
+                            {"text": t.decline, "data": f"{PRESS}decline:{task_id}"}]]}
+    return None  # a final status: no buttons
+
+
+async def render(pool: Any, cfg: BotConfig, task_id: int) -> tuple[str, list[dict[str, Any]], Any]:
+    """(text, entities, the task row) of the card."""
+    r = await pool.fetchrow(
+        "SELECT t.*, nullif(c.username, '') AS cashier_name, nullif(m.username, '') AS manager_name, "
+        "coalesce(t.finished_by, t.taken_by) AS manager_tg FROM bot_tasks t "
+        "LEFT JOIN rm_v_users c ON c.tg_id = t.cashier_tg "
+        "LEFT JOIN rm_v_users m ON m.tg_id = coalesce(t.finished_by, t.taken_by) WHERE t.id = $1", task_id)
+    kind = cfg.tasks.kind(r["kind"])
+    title = kind.title if kind is not None else r["kind"]
+    lines = [title, r["cassa_name"] or cfg.task_texts.no_cassa, _who(r["cashier_name"], int(r["cashier_tg"]))]
+    if r["text"]:
+        lines.append(r["text"])
+    status = r["status"]
+    if status != "new" and r["manager_tg"] is not None:
+        template = getattr(cfg.task_texts, MOVES_TEXT[status])
+        lines.append(template.format(who=_who(r["manager_name"], int(r["manager_tg"]))))
+    text = "\n".join(lines)
+    entities = [{"_": "MessageEntityBold", "offset": 0, "length": units(title)}]
+    return text, entities, r
+
+
+MOVES_TEXT = {to: text for _, to, text in MOVES.values()}
+
+
+async def card_msg(pool: Any, task_id: int) -> tuple[int, int] | None:
+    """(chat, message) of the delivered card, None - not delivered yet."""
+    r = await pool.fetchrow("SELECT chat_id, delivered_msg_id FROM outbound_tasks WHERE dedup_key = $1 "
+                            "AND status = 'delivered' AND delivered_msg_id IS NOT NULL", card_key(task_id))
+    return (int(r["chat_id"]), int(r["delivered_msg_id"])) if r else None
+
+
+# ---- the kassa of a cashier and the task group ------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class Cassa:
+    cassa_id: int | None
+    name: str | None
+    manager: str | None
+
+
+async def cassa_of(pool: Any, tg_id: int) -> Cassa:
+    """The kassa and the manager of a cashier: the Google sheet of the kassas by his TGID (orders_cassa_sheet,
+    D-ORDERS-21; cashiers of Polygon too; two kassas - both names); not there - the kassa of the group of his latest
+    requisite (orders) and its manager; none known - empty."""
+    rows = await pool.fetch("SELECT name, manager, cassa_id FROM orders_v_cassa_sheet WHERE cashier_tg = $1 "
+                            "ORDER BY row_no", tg_id)
+    if rows:
+        names = list(dict.fromkeys(str(r["name"]) for r in rows))
+        manager = next((str(r["manager"]).strip() for r in rows if (r["manager"] or "").strip()), None)
+        cassa_id = next((int(r["cassa_id"]) for r in rows if r["cassa_id"] is not None), None)
+        return Cassa(cassa_id, ", ".join(names), manager)
+    r = await pool.fetchrow(
+        "SELECT k.cassa_id, orders_cassa_main(k.cassa_id) AS name, c.manager FROM orders_v_requisites q "
+        "JOIN orders_v_kassas k ON k.chat_id = q.chat_id JOIN orders_v_cassa c ON c.cassa_id = k.cassa_id "
+        "WHERE q.cashier_tg = $1 AND k.cassa_id IS NOT NULL ORDER BY q.issued_at DESC LIMIT 1", tg_id)
+    if r is None:
+        return Cassa(None, None, None)
+    return Cassa(int(r["cassa_id"]), r["name"], (r["manager"] or "").strip() or None)
+
+
+def task_groups(svc: Any, cfg: BotConfig, bot_id: int | None = None) -> dict[int, int]:
+    """The task groups where a bot of the pool is: chat → that bot (`bot_id` - only this one)."""
+    rt = svc.runtime()
+    accounts = svc.accounts()
+    found: dict[int, int] = {}
+    for chat, (members, _) in sorted(svc.chats().items()):
+        if chat >= 0 or rt.group_role(chat) != cfg.tasks.group_role:
+            continue
+        bots = [a for a in members if (a == bot_id if bot_id is not None else accounts.get(a) == "bot")]
+        if bots:
+            found[chat] = bots[0]
+    return found
+
+
+async def target(pool: Any, svc: Any, cfg: BotConfig, bot_id: int, manager: str | None) -> int | None:
+    """The task group of the manager of the kassa; else the common task group (no name); None - no group."""
+    groups = task_groups(svc, cfg, bot_id)
+    if not groups:
+        return None
+    names = {int(r["group_tg_id"]): r["manager_name"] for r in await pool.fetch(
+        "SELECT group_tg_id, manager_name FROM rm_v_groups WHERE group_tg_id = ANY($1::bigint[])",
+        [bare(c) for c in groups])}
+    if manager:
+        for chat in groups:
+            name = names.get(bare(chat))
+            if name and name.strip().lower() == manager.lower():
+                return chat
+    common = [c for c in groups if not names.get(bare(c))]
+    return common[0] if common else None
+
+
+# ---- making a task ---------------------------------------------------------------------------------------------
+async def create(msg: BotMessage, kind: TaskKind, text: str, at: datetime | None) -> int | None:
+    """The task and its card; the answer to the cashier. None - no task group (the cashier is told)."""
+    pool, cfg, svc = msg.pool, msg.cfg, msg.services
+    t = cfg.task_texts
+    cassa = await cassa_of(pool, msg.user.tg_id)
+    chat = await target(pool, svc, cfg, msg.bot_id, cassa.manager)
+    if chat is None:
+        await msg.send(t.no_group, rule="bot.task.no_group")
+        svc.notify(logcard.card(MODULE, "Нет группы задач менеджера", logcard.NOTICE)
+                   .row("кассир", logcard.User(msg.user.tg_id, msg.user.username))
+                   .row("касса", cassa.name or "—").row("менеджер кассы", cassa.manager or "—")
+                   .row("", "Назначить: /grole manager <Имя> или /grole manager (общая)"),
+                   dedup_key=f"bot:task:nogroup:{cassa.manager or ''}")
+        return None
+    task_id = int(await pool.fetchval(
+        "INSERT INTO bot_tasks (kind, cashier_tg, cassa_id, cassa_name, text, slot_at, chat_id, bot_id) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
+        kind.code, msg.user.tg_id, cassa.cassa_id, cassa.name, text, at, chat, msg.bot_id))
+    card, entities, _ = await render(pool, cfg, task_id)
+    await msg.send(card, chat_id=chat, entities=entities, markup=buttons(cfg, task_id, "new"), rule="bot.task.card",
+                   dedup_key=card_key(task_id))
+    await msg.send(t.sent.format(id=task_id, kind=kind.title), rule="bot.task.sent")
+    return task_id
+
+
+# ---- a press in the task group -------------------------------------------------------------------------------------
+async def press(pool: Any, cfg: BotConfig, send: Any, chat_id: int, msg_id: int, who: int, data: str,
+                notify: Any = None) -> bool:
+    """`t:<action>:<id>` under the card of this chat, by a manager / admin / dev of Role Manager; True - the task moved:
+    the card is edited, the cashier is told in the bot. Anyone else - nothing (a card in `logs`, once in 10 min)."""
+    user = await users.load(pool, who)
+    if user.level < users.LEVEL["manager"]:
+        if notify is not None:
+            notify(logcard.card(MODULE, "Кнопка задачи без прав")
+                   .row("кто", logcard.User(who, user.username), logcard.Code(str(who)))
+                   .row("роль", user.rm_role or "user").row("группа", logcard.Code(str(chat_id))),
+                   dedup_key=f"bot:task:deny:{who}:{int(time.time() // 600)}")
+        return False
+    try:
+        action, raw = data[len(PRESS):].split(":", 1)
+        task_id = int(raw)
+    except ValueError:
+        return False
+    move = MOVES.get(action)
+    if move is None:
+        return False
+    src, dst, _ = move
+    column = "taken" if dst == "taken" else "finished"
+    moved = await pool.fetchval(
+        f"UPDATE bot_tasks SET status = $3, {column}_by = $4, {column}_at = now(), updated_at = now() "
+        f"WHERE id = $1 AND chat_id = $2 AND status = $5 RETURNING id", task_id, chat_id, dst, who, src)
+    if moved is None:
+        return False  # pressed twice, or an old card
+    text, entities, _ = await render(pool, cfg, task_id)
+    await send(text, chat_id=chat_id, edit=msg_id, entities=entities, markup=buttons(cfg, task_id, dst),
+               rule="bot.task.card.edit", dedup_key=f"{card_key(task_id)}:{dst}")
+    # The feedback to the cashier in the bot (customer 2026-12-11).
+    row = await pool.fetchrow("SELECT kind, cashier_tg FROM bot_tasks WHERE id = $1", task_id)
+    kind = cfg.tasks.kind(row["kind"])
+    template = getattr(cfg.task_texts, f"notify_{dst}")
+    await send(template.format(id=task_id, kind=kind.title if kind is not None else row["kind"],
+                               who=_who(user.username, who)),
+               chat_id=int(row["cashier_tg"]), rule="bot.task.notify", dedup_key=f"{card_key(task_id)}:notify:{dst}")
+    return True
+
+
+def tomorrow(cfg: BotConfig, now: datetime | None = None) -> date:
+    return ((now or datetime.now(UTC)).astimezone(ZoneInfo(cfg.tasks.zone)) + timedelta(days=1)).date()

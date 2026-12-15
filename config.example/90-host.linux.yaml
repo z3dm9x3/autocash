@@ -9,6 +9,6 @@ modules:
   silent_seeker:
     config:
       memory_dir: ""       # empty: <--data>/ss_cache
-  saved_sync:
+  drop:
     config:
       root: ""             # empty: <--data>/accounts

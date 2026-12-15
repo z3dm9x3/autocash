@@ -178,6 +178,7 @@ def reply_markup_of(markup: dict[str, Any] | None) -> Any:
         return types.ReplyKeyboardHide()
     if markup.get("inline"):
         return types.ReplyInlineMarkup(rows=[types.KeyboardButtonRow(buttons=[
+            types.KeyboardButtonUrl(text=str(b["text"]), url=str(b["url"])) if b.get("url") else
             types.KeyboardButtonCallback(text=str(b["text"]), data=str(b["data"]).encode("utf-8")) for b in row])
             for row in markup["inline"]])
     if markup.get("keyboard"):
@@ -555,8 +556,8 @@ class TelethonClient:
             to_peer=await self._peer(chat_id),
             reply_to=types.InputReplyToMessage(reply_to_msg_id=reply_to) if reply_to else None))
 
-    async def send_reaction(self, chat_id: int, msg_id: int, emoji: str) -> None:
-        await self._call("messages.sendReaction", self._react(chat_id, msg_id, emoji))
+    async def send_reaction(self, chat_id: int, msg_id: int, emoji: str, keep: tuple[str, ...] = ()) -> None:
+        await self._call("messages.sendReaction", self._react(chat_id, msg_id, emoji, keep))
 
     async def press_button(self, chat_id: int, msg_id: int, data: str) -> None:
         await self._call("messages.getBotCallbackAnswer", self._press(chat_id, msg_id, data))
@@ -568,10 +569,11 @@ class TelethonClient:
         except errors.BotResponseTimeoutError:
             return None  # the bot got the press, it only did not answer in time
 
-    async def _react(self, chat_id: int, msg_id: int, emoji: str) -> Any:
+    async def _react(self, chat_id: int, msg_id: int, emoji: str, keep: tuple[str, ...] = ()) -> Any:
+        wanted = [] if emoji == CLEAR_REACTION else list(dict.fromkeys((*keep, emoji)))
         return await self._client(functions.messages.SendReactionRequest(
             peer=await self._peer(chat_id), msg_id=msg_id,
-            reaction=[] if emoji == CLEAR_REACTION else [types.ReactionEmoji(emoticon=emoji)]))
+            reaction=[types.ReactionEmoji(emoticon=e) for e in wanted]))
 
     async def download_media(self, chat_id: int, msg_id: int, path: str) -> str | None:
         return await self._call("upload.getFile", self._download(chat_id, msg_id, path))
@@ -602,16 +604,19 @@ class TelethonClient:
                                                                        fwd_limit=0))
 
     async def edit_message(self, chat_id: int, msg_id: int, text: str, *,
-                           entities: list[dict[str, Any]] | None = None) -> None:
-        await self._call("messages.editMessage", self._edit(chat_id, msg_id, text, entities))
+                           entities: list[dict[str, Any]] | None = None,
+                           markup: dict[str, Any] | None = None) -> None:
+        await self._call("messages.editMessage", self._edit(chat_id, msg_id, text, entities, markup))
 
-    async def _edit(self, chat_id: int, msg_id: int, text: str, raw: list[dict[str, Any]] | None = None) -> Any:
+    async def _edit(self, chat_id: int, msg_id: int, text: str, raw: list[dict[str, Any]] | None = None,
+                    markup: dict[str, Any] | None = None) -> Any:
         if raw is not None:
             plain, entities = text, [entity_from_dict(e) for e in raw]  # as is (D-FC-4)
         else:
             plain, entities = markdown.parse(text)
         return await self._client(functions.messages.EditMessageRequest(
-            peer=await self._peer(chat_id), id=msg_id, message=plain, entities=entities or None, no_webpage=True))
+            peer=await self._peer(chat_id), id=msg_id, message=plain, entities=entities or None, no_webpage=True,
+            reply_markup=reply_markup_of(markup)))
 
     async def resolve_username(self, username: str) -> int:
         return await self._call("contacts.resolveUsername", self._resolve(username))
@@ -682,7 +687,10 @@ class TelethonClient:
 
     async def get_messages(self, chat_id: int, ids: list[int]) -> list[RawEvent]:
         msgs = await self._call("channels.getMessages", self._messages(chat_id, ids=ids))
-        return [message_event("edit" if getattr(m, "edit_date", None) else "new", self.account_id, m)
+        # With the reactions now: every emoji with its count and the own ones (the check of a reaction, D-OBX-17).
+        return [replace(message_event("edit" if getattr(m, "edit_date", None) else "new", self.account_id, m),
+                        emoji=emoji_counts(getattr(m, "reactions", None)),
+                        my_reactions=my_reactions(getattr(m, "reactions", None)))
                 for m in msgs if m is not None and not isinstance(m, types.MessageEmpty)]
 
     async def _messages(self, chat_id: int, **kwargs: Any) -> Any:

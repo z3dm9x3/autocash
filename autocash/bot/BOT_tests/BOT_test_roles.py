@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from autocash.bot import BOT_router
-from autocash.bot.BOT_config import BotConfig, BotsupConfig, BotTexts, CredentialsError, load_credentials
+from autocash.bot.BOT_config import BotConfig, BotsupConfig, BotTexts, CredentialsError, TaskTexts, load_credentials
 from autocash.bot.BOT_router import Router
 from autocash.core.storage.pg import Database
 
@@ -134,7 +134,7 @@ async def test_the_role_is_the_one_of_role_manager(router: Router, chat: Chat, d
     await rm(db, VIP, "user_vip")
     assert texts(await say(router, chat, DEV, "/start")) == ["Вы - dev"]
     assert texts(await say(router, chat, ADMIN, "/start")) == ["Вы - admin"]
-    assert texts(await say(router, chat, CASHER, "/start")) == [T.casher_polygon_start]  # the flow of casher
+    assert texts(await say(router, chat, CASHER, "/start")) == [TaskTexts().menu]  # the flow of casher
     assert texts(await say(router, chat, VIP, "/start")) == [T.menu]
     assert await db.pool.fetchval("SELECT to_regclass('bot_users')") is None  # no list of its own
 
@@ -171,19 +171,20 @@ async def test_start_stub_for_roles_without_flow(router: Router, chat: Chat, db:
     assert BOT_router.flow_of("manager") is None  # an empty folder
 
 
-# ---- the flow of casher (D-BOT-7) ----------------------------------------------------------------------------------
+# ---- the flow of casher (D-BOT-7, D-BOT-8) -------------------------------------------------------------------------
 async def test_start_of_a_cashier(router: Router, chat: Chat, db: Database) -> None:
+    menu = TaskTexts().menu
     await rm(db, CASHER, "casher")
-    assert texts(await say(router, chat, CASHER, "/start")) == [T.casher_start]
-    assert texts(await say(router, chat, CASHER, "привет")) == [T.casher_start]
-    assert await say(router, chat, CASHER, data="m:operator") == []  # no buttons of the cashier yet
+    assert texts(await say(router, chat, CASHER, "/start")) == [menu]
+    assert texts(await say(router, chat, CASHER, "привет")) == [menu]
+    assert await say(router, chat, CASHER, data="m:operator") == []  # not a button of the cashier
     await rm(db, CASHER, "casher_polygon")
-    assert texts(await say(router, chat, CASHER, "/start")) == [T.casher_polygon_start]
+    assert texts(await say(router, chat, CASHER, "/start")) == [menu]  # Polygon: the same flow
     await rm(db, CASHER, "user")  # the role is read at every /start
     assert texts(await say(router, chat, CASHER, "/start")) == [T.menu]
     await rm(db, DEV, "dev")
     await say(router, chat, DEV, "/bot role casher")
-    assert texts(await say(router, chat, DEV, "/start")) == [T.casher_start]
+    assert texts(await say(router, chat, DEV, "/start")) == [menu]
 
 
 # ---- the flow of user (D-BOT-2) ------------------------------------------------------------------------------------

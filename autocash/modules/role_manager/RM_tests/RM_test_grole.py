@@ -59,7 +59,7 @@ async def test_tables_roles_and_the_seed(app_factory: AppFactory, fake: FakeTele
     assert {c for c, s in roles if s == "group"} == {"other", "tech", "dop", "ww", "cbc", "cbcdb", "focus", "ts",
                                                            "bufferbox", "index", "polygon", "sup",
                                                            "failcheck", "wwlogs", "command", "asdebug",
-                                                           "botincome", "bothold", "botsup", "botlog"}
+                                                           "botincome", "bothold", "botsup", "botlog", "mgr"}
     users = {r["tg_id"]: r["role"] for r in await app.db.pool.fetch("SELECT tg_id, role FROM rm_users")}
     assert users == {ADMIN: "admin", DEV: "dev", MANAGER: "manager"}
     rights = await app.db.pool.fetch("SELECT role, command FROM rm_permissions")
@@ -228,3 +228,23 @@ async def test_grole_without_an_id_takes_the_group_of_the_command(app_factory: A
     assert app.store.directory.groups.get(BARE) == "tech"
     assert await ask(fake, GROUP, "/grole") == f"Группа {BARE}: роль tech"
     assert "Не выполнено" in await ask(fake, GROUP, "/grole nosuchrole")  # not a role: read as a group ID
+
+
+async def test_grole_manager_group_with_a_name(app_factory: AppFactory, fake: FakeTelegram,
+                                              cfg: dict[str, Any]) -> None:
+    """`/grole manager <Имя>` (D-RM-31): the group role mgr, shown as «manager», and the mark of the manager; one group
+    a manager; without a name - the common task group; another role removes the mark."""
+    app = await rm_app(app_factory, fake, cfg)
+    pool = app.db.pool
+    assert "роль manager (Lena)" in await ask(fake, GROUP, "/grole manager Lena")
+    assert app.store.current.group_role(GROUP) == "mgr"
+    assert await pool.fetchval("SELECT manager_name FROM rm_groups WHERE group_tg_id = $1", BARE) == "Lena"
+    assert "роль manager (Lena)" in await ask(fake, GROUP, "/grole")
+    assert "уже есть группа" in await ask(fake, KASSA, f"/grole {str(BASIC)[1:]} manager lena")
+    assert "роль manager (общая)" in await ask(fake, GROUP, f"/grole {BARE} manager")
+    assert await pool.fetchval("SELECT manager_name FROM rm_groups WHERE group_tg_id = $1", BARE) is None
+    assert "роль tech" in await ask(fake, GROUP, "/grole tech")
+    assert app.store.current.group_role(GROUP) == "tech"
+    assert "роль manager (Olga)" in await ask(fake, GROUP, f"/grole {BARE} manager Olga")
+    assert "роль other" in await ask(fake, GROUP, f"/grole {BARE} -manager")
+    assert await pool.fetchval("SELECT manager_name FROM rm_groups WHERE group_tg_id = $1", BARE) is None
