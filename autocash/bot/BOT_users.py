@@ -28,6 +28,7 @@ class BotUser:
     role: str  # the role of Role Manager, brought to the roles of the bot: rights
     view_role: str | None  # /bot role <role>: the bot is shown as for this role; None - as for `role`
     rm_role: str | None = None  # the role in Role Manager as it is (casher_polygon, user_vip); None - unknown to RM
+    content: bool = False  # the mark content of Role Manager: makes the mailings of «⭐ Content» (D-BOT-10)
 
     @property
     def active_role(self) -> str:
@@ -38,6 +39,11 @@ class BotUser:
         return LEVEL.get(self.role, 0)
 
 
+def can_content(user: BotUser) -> bool:
+    """«⭐ Content» (D-BOT-10): the mark content, or admin / dev (by the RM role)."""
+    return user.content or above_manager(user)
+
+
 def above_manager(user: BotUser) -> bool:
     """/bot role is for roles above manager: admin and dev, by the RM role."""
     return user.level > LEVEL["manager"]
@@ -45,9 +51,10 @@ def above_manager(user: BotUser) -> bool:
 
 async def load(pool: Any, tg_id: int) -> BotUser:
     row = await pool.fetchrow(
-        "SELECT u.role, nullif(u.username, '') AS username, v.view_role FROM (SELECT $1::bigint AS tg_id) x "
+        "SELECT u.role, nullif(u.username, '') AS username, coalesce(u.content, false) AS content, v.view_role "
+        "FROM (SELECT $1::bigint AS tg_id) x "
         "LEFT JOIN rm_v_users u ON u.tg_id = x.tg_id LEFT JOIN bot_views v ON v.tg_id = x.tg_id", tg_id)
-    return BotUser(tg_id, row["username"], bot_role(row["role"]), row["view_role"], row["role"])
+    return BotUser(tg_id, row["username"], bot_role(row["role"]), row["view_role"], row["role"], row["content"])
 
 
 async def set_view(pool: Any, tg_id: int, role: str | None) -> None:

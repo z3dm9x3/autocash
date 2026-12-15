@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Кассы</title><link rel="stylesheet" href="/style.css"></head>
+<body>
+<header>
+  <div class="left">
+    <form method="post" action="/logout"><button type="submit" class="link">Выйти</button></form>
+    <button type="button" id="rec" class="rec" title="Обновление отчётов"><span class="dot"></span><span id="rec-label">REC</span></button>
+  </div>
+  <nav class="tabs">
+    <button type="button" class="tab active" data-tab="deposits">Депозиты</button>
+    <button type="button" class="tab" data-tab="withdrawals">Выводы</button>
+  </nav>
+  <div class="right">
+    <div class="period">
+      <button type="button" id="period" class="period-btn"></button>
+      <div id="calendar" class="calendar" hidden></div>
+    </div>
+    <span id="updated" class="updated"></span>
+  </div>
+</header>
+<p id="error" class="error banner" hidden></p>
+<h2 class="group-title" id="on-title">Включены <span class="hint">(заявки за последние 30 минут)</span></h2>
+<main id="on" class="grid"></main>
+<h2 class="group-title" id="off-title">Выключены</h2>
+<main id="off" class="grid off"></main>
+<script src="/app.js"></script>
+</body></html>

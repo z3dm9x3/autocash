@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Any
 
 from autocash.bot import BOT_tasks
-from autocash.bot.BOT_config import TaskTexts
+from autocash.bot.BOT_config import BotTexts, TaskTexts
 from autocash.bot.BOT_module import BotModule
 from autocash.core.app import App
 from autocash.modules.orders.orders_module import OrdersModule
@@ -32,7 +32,9 @@ T = TaskTexts()
 
 
 def bot_sent(fake: FakeTelegram, chat_id: int) -> list[tuple[str, int]]:
-    return [(text, msg_id) for account, chat, text, msg_id in fake.sent if account == BOT and chat == chat_id]
+    """What the bot wrote in the chat, without the message that takes away the keyboard of the old bot (D-BOT-9)."""
+    return [(text, msg_id) for account, chat, text, msg_id in fake.sent
+            if account == BOT and chat == chat_id and text != BotTexts().keyboard_cleared]
 
 
 def edits(fake: FakeTelegram, chat_id: int) -> list[tuple[int, str]]:
@@ -189,3 +191,40 @@ async def test_kassa_and_manager_of_a_cashier_from_the_sheet(app_factory: AppFac
     fake.post(CASHER, CASHER, "Текст")
     await wait_for(lambda: bot_sent(fake, LENA_GROUP), what="the card in the group of Лена")
     assert bot_sent(fake, LENA_GROUP)[0][0].splitlines()[1] == "Echo Pay, More Pay"
+
+
+async def test_the_sheet_spelling_finds_the_group_of_the_code(app_factory: AppFactory, fake: FakeTelegram,
+                                                             config: dict[str, Any], tmp_path: Any) -> None:
+    """D-RM-32: «Данил» of the sheet → the code danil → the group `/grole … manager danil`; a named manager signs his
+    presses with his name; an unknown manager → the common group."""
+    app = await tasks_app(app_factory, fake, config, tmp_path)
+    pool = app.db.pool
+    await pool.execute("INSERT INTO rm_managers (code, name) VALUES ('danil', 'Данил'), ('nastya', 'Настя')")
+    await pool.execute("UPDATE rm_groups SET manager_name = 'danil' WHERE group_tg_id = $1", bare(LENA_GROUP))
+    await pool.execute("UPDATE rm_users SET manager_code = 'danil' WHERE tg_id = $1", LENA)
+    await give_kassa(app, "ДАНИЛ")
+    fake.post(CASHER, CASHER, "привет")
+    await wait_for(lambda: bot_sent(fake, CASHER), what="the menu")
+    fake.press(BOT, CASHER, bot_sent(fake, CASHER)[0][1], CASHER, "c:k:other")
+    await wait_for(lambda: edits(fake, CASHER), what="«Напишите текст»")
+    fake.post(CASHER, CASHER, "Нужна касса")
+    await wait_for(lambda: bot_sent(fake, LENA_GROUP), what="the card in the group of danil")
+    card_id = bot_sent(fake, LENA_GROUP)[0][1]
+    assert not bot_sent(fake, COMMON)
+    task_id = await pool.fetchval("SELECT id FROM bot_tasks")
+    fake.press(BOT, LENA_GROUP, card_id, LENA, f"t:take:{task_id}")
+    await wait_for(lambda: any(t.endswith("🔄 В работе — Данил") for _, t in edits(fake, LENA_GROUP)), what="taken")
+
+
+async def test_the_keyboard_of_the_old_bot_goes_once(app_factory: AppFactory, fake: FakeTelegram,
+                                                    config: dict[str, Any], tmp_path: Any) -> None:
+    """D-BOT-9: the first message of a user takes away the reply keyboard of the old bot, before the answer; once."""
+    app = await tasks_app(app_factory, fake, config, tmp_path)
+    fake.post(CASHER, CASHER, "Тикеты")  # a button of the old keyboard
+    await wait_for(lambda: bot_sent(fake, CASHER), what="the menu")
+    fake.post(CASHER, CASHER, "Проверка кассы")
+    await wait_for(lambda: len(bot_sent(fake, CASHER)) == 2, what="the menu again")
+    texts = [t for a, c, t, _ in fake.sent if a == BOT and c == CASHER]
+    assert texts == [BotTexts().keyboard_cleared, T.menu, T.menu]
+    assert await app.db.pool.fetchval("SELECT markup::text FROM outbound_tasks WHERE rule = 'bot.keyboard.remove'") \
+        == '{"remove": true}'

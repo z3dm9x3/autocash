@@ -1,0 +1,279 @@
+"""«⭐ Content» of the role manager (D-BOT-10) end to end on the fake Telegram: a mailing of the bot is a run of CBC.
+
+A manager with the mark content → «Меню менеджера» → ⭐ Content → «Создать рассылку» → the address → a picture with a
+caption → «Стандартная ссылка» → «В середине дня» → the preview → «Утверждаем» → the run; its picture gets a card in
+cbcdb, the send goes to the channel from the bot with the button «Участвовать»; the list is pinned in the dialog and
+in the cbc group; «N отмена» takes it off. To the bot of the kassa: a user account sends, the link on «Участвовать».
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from autocash.bot import BOT_content as content
+from autocash.bot.BOT_config import BotTexts, ContentTexts
+from autocash.bot.BOT_module import BotModule
+from autocash.core.app import App
+from autocash.core.config.loader import bare_group_id
+from autocash.modules.combinator.CBC import CBC_contract as C
+from autocash.modules.combinator.CBC.CBC_module import CBContentModule
+from autocash.modules.role_manager.RM_module import RoleManagerModule
+from tests.conftest import ACCOUNT, AppFactory
+from tests.fake_telegram.server import FakeTelegram
+from tests.helpers import started, wait_for
+
+BOT = 9300
+MANAGER = 9301
+KASSA = 9302  # the bot of the kassa (@mbkassa_rucash_bot)
+PLAIN = 9303  # a manager without the mark
+GROUP = -1001000000931  # cbc
+DB = -1001000000932  # cbcdb
+PROMO5 = -1005865745040  # TESTCASH Promo #5 (the seed of cbc.content_targets)
+T = ContentTexts()
+TZ = ZoneInfo("Europe/Moscow")
+
+
+def bot_sent(fake: FakeTelegram, chat_id: int) -> list[tuple[str, int]]:
+    return [(text, msg_id) for account, chat, text, msg_id in fake.sent
+            if account == BOT and chat == chat_id and text != BotTexts().keyboard_cleared]
+
+
+def last(fake: FakeTelegram, chat_id: int) -> tuple[str, int]:
+    return bot_sent(fake, chat_id)[-1]
+
+
+def buttons(fake: FakeTelegram, chat_id: int, msg_id: int) -> list[str]:
+    return [b.get("data") or b.get("url") or "" for row in fake.markups[(BOT, chat_id, msg_id)]["inline"] for b in row]
+
+
+async def content_app(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any], tmp_path: Any) -> App:
+    env = tmp_path / "bot.env"
+    env.write_text("BOT_TOKEN=1:x\n", encoding="utf-8")
+    config["modules"] = {"role_manager": {}, "cbc": {"config": {"command": "/mailing", "channel": PROMO5}},
+                         "bot": {"config": {"env_file": str(env)}}}
+    fake.client(BOT, "bot")
+    for user in (MANAGER, PLAIN):
+        fake.add_chat(user, "private", "manager", members=(BOT,))
+    fake.add_chat(KASSA, "private", "mbkassa bot", members=(ACCOUNT,))
+    fake.usernames["mbkassa_rucash_bot"] = KASSA
+    fake.add_chat(GROUP, "supergroup", "CBC work", members=(ACCOUNT, BOT))
+    fake.add_chat(DB, "supergroup", "CBC DB", members=(ACCOUNT, BOT))
+    fake.add_chat(PROMO5, "channel", "Promo 5", members=(ACCOUNT, BOT))
+    app = await started(app_factory(cfg=config, accounts=(ACCOUNT, BOT), modules=[
+        RoleManagerModule(), CBContentModule(), BotModule()]))
+    app.store.directory.set_group(bare_group_id(GROUP), "cbc")
+    app.store.directory.set_group(bare_group_id(DB), "cbcdb")
+    await app.db.pool.execute(
+        "INSERT INTO rm_users (tg_id, role, username, content) VALUES ($1, 'manager', 'content', true), "
+        "($2, 'manager', 'plain', false) ON CONFLICT (tg_id) DO UPDATE SET role = EXCLUDED.role, "
+        "content = EXCLUDED.content", MANAGER, PLAIN)
+    return app
+
+
+async def press(fake: FakeTelegram, msg_id: int, data: str, user: int = MANAGER) -> None:
+    fake.press(BOT, user, msg_id, user, "ct:" + data)
+
+
+async def answer(fake: FakeTelegram, wanted: str, before: int, user: int = MANAGER) -> int:
+    """The message of the bot (sent or edited) with this text, after `before` messages."""
+    await wait_for(lambda: any(t == wanted for t, _ in bot_sent(fake, user)[before:])
+                   or any(c == user and t == wanted for a, c, _, t in fake.edits if a == BOT),
+                   what=wanted)
+    sent = [m for t, m in bot_sent(fake, user)[before:] if t == wanted]
+    if sent:
+        return sent[-1]
+    return [m for a, c, m, t in fake.edits if a == BOT and c == user and t == wanted][-1]
+
+
+async def test_channel_mailing_with_picture(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any],
+                                            tmp_path: Any) -> None:
+    app = await content_app(app_factory, fake, config, tmp_path)
+    pool = app.db.pool
+    fake.post(MANAGER, MANAGER, "/start")
+    menu = await answer(fake, T.manager_menu, 0)
+    assert buttons(fake, MANAGER, menu) == ["ct:c"]
+    await press(fake, menu, "c")
+    await answer(fake, T.menu, 0)
+    assert buttons(fake, MANAGER, menu) == ["ct:n", "ct:l", "ct:mm"]
+    await press(fake, menu, "n")
+    await answer(fake, T.ask_target, 0)
+    assert buttons(fake, MANAGER, menu) == ["ct:t:rucash_bot", "ct:t:promo4", "ct:t:promo5", "ct:c"]
+    await press(fake, menu, "t:promo5")
+    await answer(fake, T.ask_pic, 0)
+
+    n = len(bot_sent(fake, MANAGER))
+    bold = [{"_": "MessageEntityBold", "offset": 0, "length": 6}]
+    fake.post(MANAGER, MANAGER, "Акция! Забирай бонус", media_type="photo", entities=bold)
+    link_msg = await answer(fake, T.ask_link, n)  # a caption is the text: straight to the link
+    await press(fake, link_msg, "dl")
+    await answer(fake, T.ask_freq, n)
+    await press(fake, link_msg, "f:mid")
+    await wait_for(lambda: any(t.startswith("Адрес:") for t, _ in bot_sent(fake, MANAGER)), what="the summary")
+    summary = [t for t, _ in bot_sent(fake, MANAGER) if t.startswith("Адрес:")][-1]
+    assert summary == "Адрес: TESTCASH Promo #5\nКогда: каждый день 15:30"
+    preview = await answer(fake, "Акция! Забирай бонус", n)
+    assert buttons(fake, MANAGER, preview) == ["https://t.me/mbkassa_rucash_bot", "ct:ok", "ct:no"]
+    shown = next(m for m in fake.chats[MANAGER].messages if m.sender_id == BOT and m.id_for(BOT) == preview)
+    assert shown.media_type == "photo" and shown.entities == bold
+
+    await press(fake, preview, "ok")
+    await answer(fake, T.approved + "\n№1", n)
+    run = await pool.fetchrow("SELECT * FROM cbc.runs WHERE how = 'content'")
+    assert (run["state"], run["sched"], list(run["clock"]), run["ctarget"], run["button_url"]) == (
+        "queued", "daily", ["15:30"], "promo5", "https://t.me/mbkassa_rucash_bot")
+    assert run["run_at"].astimezone(TZ).strftime("%H:%M") == "15:30"
+    assert not await pool.fetchval("SELECT count(*) FROM bot_content_drafts")
+
+    # The picture is kept in cbcdb: its card, read in the dialog of the bot by the bot.
+    await wait_for(lambda: pool.fetchval("SELECT card_msg FROM cbc.pics WHERE id = $1", run["pic_id"]),
+                   what="the card of the picture")
+    # The list is pinned in the dialog and in the work group.
+    await wait_for(lambda: any(c == MANAGER for _, c, _ in fake.pins) and any(c == GROUP for _, c, _ in fake.pins),
+                   what="the pinned lists", timeout=40)
+    board = [t for t, _ in bot_sent(fake, GROUP) if t.startswith(T.board_title)][-1]
+    assert "№1 · TESTCASH Promo #5 · каждый день 15:30" in board and "🖼" in board
+
+    # The send: now - the bot posts in the channel with the button; the next one is tomorrow.
+    await pool.execute("UPDATE cbc.runs SET run_at = now() WHERE id = $1", run["id"])
+    await wait_for(lambda: bot_sent(fake, PROMO5), what="the post in the channel")
+    text, post = bot_sent(fake, PROMO5)[0]
+    assert text == "Акция! Забирай бонус"
+    assert fake.markups[(BOT, PROMO5, post)]["inline"] == [[{"text": "Участвовать",
+                                                              "url": "https://t.me/mbkassa_rucash_bot"}]]
+    assert fake.chats[PROMO5].messages[-1].media_type == "photo"
+    await wait_for(lambda: pool.fetchval("SELECT sent FROM cbc.runs WHERE id = $1", run["id"]), what="counted")
+    assert await pool.fetchval("SELECT state FROM cbc.runs WHERE id = $1", run["id"]) == "queued"
+
+    n = len(bot_sent(fake, MANAGER))
+    fake.post(MANAGER, MANAGER, "1 отмена")
+    await answer(fake, T.cancel_ok.format(n=1), n)
+    await wait_for(lambda: pool.fetchval("SELECT state = 'cancelled' FROM cbc.runs WHERE id = $1", run["id"]),
+                   what="cancelled")
+    fake.post(MANAGER, MANAGER, "1 отмена")
+    await answer(fake, T.cancel_closed.format(n=1), n)
+
+
+async def test_bot_mailing_once_and_rights(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any],
+                                           tmp_path: Any) -> None:
+    app = await content_app(app_factory, fake, config, tmp_path)
+    pool = app.db.pool
+    fake.post(PLAIN, PLAIN, "/start")  # a manager without the mark: no Content
+    await wait_for(lambda: bot_sent(fake, PLAIN), what="the stub")
+    assert bot_sent(fake, PLAIN)[0][0] == BotTexts().start_stub.format(role="manager")
+
+    fake.post(MANAGER, MANAGER, "привет")
+    menu = await answer(fake, T.manager_menu, 0)
+    await press(fake, menu, "n")
+    await answer(fake, T.ask_target, 0)
+    await press(fake, menu, "t:rucash_bot")
+    await answer(fake, T.ask_pic, 0)
+    await press(fake, menu, "np")
+    await answer(fake, T.ask_text, 0)
+    n = len(bot_sent(fake, MANAGER))
+    fake.post(MANAGER, MANAGER, "Раздача бонусов")
+    await answer(fake, T.ask_link, n)
+    fake.post(MANAGER, MANAGER, "что-то не то")
+    await answer(fake, T.bad_link, n)
+    fake.post(MANAGER, MANAGER, "t.me/promo_link")
+    freq = await answer(fake, T.ask_freq, n)
+    await press(fake, freq, "f:once")
+    await answer(fake, T.ask_time, n)
+    local = datetime.now(UTC).astimezone(TZ)
+    gone = local - timedelta(minutes=2)
+    moved = gone.date() == local.date()
+    fake.post(MANAGER, MANAGER, f"{gone:%H:%M}")
+    preview = await answer(fake, "Раздача бонусов\n\nУчаствовать", n)
+    assert buttons(fake, MANAGER, preview) == ["ct:ok", "ct:no"]
+    await press(fake, preview, "ok")
+    await answer(fake, T.approved + "\n№1", n)
+    run = await pool.fetchrow("SELECT * FROM cbc.runs WHERE how = 'content'")
+    assert (run["sched"], run["ctarget"], run["button_url"], run["link"], run["pic_id"]) == (
+        "once", "rucash_bot", None, "https://t.me/promo_link", None)
+    if moved:  # the time of today is gone: tomorrow, and the group is told
+        assert run["son"] == local.date() + timedelta(days=1)
+        await wait_for(lambda: any("уже прошло" in t for t, _ in bot_sent(fake, GROUP)), what="told in the group")
+
+    # The send: a user account writes to the bot of the kassa, the link on «Участвовать», then the command.
+    await pool.execute("UPDATE cbc.runs SET run_at = now() WHERE id = $1", run["id"])
+    await wait_for(lambda: len([m for m in fake.chats[KASSA].messages if m.sender_id == ACCOUNT]) == 2,
+                   what="the post and the command")
+    post, command = [m for m in fake.chats[KASSA].messages if m.sender_id == ACCOUNT]
+    assert post.text == "Раздача бонусов\n\nУчаствовать"
+    assert post.entities == [{"_": "MessageEntityTextUrl", "offset": 17, "length": 11,
+                              "url": "https://t.me/promo_link"}]
+    assert command.text == "/mailing" and command.reply_to == post.id_for(ACCOUNT)
+    await wait_for(lambda: pool.fetchval("SELECT sent = 1 FROM cbc.runs WHERE id = $1", run["id"]), what="counted")
+
+
+async def test_picture_text_link_of_cbc(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any],
+                                        tmp_path: Any) -> None:
+    """The steps offer what CBC has (customer 2026-12-15): «🖼 №N», «📝 №N …», «🔗 …»; the preview has the picture of
+    its card in cbcdb and the buttons (a regression: buttons under a picture)."""
+    app = await content_app(app_factory, fake, config, tmp_path)
+    pool = app.db.pool
+    card = fake.post(DB, ACCOUNT, "", media_type="photo").id_for(ACCOUNT)
+    await pool.execute("INSERT INTO cbc.pics (id, media_type, chat_id, src_msg, author, how, card_chat, card_msg) "
+                       "VALUES (7, 'photo', $1, 1, $2, 'command', $1, $3)", DB, MANAGER, card)
+    await pool.execute("INSERT INTO cbc.texts (id, plain, entities, links, chat_id, src_msg, author, how) VALUES "
+                       "(3, 'Бонус тут', $1::jsonb, 1, $2, 1, $3, 'command')",
+                       '[{"_": "MessageEntityTextUrl", "offset": 6, "length": 3, "url": "nullink"}]', GROUP, MANAGER)
+    await pool.execute("INSERT INTO cbc.runs (trace_id, kind, chat_id, cmd_msg_id, cmd_account_id, author, command, "
+                       "state, link) VALUES (gen_random_uuid(), 'post', $1, 1, $2, $3, '', 'done', "
+                       "'https://t.me/mbkassarucash/510')", GROUP, ACCOUNT, MANAGER)
+    link_run = await pool.fetchval("SELECT max(id) FROM cbc.runs")
+
+    fake.post(MANAGER, MANAGER, "/start")
+    menu = await answer(fake, T.manager_menu, 0)
+    await press(fake, menu, "n")
+    await answer(fake, T.ask_target, 0)
+    await press(fake, menu, "t:promo5")
+    await answer(fake, T.ask_pic, 0)
+    assert buttons(fake, MANAGER, menu) == ["ct:p:7", "ct:np", "ct:x"]
+    n = len(bot_sent(fake, MANAGER))
+    await press(fake, menu, "p:7")
+    text_msg = await answer(fake, T.ask_text, n)
+    assert buttons(fake, MANAGER, text_msg) == ["ct:tx:3", "ct:x"]
+    await press(fake, text_msg, "tx:3")
+    link_msg = await answer(fake, T.ask_link, n)
+    assert buttons(fake, MANAGER, link_msg) == ["ct:dl", f"ct:ln:{link_run}", "ct:x"]
+    await press(fake, link_msg, f"ln:{link_run}")
+    freq = await answer(fake, T.ask_freq, n)
+    await press(fake, freq, "f:mid")
+    preview = await answer(fake, "Бонус тут", n)
+    assert buttons(fake, MANAGER, preview) == ["https://t.me/mbkassarucash/510", "ct:ok", "ct:no"]
+    shown = next(m for m in fake.chats[MANAGER].messages if m.sender_id == BOT and m.id_for(BOT) == preview)
+    assert shown.media_type == "photo"
+    assert shown.entities == [{"_": "MessageEntityTextUrl", "offset": 6, "length": 3,
+                               "url": "https://t.me/mbkassarucash/510"}]
+    await press(fake, preview, "ok")
+    await answer(fake, f"{T.approved}\n№{link_run + 1}", n)
+    run = await pool.fetchrow("SELECT * FROM cbc.runs WHERE how = 'content'")
+    assert (run["pic_id"], run["link"], run["button_url"]) == (
+        7, "https://t.me/mbkassarucash/510", "https://t.me/mbkassarucash/510")
+    assert await pool.fetchval("SELECT run_id FROM cbc.pics WHERE id = 7") is None  # the picture of CBC stays its
+
+
+def test_compose_and_answers() -> None:
+    bot = C.Target("rucash_bot", "RUCASH Bot", "bot", "@x", None)
+    channel = C.Target("promo4", "Promo 4", "channel", "-100", None)
+    link = [{"_": "MessageEntityTextUrl", "offset": 4, "length": 11, "url": "https://old"}]
+    composed = C.compose(bot, "Жми участвовать!", link, "https://new")
+    assert composed.shown() == ("Жми участвовать!", [{"_": "MessageEntityTextUrl", "offset": 4, "length": 11,
+                                                      "url": "https://new"}])
+    assert C.compose(bot, "Текст", [], None).shown() == ("Текст", [])
+    assert C.compose(channel, "Текст", [], "https://l").button_url == "https://l"
+    assert C.compose(channel, "Текст", [], "https://l").shown() == ("Текст", [])
+    nullink = [{"_": "MessageEntityTextUrl", "offset": 0, "length": 5, "url": "nullink"}]
+    assert C.compose(channel, "Текст", nullink, "https://l").shown() == ("Текст", [{**nullink[0], "url": "https://l"}])
+    assert C.compose(bot, "Текст", nullink, None).shown() == ("Текст", [])
+    assert content.link_of("-") == (True, None)
+    assert content.link_of("@name_x") == (True, "https://t.me/name_x")
+    assert content.link_of("t.me/x") == (True, "https://t.me/x")
+    assert content.link_of("слово") == (False, None)
+    assert [content.clock_of(x) for x in ("9", "09:30", "24", "7:5", "abc")] == ["09:00", "09:30", None, None, None]
+    assert content.CANCEL.match("15 отмена").group(1) == "15"  # type: ignore[union-attr]
+    now = datetime(2026, 12, 15, 12, 0, tzinfo=TZ)
+    assert content.once_date("11:00", now, "Europe/Moscow") == (datetime(2026, 12, 16, 11, 0, tzinfo=TZ), True)
+    assert content.once_date("13:00", now, "Europe/Moscow") == (datetime(2026, 12, 15, 13, 0, tzinfo=TZ), False)

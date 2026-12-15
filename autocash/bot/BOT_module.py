@@ -17,7 +17,7 @@ from typing import Any, ClassVar
 
 from pydantic import BaseModel
 
-from autocash.bot import BOT_board, BOT_tasks
+from autocash.bot import BOT_board, BOT_content, BOT_tasks
 from autocash.bot import BOT_users as users
 from autocash.bot.BOT_config import BotConfig
 from autocash.bot.BOT_router import BotMessage, Router
@@ -36,6 +36,7 @@ class BotModule(Module):
     name: ClassVar[str] = NAME
     private_dialogs: ClassVar[bool] = True
     callback_path: ClassVar[bool] = True
+    express_path: ClassVar[bool] = True  # the raw text of a message to the bot: a mailing of Content (D-BOT-10)
     config_model: ClassVar[type[BaseModel] | None] = BotConfig
     migrations: ClassVar[Path | None] = Path(__file__).parent / "BOT_migrations"
     periodic_s: ClassVar[float | None] = 15.0  # the boards of the task groups (D-BOT-8)
@@ -89,6 +90,13 @@ class BotModule(Module):
                 or rec.sender_role == "bot" or self.router is None):
             return
         send = self._sender(rec.account_id, rec.chat_id, f"bot:{rec.trace_id}")
+        if await self.svc.db.pool.fetchval(
+                "INSERT INTO bot_keyboard_cleared (tg_id) VALUES ($1) ON CONFLICT (tg_id) DO NOTHING RETURNING tg_id",
+                rec.chat_id):
+            # D-BOT-9: the keyboard of the old bot goes (one message carries one kind of buttons: a message of its
+            # own, before the answer).
+            await send(self.cfg().texts.keyboard_cleared, markup={"remove": True}, rule="bot.keyboard.remove",
+                       dedup_key=f"bot:keyboard:{rec.chat_id}", priority=4)
         # The record has no media: the PDF of a receipt is read from `messages` (as AS 1.0 does).
         media = await self.svc.db.pool.fetchrow(
             "SELECT media_type, file_name FROM messages WHERE chat_id = $1 AND msg_id = $2 AND account_id = $3 "
@@ -97,6 +105,21 @@ class BotModule(Module):
                                      datetime.fromtimestamp(rec.msg_date, UTC), send,
                                      media_type=media["media_type"] if media else None,
                                      file_name=media["file_name"] if media else None)
+
+    def bot_id(self) -> int | None:
+        wanted = self.cfg().bot_account
+        if wanted is not None:
+            return wanted
+        return next((a for a, kind in sorted(self.svc.accounts().items()) if kind == "bot"), None)
+
+    def express(self, event: RawEvent, origin: str, received: float) -> None:
+        """A message to the bot, raw (the text with its formatting): «⭐ Content» takes it (D-BOT-10)."""
+        if (event.kind != "new" or event.chat_id is None or event.chat_id <= 0 or event.sender_id != event.chat_id
+                or not self.is_bot(event.account_id)):
+            return
+        task = asyncio.create_task(BOT_content.store_raw(self.svc.db.pool, event), name="bot-raw")
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
     # ---- a press of a button ---------------------------------------------------------------------------------------
     async def periodic(self) -> None:
@@ -112,6 +135,11 @@ class BotModule(Module):
         except Exception as exc:
             log.exception("bot: the boards of the task groups")
             self.svc.error("bot.board", exc=exc)
+        try:
+            await BOT_content.tick(self.svc, self.cfg(), send, self.bot_id())
+        except Exception as exc:
+            log.exception("bot: the list of Content")
+            self.svc.error("bot.content", exc=exc)
 
     def callback(self, event: RawEvent, received: float) -> None:
         if event.chat_id is None or event.sender_id is None or not self.is_bot(event.account_id):

@@ -513,7 +513,8 @@ class TelethonClient:
                 attributes=[types.DocumentAttributeFilename(file_name=name)], force_file=True)
             reply = types.InputReplyToMessage(reply_to_msg_id=reply_to) if reply_to else None
             return await client(functions.messages.SendMediaRequest(
-                peer=peer, media=media, message=text, random_id=random_id, reply_to=reply))
+                peer=peer, media=media, message=text, random_id=random_id, reply_to=reply,
+                reply_markup=reply_markup))
         if file is not None:
             # A text document uploaded and sent by the low-level request: the random_id stays ours, so a repeat
             # after a failure is recognised by Telegram (invariant 3).
@@ -523,7 +524,8 @@ class TelethonClient:
                 file=uploaded, mime_type="text/plain", attributes=[types.DocumentAttributeFilename(file_name=name)])
             reply = types.InputReplyToMessage(reply_to_msg_id=reply_to) if reply_to else None
             return await client(functions.messages.SendMediaRequest(
-                peer=peer, media=media, message=text, random_id=random_id, reply_to=reply))
+                peer=peer, media=media, message=text, random_id=random_id, reply_to=reply,
+                reply_markup=reply_markup))
         if raw is not None:
             plain, entities = text, [entity_from_dict(e) for e in raw]  # as is: custom emoji survive (D-CBC-3)
         else:
@@ -537,7 +539,7 @@ class TelethonClient:
                 raise TelegramError("MEDIA_EMPTY", f"message {media_from} has no media")
             return await client(functions.messages.SendMediaRequest(
                 peer=peer, media=utils.get_input_media(source.media), message=plain, entities=entities or None,
-                random_id=random_id, reply_to=reply, clear_draft=clear_draft or None))
+                random_id=random_id, reply_to=reply, clear_draft=clear_draft or None, reply_markup=reply_markup))
         return await client(functions.messages.SendMessageRequest(
             peer=peer, message=plain, entities=entities or None, random_id=random_id, no_webpage=True,
             reply_to=reply, clear_draft=clear_draft or None, reply_markup=reply_markup,

@@ -23,9 +23,34 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 URL = "https://docs.google.com/spreadsheets/d/{id}/gviz/tq?tqx=out:csv&sheet={tab}"
-# The columns by the start of their header (the sheet keeps English codes after some of them).
-COLUMNS = {"structure": "Структура", "epos": "Касса", "name": "cash_name", "manager": "Менеджер",
-           "city": "cash_city", "cashier_tg": "cashier_tg_id"}
+# The columns (D-ORDERS-25). Named by the English code of the header (exactly, or the code and a title after a space:
+# «cash_name Название кассы»); `manager_name` of the sheet is another column, not the manager.
+CODES = {"name": "cash_name", "city": "cash_city", "cashier_tg": "cashier_tg_id"}
+# Since 15.12 the sheet has no header over these three (customer: the sheet stays as it is): by the old Russian title,
+# else by the place - the structure and the kassa are the first two columns, the manager is just left of cash_city.
+TITLES = {"structure": "Структура", "epos": "Касса", "manager": "Менеджер"}
+
+
+def _columns(head: list[str]) -> dict[str, int]:
+    def coded(code: str) -> int | None:
+        return next((i for i, h in enumerate(head) if h == code or h.startswith(code + " ")), None)
+
+    index: dict[str, int] = {}
+    for key, code in CODES.items():
+        found = coded(code)
+        if found is None:
+            raise ValueError(f"в таблице касс нет столбца «{code}»")
+        index[key] = found
+    places = {"structure": 0, "epos": 1, "manager": index["city"] - 1}
+    for key, title in TITLES.items():
+        found = next((i for i, h in enumerate(head) if h.startswith(title)), None)
+        if found is None:
+            place = places[key]
+            if place < 0 or head[place] or place in index.values():
+                raise ValueError(f"в таблице касс нет столбца «{title}» (и пустого заголовка на его месте)")
+            found = place
+        index[key] = found
+    return index
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,12 +70,7 @@ def parse(text: str) -> list[Row]:
     if not reader:
         return []
     head = [h.strip() for h in reader[0]]
-    index: dict[str, int] = {}
-    for key, start in COLUMNS.items():
-        found = next((i for i, h in enumerate(head) if h.startswith(start)), None)
-        if found is None:
-            raise ValueError(f"в таблице касс нет столбца «{start}»")
-        index[key] = found
+    index = _columns(head)
     rows = []
     for n, raw in enumerate(reader[1:], start=2):
         def cell(key: str, raw: list[str] = raw) -> str:

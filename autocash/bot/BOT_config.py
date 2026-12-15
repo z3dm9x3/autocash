@@ -38,6 +38,8 @@ class BotTexts(BaseModel):
     appeal_exists: str = "У вас уже есть открытое обращение. Опишите ваш вопрос или закройте обращение."
     appeal_closed: str = "Обращение закрыто."
     close_button: str = "Закрыть обращение"
+    # D-BOT-9: the first message of a user takes away the reply keyboard of the old bot (Тикеты, Пушер, …), once.
+    keyboard_cleared: str = "Меню обновлено."
     # botsup (D-BOT-5)
     back_button: str = "« Назад"
     # the appeal went to the operator; a list - variants, one the player has not seen yet (D-AS-43)
@@ -178,6 +180,61 @@ class TaskTexts(BaseModel):
     weekdays: list[str] = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
 
 
+class ContentTexts(BaseModel):
+    """«⭐ Content» of the role manager (D-BOT-10): the mailings of CB Content made in the bot."""
+    manager_menu: str = "Меню менеджера"
+    button: str = "⭐ Content"
+    menu: str = "⭐ Content"
+    create: str = "Создать рассылку"
+    list_button: str = "Лист рассылок"
+    back: str = "« Назад"
+    abort: str = "Отмена"
+    ask_target: str = "Выберете адрес"
+    ask_pic: str = "Выберете пикчу"
+    no_pic: str = "Без картинки"
+    pic_item: str = "🖼 №{n}"  # a picture of CBC (cbc.pics)
+    text_item: str = "📝 №{n} {line}"  # a text of CBC (cbc.texts)
+    link_item: str = "🔗 {link}"  # a link of the mailings of CBC (cbc.runs)
+    chosen_pic: str = "🖼 Картинка №{n}"
+    chosen_text: str = "📝 Текст №{n}"
+    pic_again: str = "Пришлите картинку (любой файл) или нажмите «Без картинки»"
+    ask_text: str = "Введите текст"
+    ask_link: str = "Пришлите ссылку"
+    default_link: str = "Стандартная ссылка"
+    bad_link: str = "Это не ссылка. Пришлите ссылку (https://…, t.me/…, @имя) или «-» — без ссылки"
+    ask_freq: str = "Как часто рассылка?"
+    freq: dict[str, str] = {"once": "Однократно", "me": "Утром и вечером", "mid": "В середине дня",
+                            "three": "Три раза в день", "week": "Раз в неделю"}
+    ask_time: str = "Выберете время"
+    bad_time: str = "Время — кнопкой или текстом: hh или hh:mm"
+    ask_day: str = "Выберете день"
+    days: list[str] = ["Пн", "Вт", "Ср", "Чт", "Пт"]
+    summary: str = "Адрес: {target}\nКогда: {when}"
+    moved: str = "⏰ {time} сегодня уже прошло — рассылка будет завтра, {date}"
+    approve: str = "Утверждаем"
+    cancel: str = "Отмена"
+    approved: str = "Будет выполнено, вы восхитительны! ✅"
+    cancelled: str = "Отправлено в утиль, вы восхитительны! ♻️"
+    expired: str = "Черновик рассылки устарел. Создайте её заново."
+    failed: str = "Не создано: {error}"
+    passed_group: str = "⏰ Content №{n}: {time} сегодня уже прошло — рассылка будет завтра, {date}"
+    board_title: str = "⭐ Рассылки Content"
+    board_empty: str = "нет"
+    board_hint: str = "Отменить: «N отмена», N — номер рассылки"
+    cancel_ok: str = "Рассылка №{n} отменена ♻️"
+    cancel_missing: str = "Рассылки Content №{n} нет"
+    cancel_closed: str = "Рассылка №{n} уже завершена"
+
+
+class ContentConfig(BaseModel):
+    timezone: str = "Europe/Moscow"
+    # the frequencies with fixed times (customer 2026-12-15): every day
+    presets: dict[str, list[str]] = {"me": ["10:00", "19:00"], "mid": ["15:30"], "three": ["10:00", "15:30", "19:00"]}
+    pick: int = 10  # the pictures, texts, links of CBC offered as buttons at their steps (the newest)
+    group_role: str = "cbc"  # the work group of CB Content: the list is duplicated there, «время прошло» goes there
+    texts: ContentTexts = ContentTexts()
+
+
 class BotConfig(BaseModel):
     env_file: str = "autocash/bot/.env"  # relative to the project root
     api_account: str = ""  # a folder of accounts/ to take TG_API_ID / TG_API_HASH from; "" - the first account
@@ -191,6 +248,7 @@ class BotConfig(BaseModel):
     botsup: BotsupConfig = BotsupConfig()
     tasks: TasksConfig = TasksConfig()  # the flow of casher (D-BOT-8)
     task_texts: TaskTexts = TaskTexts()
+    content: ContentConfig = ContentConfig()  # «⭐ Content» of the role manager (D-BOT-10)
     texts: BotTexts = BotTexts()
 
     def button(self, code: str) -> tuple[BotButton | None, BotButton | None]:

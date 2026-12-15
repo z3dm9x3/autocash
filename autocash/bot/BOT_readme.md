@@ -16,13 +16,14 @@
 | `BOT_card.py` | карточка обращения в формате AS1 (logcard), текст игрока последним полем; отправка и правка |
 | `BOT_tasks.py` | задачи кассиров (D-BOT-8): касса кассира, группа задач менеджера, карточка, нажатия |
 | `BOT_board.py` | табло группы задач (как у sup) |
+| `BOT_content.py` | «⭐ Content» (D-BOT-10): сырой текст сообщений боту (`bot_inbox`), закреплённый список рассылок, «N отмена» |
 | `BOT_users.py` | роль из Role Manager, вид бота (`bot_views`); метка scamer и MelID игрока (RM, players) |
 | `BOT_config.py` | конфиг (`modules.bot.config`): меню, тексты, `.env` |
 | `BOT_login.py` | вход по токену и файл сессии бота для пула |
-| `data/<роль>/` | логика роли: пакет с `async def handle(msg: BotMessage)`; есть `user` и `casher` (D-BOT-7); `support`, `manager`, `admin`, `dev` — пустые |
+| `data/<роль>/` | логика роли: пакет с `async def handle(msg: BotMessage)`; есть `user`, `casher` (D-BOT-7), `manager` («⭐ Content», D-BOT-10; `admin` и `dev` берут его же); `support` — пустая |
 | `.env` | `BOT_TOKEN` — из Cash Support Bot (aiogram), нужен только `BOT_login`; секрет, не выводить |
-| `BOT_migrations/` | `001_bot_users.sql` (удалена в 002), `002_bot_rm_roles.sql` (`bot_views`), `003_bot_tasks.sql` (`bot_tasks`, `bot_task_drafts`, `bot_boards`) |
-| `BOT_tests/` | `BOT_test_roles.py` (роутер на PG), `BOT_test_pipeline.py` (бот в пуле на фейковом Telegram), `BOT_test_tasks.py` (задачи кассира, карточка, табло) |
+| `BOT_migrations/` | `001_bot_users.sql` (удалена в 002), `002_bot_rm_roles.sql` (`bot_views`), `003_bot_tasks.sql` (`bot_tasks`, `bot_task_drafts`, `bot_boards`), `004_bot_keyboard.sql`, `005_bot_content.sql` (`bot_inbox`, `bot_content_drafts`, `bot_content_boards`) |
+| `BOT_tests/` | `BOT_test_roles.py` (роутер на PG), `BOT_test_pipeline.py` (бот в пуле на фейковом Telegram), `BOT_test_tasks.py` (задачи кассира, карточка, табло), `BOT_test_content.py` (Content: канал, бот кассы, список, отмена) |
 
 ## Подключение
 
@@ -114,6 +115,26 @@ admin или dev; нажатие других — ничего (карточка
 Актуально на 11.12 14:05
 ```
 
+## Флоу manager: «⭐ Content» (D-BOT-10)
+
+Доступ — метка content RM (`/urole <TGID> manager content`) или роль admin / dev; менеджер без метки — заглушка.
+Любое сообщение → «Меню менеджера» с кнопкой «⭐ Content» → «Создать рассылку» / «Лист рассылок».
+
+| Шаг | Ответ |
+|---|---|
+| Выберете адрес | кнопки адресов `cbc.content_targets` (RUCASH Bot, RUCASH Promo #4, TESTCASH Promo #5) |
+| Выберете пикчу | кнопки «🖼 №N» — картинки CBC (новые, до `content.pick`; предпросмотр — с карточки в cbcdb); любой файл; «Без картинки»; фото с подписью — подпись становится текстом |
+| Введите текст | кнопки «📝 №N …» — тексты CBC (ссылки шаблона `nullink` получают ссылку рассылки; без ссылки — просто слова); или текст как прислан или переслан, с оформлением (`bot_inbox`) |
+| Пришлите ссылку | «Стандартная ссылка», кнопки «🔗 …» — ссылки рассылок CBC (новые, без повторов), ссылка (`https://…`, `t.me/…`, `@имя`) или «-» — без ссылки |
+| Как часто рассылка? | Однократно → время (24 кнопки или `hh` / `hh:mm`); Утром и вечером (10:00, 19:00); В середине дня (15:30); Три раза в день (10:00, 15:30, 19:00); Раз в неделю → Пн…Пт → время |
+| пост, как уйдёт | «Утверждаем» → «Будет выполнено, вы восхитительны! ✅» и №; «Отмена» → «Отправлено в утиль, вы восхитительны! ♻️» |
+
+Рассылка — прогон CBC (`CBC_contract.create`, CBC_readme). Канал — кнопка «Участвовать» со ссылкой; RUCASH Bot —
+ссылка на слове «Участвовать» (нет — добавляется в конец). Однократная на прошедшее сегодня время — на завтра, в группу
+cbc «⏰ Content №N: … уже прошло — рассылка будет завтра». «N отмена» в личке — снять рассылку N. Список рассылок
+закреплён в личке каждого, кто создал рассылку или открыл список, и в группе cbc; правится при изменении.
+Данные кнопок — `ct:…`.
+
 ## Команды (личка бота, только admin и dev по роли RM)
 
 | Команда | Что |
@@ -129,6 +150,8 @@ admin или dev; нажатие других — ничего (карточка
   (`bs.*`). Медиа сообщения (PDF чека) бот берёт из `messages`.
 - Группы `botincome`: карточки обращений и их правка (`bot.card`, `bot.card.edit`; ключ `bot:card:<id>:<чат>`).
 - `logs` (`[Бот]`): ⚠️ нет группы botincome; 🧱 ошибка нажатия.
+- Content (D-BOT-10): личка — шаги, предпросмотр (с картинкой из диалога), закреплённый список (`bot.content.board`,
+  правка `bot.content.board.edit`); группа cbc — тот же список, закреплён, и «⏰ … уже прошло» (`bot.content.passed`).
 
 ## Конфиг
 
@@ -144,6 +167,7 @@ modules:
       menu: [{code, title, action: none|appeal|menu|flow|url, url, items, stage, category, case_type, when: {scamer: true}}]
       operator_code: operator
       botsup: {operator_hours, bare, buttons}   # botsup/BS_readme.md
+      content: {timezone, presets: {me, mid, three}, group_role: cbc, texts: {...}}   # «⭐ Content», D-BOT-10
       texts: {...}
 outbox.antiflood.bot          # лимиты бота: 300/мин, 1 с на чат, 20/мин в группу
 ```

@@ -9,6 +9,7 @@ import pytest
 
 from autocash.core.app import App
 from autocash.core.directory import Directory
+from autocash.modules.role_manager.RM_contract import manager_code, manager_codes
 from autocash.modules.role_manager.RM_module import RoleManagerModule
 from tests.conftest import ACCOUNT, KASSA, LOGS, PLAYER, AppFactory
 from tests.fake_telegram.server import FakeTelegram
@@ -236,15 +237,53 @@ async def test_grole_manager_group_with_a_name(app_factory: AppFactory, fake: Fa
     a manager; without a name - the common task group; another role removes the mark."""
     app = await rm_app(app_factory, fake, cfg)
     pool = app.db.pool
-    assert "роль manager (Lena)" in await ask(fake, GROUP, "/grole manager Lena")
+    assert "роль manager (lena)" in await ask(fake, GROUP, "/grole manager Lena")
     assert app.store.current.group_role(GROUP) == "mgr"
-    assert await pool.fetchval("SELECT manager_name FROM rm_groups WHERE group_tg_id = $1", BARE) == "Lena"
-    assert "роль manager (Lena)" in await ask(fake, GROUP, "/grole")
+    assert await pool.fetchval("SELECT manager_name FROM rm_groups WHERE group_tg_id = $1", BARE) == "lena"
+    assert "роль manager (lena)" in await ask(fake, GROUP, "/grole")
     assert "уже есть группа" in await ask(fake, KASSA, f"/grole {str(BASIC)[1:]} manager lena")
     assert "роль manager (общая)" in await ask(fake, GROUP, f"/grole {BARE} manager")
     assert await pool.fetchval("SELECT manager_name FROM rm_groups WHERE group_tg_id = $1", BARE) is None
     assert "роль tech" in await ask(fake, GROUP, "/grole tech")
     assert app.store.current.group_role(GROUP) == "tech"
-    assert "роль manager (Olga)" in await ask(fake, GROUP, f"/grole {BARE} manager Olga")
+    assert "роль manager (olga)" in await ask(fake, GROUP, f"/grole {BARE} manager Olga")
     assert "роль other" in await ask(fake, GROUP, f"/grole {BARE} -manager")
     assert await pool.fetchval("SELECT manager_name FROM rm_groups WHERE group_tg_id = $1", BARE) is None
+
+
+async def test_managers_by_code_or_name(app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any]) -> None:
+    """D-RM-32: the managers of the config; /grole … manager and /urole … manager take the code or any spelling,
+    keep the code; an unknown one is refused with the list; another role of the user drops his code."""
+    cfg["modules"]["role_manager"] = {"config": {"managers": {"danil": ["Данил"], "vlad": ["Vlad", "Влад"]}}}
+    app = await rm_app(app_factory, fake, cfg)
+    pool = app.db.pool
+    codes = await manager_codes(pool)
+    assert manager_code(codes, " ВЛАД ") == "vlad" and manager_code(codes, "Kolya") == "kolya"
+    assert manager_code(codes, "") is None
+    assert "роль manager (danil)" in await ask(fake, GROUP, "/grole manager Данил")
+    assert await pool.fetchval("SELECT manager_name FROM rm_groups WHERE group_tg_id = $1", BARE) == "danil"
+    answer = await ask(fake, GROUP, "/grole manager Olga")
+    assert "менеджера 'Olga' нет" in answer and "danil (Данил)" in answer
+    await pool.execute("INSERT INTO rm_users (tg_id, role) VALUES (8010, 'user')")
+    assert "роль manager (danil — Данил)" in await ask(fake, GROUP, "/urole 8010 manager danil")
+    assert app.store.directory.user_role(8010) == "manager"
+    assert "роль manager (vlad — Vlad)" in await ask(fake, GROUP, "/urole 8010 manager Влад")
+    assert "роль manager (vlad — Vlad)" in await ask(fake, GROUP, "/urole 8010")
+    assert "менеджера" in await ask(fake, GROUP, "/urole 8010 manager kolya")
+    await ask(fake, GROUP, "/urole 8010 support")
+    assert await pool.fetchval("SELECT manager_code FROM rm_users WHERE tg_id = 8010") is None
+
+
+async def test_content_mark(app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any]) -> None:
+    """D-BOT-10: /urole <TGID> manager content - the role manager and the mark content; -content takes the mark off."""
+    app = await rm_app(app_factory, fake, cfg)
+    pool = app.db.pool
+    await pool.execute("INSERT INTO rm_users (tg_id, role) VALUES (8011, 'user')")
+    assert "роль manager, доступ content выдан" in await ask(fake, GROUP, "/urole 8011 manager content")
+    assert app.store.directory.user_role(8011) == "manager"
+    assert await pool.fetchval("SELECT content FROM rm_v_users WHERE tg_id = 8011") is True
+    assert "доступ content уже есть" in await ask(fake, GROUP, "/urole 8011 manager content")
+    assert "доступ content" in await ask(fake, GROUP, "/urole 8011")
+    assert "доступ content снят" in await ask(fake, GROUP, "/urole 8011 -content")
+    assert await pool.fetchval("SELECT content FROM rm_users WHERE tg_id = 8011") is False
+    assert app.store.directory.user_role(8011) == "manager"

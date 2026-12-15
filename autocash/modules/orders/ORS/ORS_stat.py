@@ -26,24 +26,28 @@ CANDIDATES = 10  # kassas named in an answer to an ambiguous name
 # «has a check»: the check came (status receipt, rejected, success) - the rest has none.
 _FILTER = ("($1::timestamptz IS NULL OR d.created_at >= $1) AND ($2::timestamptz IS NULL OR d.created_at < $2) "
            "AND ($3::bigint[] IS NULL OR d.chat_id = ANY($3))")
-STATS_SQL = f"""
-WITH d AS (
-    SELECT d.status, coalesce(d.receipt_amount, d.amount) AS amt,
+# The columns of a deposit and the counts of the card: one text for /stat and for the board of every kassa (ORS_board).
+D_COLUMNS = """d.status, coalesce(d.receipt_amount, d.amount) AS amt,
            (d.status IN ('success', 'rejected', 'receipt') OR d.receipt_at IS NOT NULL) AS has_check,
-           extract(epoch FROM d.final_at - d.receipt_at) AS check_s
-    FROM orders_deposits d WHERE {_FILTER}
-)
-SELECT count(*) AS total,
+           extract(epoch FROM d.final_at - d.receipt_at) AS check_s"""
+COUNTS = """count(*) AS total,
        count(*) FILTER (WHERE status = 'success') AS ok,
        count(*) FILTER (WHERE has_check) AS with_check,
        count(*) FILTER (WHERE has_check AND status <> 'success') AS bad,
        count(*) FILTER (WHERE NOT has_check) AS unpaid,
        coalesce(sum(amt) FILTER (WHERE status = 'success'), 0)::float8 AS turnover,
-       (percentile_cont(0.5) WITHIN GROUP (ORDER BY amt) FILTER (WHERE status = 'success'))::float8 AS median_limit,
        count(*) FILTER (WHERE status = 'success' AND amt < 2000) AS lt2000,
-       count(*) FILTER (WHERE status = 'success' AND amt < 1000) AS lt1000,
-       (percentile_cont(0.5) WITHIN GROUP (ORDER BY check_s)
-            FILTER (WHERE status = 'success' AND check_s >= 0))::float8 AS median_check_s
+       count(*) FILTER (WHERE status = 'success' AND amt < 1000) AS lt1000"""
+LIMIT_OF = "WHERE status = 'success'"  # the deposits of «Средний лимит» (their amt)
+CHECK_OF = "WHERE status = 'success' AND check_s >= 0"  # those of «Среднее время чека» (their check_s)
+STATS_SQL = f"""
+WITH d AS (
+    SELECT {D_COLUMNS}
+    FROM orders_deposits d WHERE {_FILTER}
+)
+SELECT {COUNTS},
+       (percentile_cont(0.5) WITHIN GROUP (ORDER BY amt) FILTER ({LIMIT_OF}))::float8 AS median_limit,
+       (percentile_cont(0.5) WITHIN GROUP (ORDER BY check_s) FILTER ({CHECK_OF}))::float8 AS median_check_s
 FROM d
 """
 # The appeals of support (D-CK-11): the cards of sup (Cashcard: 👀 on a deposit or a withdrawal) made in the period,

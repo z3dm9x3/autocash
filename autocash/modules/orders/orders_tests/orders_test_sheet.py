@@ -30,6 +30,24 @@ def test_parse_by_the_header() -> None:
         orders_sheet.parse("a,b\n1,2\n")
 
 
+# The sheet since 15.12 (D-ORDERS-25): English codes only, no header over the structure, the kassa and the manager;
+# `manager_name` is another column.
+NEW = (",,cash_name,cash_work_tg_account,cash_group,,cash_city,cashier_tg_id,manager_name,manager_work_tg_account,"
+       "manager_tg_id\n"
+       "Россия RUB,1333458,Vitalik Cash,@v1tOjlyk,https://t.me/x,Настя,Москва,5385872386,Мен. по открытию касс,"
+       "@Milanazabota,7940643488\n"
+       "Россия RUB,1412745,FastMarket,@goleodoro,,НАстя,Москва,,,,\n")
+
+
+def test_parse_the_sheet_without_the_russian_header() -> None:
+    rows = orders_sheet.parse(NEW)
+    assert [(r.structure, r.epos, r.name, r.manager, r.city, r.cashier_tg) for r in rows] == [
+        ("Россия RUB", "1333458", "Vitalik Cash", "Настя", "Москва", 5385872386),
+        ("Россия RUB", "1412745", "FastMarket", "НАстя", "Москва", None)]
+    with pytest.raises(ValueError):  # something stands over the place of the manager: not guessed
+        orders_sheet.parse(NEW.replace("cash_group,,cash_city", "cash_group,x,cash_city", 1))
+
+
 async def test_sync_replaces_rows_and_sets_managers(app_factory: AppFactory, fake: FakeTelegram,
                                                     config: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
     app = await orders_app(app_factory, fake, config)

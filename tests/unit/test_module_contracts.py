@@ -90,7 +90,8 @@ def test_modules_import_only_the_contracts_of_other_modules() -> None:
             for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
                 targets: list[str] = []
                 if isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
-                    if _owner_of(node.module) not in (None, me) and node.module.count(".") == 2:
+                    # from autocash.modules.X import F | from autocash.modules.X.SUB import SUB_contract (CBC, D-BOT-10)
+                    if _owner_of(node.module) not in (None, me) and node.module.count(".") >= 2:
                         targets = [f"{node.module}.{a.name}" for a in node.names]  # from autocash.modules.X import F
                     else:
                         targets = [node.module]
@@ -100,7 +101,7 @@ def test_modules_import_only_the_contracts_of_other_modules() -> None:
                     owner = _owner_of(target)
                     if owner in (None, me) or target == "autocash.modules.api" or target in allowed:
                         continue
-                    if owner == "api" or CONTRACT.match(target.split(".")[3] if target.count(".") >= 3 else ""):
+                    if owner == "api" or any(CONTRACT.match(part) for part in target.split(".")[3:]):
                         continue
                     bad.append(f"{path.relative_to(ROOT)}:{node.lineno}: {target}")
     assert bad == [], "imports of other modules not through their contract:\n" + "\n".join(sorted(set(bad)))

@@ -113,6 +113,8 @@ PERIODIC_S = 0.5
 CLEAN_EVERY_S = 3600.0
 NO_RIGHTS = "не удалось удалить сообщение из группы: нет прав на удаление"
 PICTURES = ("photo",)  # what /cbc addpic takes
+CONTENT = "content"  # a run made in the bot (Content, D-BOT-10, CBC_contract)
+BUTTON = "Участвовать"  # the button of a mailing of Content to a channel
 
 
 class ContestConfig(BaseModel):
@@ -406,10 +408,10 @@ class CBContentModule(Module):
                 if r["state"] == "confirm":
                     what += f" · {state}"
             elif run["sched"] == ONCE:
-                what = f"{nearest} · шаблон №{r['text_id']} · {pic} · {state or '⏳ запланировано'}"
+                what = f"{nearest} · {_source(run)} · {pic} · {state or '⏳ запланировано'}"
             else:
                 sched = describe(_when(run), await self._clocks(run), run["std"])
-                what = f"🔁 {sched} · шаблон №{r['text_id']} · {pic} · {state or f'следующая {nearest}'}"
+                what = f"🔁 {sched} · {_source(run)} · {pic} · {state or f'следующая {nearest}'}"
             items.append((f"#{r['id']} · {what}", f"/cbc del {r['id']}"))
         return listing("CBC очередь:", items)
 
@@ -549,6 +551,8 @@ class CBContentModule(Module):
                     log.exception("CBC: %s failed", step.__name__)
 
     async def _advance(self, run: dict[str, Any], cfg: CBCConfig) -> None:
+        if run["how"] == CONTENT and run["cancel_req"] is not None and run["state"] in OPEN:
+            await self._content_cancel(run)
         try:
             if run["state"] in ("ask", "wait"):
                 since = run["asked_at"] or run["created_at"]
@@ -580,6 +584,8 @@ class CBContentModule(Module):
     async def _fail(self, run: dict[str, Any], error: str) -> None:
         log.info("CBC: run %s failed: %s", run["id"], error)
         await self._set(run, state="failed", error=error, finished_at=_now())
+        if run["how"] == CONTENT:
+            await self._content_told(run, f"{PREFIX} ❌ Content #{run['id']}: {error}", "failed")
 
     async def _ask(self, run: dict[str, Any]) -> None:
         """«публикуем без изображения?»: the next «да» / «нет» of the author (D-CBC-12); other messages are left."""
@@ -747,8 +753,8 @@ class CBContentModule(Module):
         pool = self.svc.db.pool
         for kind, table in (("text", "cbc.texts"), ("pic", "cbc.pics")):
             rows = await pool.fetch(
-                f"SELECT * FROM {table} WHERE card_chat IS DISTINCT FROM $1 AND (card_msg IS NOT NULL OR $2) "
-                "ORDER BY id", chat, kind == "text")
+                f"SELECT * FROM {table} WHERE card_chat IS DISTINCT FROM $1 AND (card_msg IS NOT NULL OR $2"
+                + (" OR src_account IS NOT NULL" if kind == "pic" else "") + ") ORDER BY id", chat, kind == "text")
             for row in map(dict, rows):
                 state = await self._card_state(kind, row, chat)
                 if state is not None:
@@ -760,6 +766,9 @@ class CBContentModule(Module):
                     continue  # on its way
                 if kind == "text":
                     await self._send_card("text", row, members[0], chat)
+                elif row["card_msg"] is None:  # a picture of Content: read in the dialog of the bot (D-BOT-10)
+                    if row["src_account"] in members:
+                        await self._send_card("pic", row, row["src_account"], chat, (row["chat_id"], row["src_msg"]))
                 else:  # the account that has the old card reads it
                     account = row["run_id"] and await pool.fetchval(
                         "SELECT cmd_account_id FROM cbc.runs WHERE id = $1", row["run_id"])
@@ -773,8 +782,9 @@ class CBContentModule(Module):
         if task is None or await self.svc.db.pool.fetchval("SELECT 1 FROM cbc.told WHERE task_id = $1", task):
             return
         await self._outbox(OutboundDraft(
-            chat_id=chat, text=f"{PREFIX} ⚠️ изображение №{row['id']} не перенеслось из прежней группы: "
-                               f"удалите его (/cbc delpic {row['id']}) и добавьте заново (/cbc addpic)",
+            chat_id=chat, text=f"{PREFIX} ⚠️ изображение №{row['id']} из бота (Content) не сохранено в cbc db"
+            if row["card_msg"] is None else f"{PREFIX} ⚠️ изображение №{row['id']} не перенеслось из прежней группы: "
+                                            f"удалите его (/cbc delpic {row['id']}) и добавьте заново (/cbc addpic)",
             rule="cbc.told", kind="command_reply", dedup_key=f"{NAME}:told:{task}"))
         await self.svc.db.pool.execute("INSERT INTO cbc.told (task_id) VALUES ($1) ON CONFLICT DO NOTHING", task)
 
@@ -787,7 +797,7 @@ class CBContentModule(Module):
             "$1::bigint), false, true, '')))[1]::text END", row["author"])
         who = f"@{name} (TGID {row['author']})" if name else f"TGID {row['author']}"
         title = self.svc.chats().get(row["chat_id"], ([], None))[1] or str(row["chat_id"])
-        how = {"command": f"/cbc add{'text' if kind == 'text' else 'pic'} в «{title}»",
+        how = {"command": f"/cbc add{'text' if kind == 'text' else 'pic'} в «{title}»", CONTENT: "бот, Content",
                "forward": "переслано в CBC DB", "sent": "отправлено в CBC DB",
                "earlier": "добавлен до карточек"}.get(row["how"], row["how"])
         what = f"текст №{row['id']}" if kind == "text" else f"изображение №{row['id']}"
@@ -1319,6 +1329,15 @@ class CBContentModule(Module):
 
     # ---- the sends: one at a time, `run_at` is the current one (D-CBC-11) ------------------------------------
     async def _tick(self, run: dict[str, Any], cfg: CBCConfig) -> None:
+        if run["how"] == CONTENT:
+            try:
+                await self._tick_one(run, cfg)
+            except Refused as exc:  # one send of a mailing of Content fails, the schedule goes on
+                await self._done_send(run, False, str(exc), cfg)
+            return
+        await self._tick_one(run, cfg)
+
+    async def _tick_one(self, run: dict[str, Any], cfg: CBCConfig) -> None:
         at: datetime = run["run_at"]
         late = time.time() - at.timestamp()
         if run["missing"]:
@@ -1337,7 +1356,8 @@ class CBContentModule(Module):
             else:
                 await self._queue_send(run, key, cfg)
             return
-        for i in range(2):
+        steps = 1 if run["how"] == CONTENT and (run["target"] or 0) < 0 else 2  # a channel: no command
+        for i in range(steps):
             row = rows.get(f"{key}:{i}")
             if row is None or row["finished_at"] is None:
                 if late > cfg.run_timeout_s:
@@ -1353,6 +1373,9 @@ class CBContentModule(Module):
         await self._done_send(run, True, None, cfg)
 
     async def _queue_send(self, run: dict[str, Any], key: str, cfg: CBCConfig) -> None:
+        if run["how"] == CONTENT:
+            await self._queue_content(run, key, cfg)
+            return
         text, entities, _ = fill(run["plain"], _entities(run["entities"]), run["link"])
         account, bot = run["account_id"], run["target"]
         if run["pic_id"] is not None:  # the card as it is now: it may have moved to a new cbcdb (D-CBC-14)
@@ -1370,9 +1393,93 @@ class CBContentModule(Module):
                                   reply_prev=True)]
         await self._outbox(first)
 
+    async def _queue_content(self, run: dict[str, Any], key: str, cfg: CBCConfig) -> None:
+        """A send of a mailing of Content (D-BOT-10): to a channel - a bot of the pool in it posts, the link is the
+        button «Участвовать»; to the bot of the kassa - a user account, then the command as an answer. The account
+        is chosen at every send (the pool changes); with a picture it must be in cbcdb (the card is read there)."""
+        pool = self.svc.db.pool
+        tgt = await pool.fetchrow("SELECT * FROM cbc.content_targets WHERE code = $1", run["ctarget"])
+        if tgt is None:
+            raise Refused(f"адреса {run['ctarget']} нет")
+        media: tuple[int | None, int | None] = (None, None)
+        if run["pic_id"] is not None:
+            pic = await pool.fetchrow("SELECT card_chat, card_msg FROM cbc.pics WHERE id = $1", run["pic_id"])
+            if pic is None:
+                raise Refused(f"изображения №{run['pic_id']} нет")
+            if pic["card_msg"] is None:
+                raise Refused(f"изображение №{run['pic_id']} не сохранено в cbc db (бот должен состоять в группе)")
+            media = (pic["card_chat"], pic["card_msg"])
+        accounts, chats = self.svc.accounts(), self.svc.chats()
+
+        def member(account: int, chat: int | None) -> bool:
+            return chat is None or account in chats.get(chat, ([], None))[0]
+
+        text, entities = run["plain"], _entities(run["entities"])
+        if run["link"]:
+            text, entities, _ = fill(text, entities, run["link"])
+        wait = max(0.0, run["run_at"].timestamp() - time.time()) or None
+        if tgt["kind"] == "channel":
+            chat = int(tgt["chat_ref"])
+            ready = sorted((kind != "bot", a) for a, kind in accounts.items()
+                           if member(a, chat) and member(a, media[0]))
+            if run["button_url"]:
+                ready = [r for r in ready if not r[0]]  # buttons: a bot only
+            if not ready:
+                need = "бот пула" if run["button_url"] else "аккаунт пула"
+                raise Refused(f"{need} не состоит в «{tgt['title']}»" + (" и в cbc db" if media[0] else ""))
+            account = ready[0][1]
+            await self._set(run, account_id=account, target=chat)
+            markup = {"inline": [[{"text": BUTTON, "url": run["button_url"]}]]} if run["button_url"] else None
+            await self._outbox(OutboundDraft(
+                chat_id=chat, text=text, entities=entities or None, rule="cbc.content", via_account=account,
+                sender="bot" if accounts.get(account) == "bot" else "user", markup=markup, dedup_key=f"{key}:0",
+                media_chat_id=media[0], media_msg_id=media[1], priority=PRIORITY, not_before_s=wait))
+            return
+        users = sorted(a for a, kind in accounts.items() if kind == "user" and member(a, media[0]))
+        if not users:
+            raise Refused("нет пользовательского аккаунта" + (" в cbc db" if media[0] else "") + " для отправки боту")
+        account = run["account_id"] if run["account_id"] in users else users[0]
+        bot = await self._resolve(account, tgt["chat_ref"])
+        await self._set(run, account_id=account, target=bot)
+        first = OutboundDraft(
+            chat_id=bot, text=text, entities=entities or None, rule="cbc.content", via_account=account, sender="user",
+            dedup_key=f"{key}:0", media_chat_id=media[0], media_msg_id=media[1], priority=PRIORITY,
+            not_before_s=wait)
+        first.chain = [chain_step(OutboundDraft(chat_id=bot, text=cfg.command, rule="cbc.command", sender="user",
+                                                via_account=account, dedup_key=f"{key}:1", priority=PRIORITY),
+                                  reply_prev=True)]
+        await self._outbox(first)
+
+    async def _content_cancel(self, run: dict[str, Any]) -> None:
+        """«N отмена» in the bot (D-BOT-10): as /cbc del; a send on its way now - the next tick tries again."""
+        if run["state"] == "queued" and run["run_at"] is not None:
+            key = f"{_send_key(run['id'], run['run_at'])}:0"
+            task = await self.svc.db.pool.fetchrow("SELECT stage, finished_at FROM outbound_tasks WHERE dedup_key = $1",
+                                                   key)
+            if task is not None and task["finished_at"] is None and (
+                    task["stage"] == "sending" or not await _cancel(self.svc.db.pool, key, run["cancel_req"])):
+                return
+        await self._set(run, state="cancelled", error="отменено в боте", finished_at=_now())
+        log.info("CBC: content run %s cancelled by %s", run["id"], run["cancel_req"])
+        self.svc.notify(as_card(f"{PREFIX}: Content #{run['id']} отменён в боте ({run['cancel_req']})",
+                                logcard.SUCCESS))
+
+    async def _content_told(self, run: dict[str, Any], text: str, key: str) -> None:
+        """A failure of a mailing of Content: to the work group cbc (the bot dialog of its author is not ours)."""
+        group = self._work_group()
+        if group is None:
+            log.warning("CBC: content run %s: %s (no cbc group)", run["id"], text)
+            return
+        await self._outbox(OutboundDraft(chat_id=group, text=text, rule="cbc.content.told", kind="notify",
+                                         dedup_key=f"{NAME}:{run['id']}:told:{key}"))
+
     async def _done_send(self, run: dict[str, Any], ok: bool, error: str | None, cfg: CBCConfig) -> None:
         """A send is over: it is counted, and the run goes to the next moment of its schedule, if any."""
         at: datetime = run["run_at"]
+        if run["how"] == CONTENT and not ok:
+            local = at.astimezone(ZoneInfo(cfg.timezone))
+            await self._content_told(run, f"{PREFIX} ❌ Content #{run['id']} · {local:%d.%m %H:%M}: {error}",
+                               str(int(at.timestamp())))
         await self.svc.db.pool.execute(
             "INSERT INTO cbc.sends (run_id, at, ok, error) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
             run["id"], at, ok, error)
@@ -1477,6 +1584,10 @@ class CBContentModule(Module):
         each state is a new message deleted after 3 minutes; a message sent there gets one only for a failure or
         a delete refused (its card is the answer, D-CBC-12)."""
         pool = self.svc.db.pool
+        if run["how"] == CONTENT:  # its failures go to the work group as they happen (_content_told)
+            if run["state"] in FINAL and not run["closed"]:
+                await self._set(run, closed=True)
+            return
         if run["kind"] == ADDTEXT and run["state"] == "done" and "links" not in run:
             row = await pool.fetchrow("SELECT links, words FROM cbc.texts WHERE id = $1", run["text_id"])
             run["links"], run["words"] = (row["links"], row["words"]) if row is not None else (None, None)
@@ -1561,6 +1672,11 @@ def _entity_of(value: Any) -> dict[str, Any] | None:
         return None
     data = json.loads(value) if isinstance(value, str) else value
     return dict(data)
+
+
+def _source(run: dict[str, Any]) -> str:
+    """What a run of a post sends: a template, or a mailing of Content of the bot."""
+    return f"Content → {run['ctarget']}" if run["how"] == CONTENT else f"шаблон №{run['text_id']}"
 
 
 def _head(run: Any) -> str:

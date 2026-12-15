@@ -5,8 +5,9 @@ cashier, the text; after a press - one more line with the status and the manager
 «Отказать» → «Выполнено» / «Отклонено» → none.
 
 The task group: the group of the role `tasks.group_role` (mgr, `/grole manager <Имя>`, D-RM-31) whose manager is the
-manager of the kassa of the cashier (`rm_groups.manager_name` = `orders_cassa.manager`, no case); none - the common
-task group (mgr without a name). The kassa of a cashier - the kassa of the group of his latest issued requisite.
+manager of the kassa of the cashier (`rm_groups.manager_name` = the code of `orders_cassa.manager`, D-RM-32); none -
+the common task group (mgr without a name). The kassa of a cashier - the kassa of the group of his latest issued
+requisite.
 Data of the buttons: `t:<action>:<task id>`.
 """
 
@@ -21,7 +22,7 @@ from zoneinfo import ZoneInfo
 from autocash.bot import BOT_users as users
 from autocash.bot.BOT_config import BotConfig, TaskKind
 from autocash.core import logcard
-from autocash.modules.role_manager.RM_contract import bare
+from autocash.modules.role_manager.RM_contract import bare, manager_code, manager_codes
 
 if TYPE_CHECKING:
     from autocash.bot.BOT_router import BotMessage
@@ -81,9 +82,10 @@ async def render(pool: Any, cfg: BotConfig, task_id: int) -> tuple[str, list[dic
     """(text, entities, the task row) of the card."""
     r = await pool.fetchrow(
         "SELECT t.*, nullif(c.username, '') AS cashier_name, nullif(m.username, '') AS manager_name, "
-        "coalesce(t.finished_by, t.taken_by) AS manager_tg FROM bot_tasks t "
+        "mm.name AS manager_title, coalesce(t.finished_by, t.taken_by) AS manager_tg FROM bot_tasks t "
         "LEFT JOIN rm_v_users c ON c.tg_id = t.cashier_tg "
-        "LEFT JOIN rm_v_users m ON m.tg_id = coalesce(t.finished_by, t.taken_by) WHERE t.id = $1", task_id)
+        "LEFT JOIN rm_v_users m ON m.tg_id = coalesce(t.finished_by, t.taken_by) "
+        "LEFT JOIN rm_v_managers mm ON mm.code = m.manager_code AND m.role = 'manager' WHERE t.id = $1", task_id)
     kind = cfg.tasks.kind(r["kind"])
     title = kind.title if kind is not None else r["kind"]
     lines = [title, r["cassa_name"] or cfg.task_texts.no_cassa, _who(r["cashier_name"], int(r["cashier_tg"]))]
@@ -92,7 +94,8 @@ async def render(pool: Any, cfg: BotConfig, task_id: int) -> tuple[str, list[dic
     status = r["status"]
     if status != "new" and r["manager_tg"] is not None:
         template = getattr(cfg.task_texts, MOVES_TEXT[status])
-        lines.append(template.format(who=_who(r["manager_name"], int(r["manager_tg"]))))
+        who = r["manager_title"] or _who(r["manager_name"], int(r["manager_tg"]))  # a named manager - his name
+        lines.append(template.format(who=who))
     text = "\n".join(lines)
     entities = [{"_": "MessageEntityBold", "offset": 0, "length": units(title)}]
     return text, entities, r
@@ -155,13 +158,15 @@ async def target(pool: Any, svc: Any, cfg: BotConfig, bot_id: int, manager: str 
     groups = task_groups(svc, cfg, bot_id)
     if not groups:
         return None
-    names = {int(r["group_tg_id"]): r["manager_name"] for r in await pool.fetch(
+    # Any spelling of the manager (Данил, danil, НАстя) is his code of Role Manager (D-RM-32).
+    codes = await manager_codes(pool)
+    names = {int(r["group_tg_id"]): manager_code(codes, r["manager_name"]) for r in await pool.fetch(
         "SELECT group_tg_id, manager_name FROM rm_v_groups WHERE group_tg_id = ANY($1::bigint[])",
         [bare(c) for c in groups])}
-    if manager:
+    code = manager_code(codes, manager)
+    if code is not None:
         for chat in groups:
-            name = names.get(bare(chat))
-            if name and name.strip().lower() == manager.lower():
+            if names.get(bare(chat)) == code:
                 return chat
     common = [c for c in groups if not names.get(bare(c))]
     return common[0] if common else None
@@ -221,7 +226,7 @@ async def press(pool: Any, cfg: BotConfig, send: Any, chat_id: int, msg_id: int,
         f"WHERE id = $1 AND chat_id = $2 AND status = $5 RETURNING id", task_id, chat_id, dst, who, src)
     if moved is None:
         return False  # pressed twice, or an old card
-    text, entities, _ = await render(pool, cfg, task_id)
+    text, entities, card = await render(pool, cfg, task_id)
     await send(text, chat_id=chat_id, edit=msg_id, entities=entities, markup=buttons(cfg, task_id, dst),
                rule="bot.task.card.edit", dedup_key=f"{card_key(task_id)}:{dst}")
     # The feedback to the cashier in the bot (customer 2026-12-11).
@@ -229,7 +234,7 @@ async def press(pool: Any, cfg: BotConfig, send: Any, chat_id: int, msg_id: int,
     kind = cfg.tasks.kind(row["kind"])
     template = getattr(cfg.task_texts, f"notify_{dst}")
     await send(template.format(id=task_id, kind=kind.title if kind is not None else row["kind"],
-                               who=_who(user.username, who)),
+                               who=card["manager_title"] or _who(user.username, who)),
                chat_id=int(row["cashier_tg"]), rule="bot.task.notify", dedup_key=f"{card_key(task_id)}:notify:{dst}")
     return True
 

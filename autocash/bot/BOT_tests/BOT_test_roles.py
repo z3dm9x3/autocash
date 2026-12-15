@@ -11,7 +11,15 @@ from typing import Any
 import pytest
 
 from autocash.bot import BOT_router
-from autocash.bot.BOT_config import BotConfig, BotsupConfig, BotTexts, CredentialsError, TaskTexts, load_credentials
+from autocash.bot.BOT_config import (
+    BotConfig,
+    BotsupConfig,
+    BotTexts,
+    ContentTexts,
+    CredentialsError,
+    TaskTexts,
+    load_credentials,
+)
 from autocash.bot.BOT_router import Router
 from autocash.core.storage.pg import Database
 
@@ -132,8 +140,9 @@ async def test_the_role_is_the_one_of_role_manager(router: Router, chat: Chat, d
     await rm(db, ADMIN, "admin")
     await rm(db, CASHER, "casher_polygon")
     await rm(db, VIP, "user_vip")
-    assert texts(await say(router, chat, DEV, "/start")) == ["Вы - dev"]
-    assert texts(await say(router, chat, ADMIN, "/start")) == ["Вы - admin"]
+    # admin / dev: the flow of manager with «⭐ Content» (D-BOT-10)
+    assert texts(await say(router, chat, DEV, "/start")) == [ContentTexts().manager_menu]
+    assert texts(await say(router, chat, ADMIN, "/start")) == [ContentTexts().manager_menu]
     assert texts(await say(router, chat, CASHER, "/start")) == [TaskTexts().menu]  # the flow of casher
     assert texts(await say(router, chat, VIP, "/start")) == [T.menu]
     assert await db.pool.fetchval("SELECT to_regclass('bot_users')") is None  # no list of its own
@@ -164,11 +173,13 @@ async def test_start_stub_for_roles_without_flow(router: Router, chat: Chat, db:
     await rm(db, PLAYER, "support")
     assert texts(await say(router, chat, PLAYER, "/start")) == ["Вы - support"]
     await rm(db, DEV, "dev")
-    await say(router, chat, DEV, "/bot role manager")
-    assert texts(await say(router, chat, DEV, "/start")) == ["Вы - manager"]  # the active role
+    await say(router, chat, DEV, "/bot role support")
+    assert texts(await say(router, chat, DEV, "/start")) == ["Вы - support"]  # the active role
     assert await say(router, chat, DEV, data="m:operator") == []  # a press: nothing without a flow
     assert BOT_router.flow_of("user") is not None
-    assert BOT_router.flow_of("manager") is None  # an empty folder
+    assert BOT_router.flow_of("support") is None  # an empty folder
+    await rm(db, MANAGER, "manager")  # a manager without the mark content: the stub (D-BOT-10)
+    assert texts(await say(router, chat, MANAGER, "/start")) == ["Вы - manager"]
 
 
 # ---- the flow of casher (D-BOT-7, D-BOT-8) -------------------------------------------------------------------------

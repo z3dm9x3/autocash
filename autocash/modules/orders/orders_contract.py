@@ -1,13 +1,16 @@
 """orders: the contract for other modules (TZ-15, D-ARCH-4) - the only file of orders another module imports.
 
 The cashiers of a kassa (`cashiers`, orders_match), the kassa by its name (`find_kassa`, ORS), the name of a media
-type of a card (`media_name`), the settlement of the people of the cards at the end of a scan (`settle_cards`).
+type of a card (`media_name`), the settlement of the people of the cards at the end of a scan (`settle_cards`), the
+board of /stat for every kassa (`ORS_board`, `stat_card`; the site autocash/web/kassa_site).
 Read: the views orders_v_* (knowledge/contracts.md). SQL: orders_take_card, orders_set_appeal_flag, orders_parse …
 """
 
 from autocash.modules.orders.orders_live import media_name
 from autocash.modules.orders.orders_match import cashiers
 from autocash.modules.orders.orders_settle import settle_cards
+from autocash.modules.orders.ORS import ORS_board
 from autocash.modules.orders.ORS.ORS_stat import find_kassa
+from autocash.modules.orders.ORS.ORS_text import card as stat_card
 
-__all__ = ["cashiers", "find_kassa", "media_name", "settle_cards"]
+__all__ = ["ORS_board", "cashiers", "find_kassa", "media_name", "settle_cards", "stat_card"]

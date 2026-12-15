@@ -17,6 +17,8 @@ import uuid
 from pathlib import Path
 from typing import ClassVar, cast
 
+from pydantic import BaseModel
+
 from autocash.core import logcard
 from autocash.core.alerts import as_card
 from autocash.core.commands.render import clip
@@ -30,6 +32,7 @@ from autocash.core.trace.codes import Reason, Status
 from autocash.modules.api import Context, Event, Module, Services
 from autocash.modules.orders import orders_contract
 from autocash.modules.role_manager import RM_active as active
+from autocash.modules.role_manager import RM_managers as managers
 from autocash.modules.role_manager import RM_store as store
 from autocash.modules.role_manager.RM_ids import RMIdError, bare, resolve
 
@@ -59,15 +62,18 @@ SUP = "sup"  # `/grole <ID> sup <КАССА>`: the role sup with a kassa (D-RM-2
 # code is one role), so the group role is `mgr`; it is shown and typed as «manager».
 MGR = "mgr"
 MANAGER = "manager"
+CONTENT = "content"  # a mark: makes the mailings of CB Content in the bot (D-BOT-10)
 BOT = "bot"  # a mark: the user is a bot (a kassa bot that Telegram does not call one, D-AS-16)
 USAGE = ("Использование:\n"
          "/grole <ID группы> <роль> — роль группы; /grole <ID группы> — показать\n"
          "/grole <роль> | /grole — то же для группы, где введена команда\n"
          "/grole <ID группы> sup <КАССА> — sup одной кассы: её заявки идут в эту группу\n"
-         "/grole <ID группы> manager [Имя] — группа задач менеджера (без имени — общая)\n"
+         "/grole <ID группы> manager [имя] — группа задач менеджера (без имени — общая: всё без менеджера)\n"
          "/urole <TGID> <роль> — роль пользователя; /urole <TGID> — показать\n"
+         "/urole <TGID> manager <имя> — именной менеджер (имя — код или имя из таблицы: danil, Данил)\n"
          "/urole add <код> — новая роль пользователя\n"
          "/grole add <код> [full|meta|presence|write|ignore] — новая роль группы; с политикой у готовой роли — смена\n"
+         "/urole <TGID> manager content — менеджер с доступом к Content в боте; /urole <TGID> -content — снять\n"
          "/urole <TGID> scamer | -scamer — метка scamer (снятие — со всех юзеров его PlayerID)\n"
          "/rm set <ID> <роль> — то же: по роли понятно, группа это или пользователь\n"
          "/rm ? — в группе: роль этой группы\n"
@@ -82,12 +88,18 @@ def chat_id_text(chat_id: int) -> str:
     return f"Группа: TGID {chat_id}\nДля /grole: {bare(chat_id)}"
 
 
+class RMConfig(BaseModel):
+    # The managers (D-RM-32): code -> [the name in the sheet of the kassas, other spellings]. Written into rm_managers.
+    managers: dict[str, list[str]] = {}
+
+
 class RoleManagerModule(Module):
     name: ClassVar[str] = "role_manager"
     subscriptions: ClassVar[list[str]] = ["command.grole", "command.urole", "command.rm"]
     commands: ClassVar[list[str]] = ["grole", "urole", "rm"]
     commands_any_chat: ClassVar[list[str]] = ["grole", "urole", "rm"]
     migrations: ClassVar[Path | None] = Path(__file__).parent / "RM_migrations"
+    config_model: ClassVar[type[BaseModel] | None] = RMConfig
     private_dialogs: ClassVar[bool] = True  # every private message: contacts (D-RM-11)
     periodic_s: ClassVar[float | None] = 60.0  # the daily check of the status active (D-RM-25)
 
@@ -108,6 +120,41 @@ class RoleManagerModule(Module):
         rt: Runtime = self.svc.runtime()
         return rt
 
+    def cfg(self) -> RMConfig:
+        mod = self.rt().config.modules.get(self.name)
+        return RMConfig.model_validate(mod.config if mod is not None else {})
+
+    async def _sync_managers(self) -> None:
+        """rm_managers = `managers` of the config (D-RM-32); an empty config leaves the table as it is."""
+        managers = self.cfg().managers
+        if not managers:
+            return
+        async with self.svc.db.pool.acquire() as conn, conn.transaction():
+            await conn.execute("DELETE FROM rm_managers WHERE NOT code = ANY($1::text[])",
+                               [c.lower() for c in managers])
+            for code, names in managers.items():
+                name = names[0] if names else code
+                await conn.execute(
+                    "INSERT INTO rm_managers (code, name, aliases) VALUES ($1, $2, $3) ON CONFLICT (code) DO UPDATE "
+                    "SET name = EXCLUDED.name, aliases = EXCLUDED.aliases", code.lower(), name, list(names[1:]))
+
+    async def _manager_code(self, name: str) -> tuple[str | None, str]:
+        """(the code of the manager, "") or (None, the error): any spelling of rm_managers; none configured - the
+        name itself."""
+        pool = self.svc.db.pool
+        known = await pool.fetch("SELECT code, name FROM rm_managers ORDER BY code")
+        if not known:
+            return managers.fold(name), ""
+        code = (await managers.manager_codes(pool)).get(managers.fold(name))
+        if code is None:
+            listed = ", ".join(f"{r['code']} ({r['name']})" for r in known)
+            return None, f"Не выполнено: менеджера {name!r} нет. Менеджеры: {listed}."
+        return str(code), ""
+
+    async def _manager_title(self, code: str) -> str:
+        name = await self.svc.db.pool.fetchval("SELECT name FROM rm_managers WHERE code = $1", code)
+        return f"{code} — {name}" if name and name != code else code
+
     # ---- start: PostgreSQL -> the Directory of the core ----------------------------------------
     async def start(self) -> None:
         if self._seed:
@@ -117,6 +164,7 @@ class RoleManagerModule(Module):
         await self.reload()
 
     async def reload(self) -> None:
+        await self._sync_managers()
         roles, permissions, users, groups = await store.load(self.svc.db.pool)
         directory = self.rt().directory
         directory.replace(roles, permissions, users, groups)
@@ -289,6 +337,10 @@ class RoleManagerModule(Module):
     async def _user(self, args: list[str], author: int) -> str:
         if args and args[0].lower() == ADD:
             return await self._add_role("user", args[1:], author)
+        if len(args) == 3 and args[1].lower() == MANAGER and args[2].lower() == CONTENT:
+            return await self._content(args[0], True, author, manager=True)
+        if len(args) >= 3 and args[1].lower() == MANAGER:
+            return await self._named_manager(args[0], " ".join(args[2:]), author)
         if not args or len(args) > 2:
             return USAGE
         try:
@@ -301,10 +353,16 @@ class RoleManagerModule(Module):
             return f"Не выполнено: пользователя {tg_id} нет в базе пользователей."
         if len(args) == 1:
             mark = ", метка scamer" if found["scamer"] else ""
-            return f"Пользователь {tg_id}: роль {found['role']}{mark}"
+            code, content = await self.svc.db.pool.fetchrow(
+                "SELECT manager_code, content FROM rm_users WHERE tg_id = $1", tg_id)
+            mark += ", доступ content" if content else ""
+            named = f" ({await self._manager_title(code)})" if code and found["role"] == MANAGER else ""
+            return f"Пользователь {tg_id}: роль {found['role']}{named}{mark}"
         role = args[1].lower()
         if role.lstrip("-") == SCAMER:
             return await self._scamer(tg_id, not role.startswith("-"), author)
+        if role.lstrip("-") == CONTENT:
+            return await self._content(args[0], not role.startswith("-"), author)
         if role.lstrip("-") == BOT:
             return await self._bot_mark(tg_id, not role.startswith("-"), author)
         if role not in directory.roles_of("user"):
@@ -313,11 +371,68 @@ class RoleManagerModule(Module):
             return f"Пользователь {tg_id}: роль {role} уже установлена."
         before = await store.set_user_role(self.svc.db.pool, tg_id, role, author)
         directory.set_user(tg_id, role)
+        await self.svc.db.pool.execute("UPDATE rm_users SET manager_code = NULL WHERE tg_id = $1", tg_id)
         # The user is not told (feedback rule): only the logs and the author of the command.
         self.svc.notify(logcard.card("RM", "Роль пользователя изменена", logcard.SUCCESS)
                         .row("кто", logcard.User(tg_id)).row("роль", f"{before} → {role}")
                         .row("автор", logcard.User(author or 0)))
         return f"Пользователь {tg_id}: роль {role} (было: {before})."
+
+    async def _named_manager(self, tg_arg: str, name: str, author: int) -> str:
+        """`/urole <TGID> manager <имя>` (D-RM-32): the role manager and the code of the manager - the signature of
+        his presses («В работе — Данил»); the presses are not limited by it."""
+        try:
+            tg_id = int(tg_arg)
+        except ValueError:
+            return f"Не выполнено: TGID — число, а не {tg_arg!r}."
+        pool = self.svc.db.pool
+        found = await store.user(pool, tg_id)
+        if found is None:
+            return f"Не выполнено: пользователя {tg_id} нет в базе пользователей."
+        code, error = await self._manager_code(name)
+        if code is None:
+            return error
+        old = await pool.fetchval("SELECT manager_code FROM rm_users WHERE tg_id = $1", tg_id)
+        title = await self._manager_title(code)
+        if found["role"] == MANAGER and old == code:
+            return f"Пользователь {tg_id}: роль manager ({title}) уже установлена."
+        before = found["role"]
+        if before != MANAGER:
+            before = await store.set_user_role(pool, tg_id, MANAGER, author)
+            self.rt().directory.set_user(tg_id, MANAGER)
+        await pool.execute("UPDATE rm_users SET manager_code = $2, updated_at = now() WHERE tg_id = $1", tg_id, code)
+        before_text = f"{before} ({old})" if before == MANAGER and old else str(before)
+        self.svc.notify(logcard.card("RM", "Роль пользователя изменена", logcard.SUCCESS)
+                        .row("кто", logcard.User(tg_id)).row("роль", f"{before_text} → manager ({title})")
+                        .row("автор", logcard.User(author or 0)))
+        return f"Пользователь {tg_id}: роль manager ({title}) (было: {before_text})."
+
+    async def _content(self, tg_arg: str, on: bool, author: int, *, manager: bool = False) -> str:
+        """The mark content (D-BOT-10): `/urole <TGID> manager content` - the role manager (if lower) and the mark;
+        `/urole <TGID> content | -content` - the mark alone."""
+        try:
+            tg_id = int(tg_arg)
+        except ValueError:
+            return f"Не выполнено: TGID — число, а не {tg_arg!r}."
+        pool = self.svc.db.pool
+        found = await store.user(pool, tg_id)
+        if found is None:
+            return f"Не выполнено: пользователя {tg_id} нет в базе пользователей."
+        before = found["role"]
+        changed_role = manager and before not in (MANAGER, "admin", "dev")
+        had = bool(await pool.fetchval("SELECT content FROM rm_users WHERE tg_id = $1", tg_id))
+        if had == on and not changed_role:
+            return f"Пользователь {tg_id}: доступ content {'уже есть' if on else 'не стоит'}."
+        if changed_role:
+            await store.set_user_role(pool, tg_id, MANAGER, author)
+            self.rt().directory.set_user(tg_id, MANAGER)
+        await pool.execute("UPDATE rm_users SET content = $2, updated_at = now(), updated_by = $3 WHERE tg_id = $1",
+                           tg_id, on, author)
+        role = f"{before} → {MANAGER}" if changed_role else str(before)
+        what = "выдан" if on else "снят"
+        self.svc.notify(logcard.card("RM", f"Доступ content {what}", logcard.SUCCESS)
+                        .row("кто", logcard.User(tg_id)).row("роль", role).row("автор", logcard.User(author or 0)))
+        return f"Пользователь {tg_id}: роль {MANAGER if changed_role else before}, доступ content {what}."
 
     async def _bot_mark(self, tg_id: int, on: bool, author: int) -> str:
         """The mark of a bot (D-AS-16): his private messages make no appeals, Autosup does not write to him."""
@@ -445,6 +560,10 @@ class RoleManagerModule(Module):
         except RMIdError as exc:
             return f"Не выполнено: {exc}"
         if name:
+            code, error = await self._manager_code(name)
+            if code is None:
+                return error
+            name = code
             other = await pool.fetchval("SELECT group_tg_id FROM rm_groups WHERE lower(manager_name) = lower($1) "
                                         "AND group_tg_id <> $2", name, group)
             if other is not None:

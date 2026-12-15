@@ -1,0 +1,193 @@
+"""kassa_site: the site of the kassas - the card of /stat of every kassa, live, behind a login (README.md).
+
+  * aiohttp, listens on 127.0.0.1 only; published by `tailscale funnel --bg 8080` (customer, 2026-12-15);
+  * PostgreSQL of Autocash read only (`default_transaction_read_only`), through the contract of orders (D-ARCH-4);
+  * the login: auth.py (5 wrong attempts from one address -> a ban of 3 minutes).
+
+Run (from the project root): python -m autocash.web.kassa_site.server [port]      (default 8080)
+The DSN: $AUTOCASH_PG_DSN, else the line AUTOCASH_PG_DSN= of secrets/AutoCash Secrets/pg.env next to the project.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import sys
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+
+import asyncpg
+from aiohttp import web
+
+from autocash.web.kassa_site.auth import ROOT, Guard, load_guard
+from autocash.web.kassa_site.data import MSK, BoardData
+
+log = logging.getLogger("kassa_site")
+STATIC = Path(__file__).resolve().parent / "static"
+COOKIE = "ks_session"
+FAIL_DELAY_S = 0.5  # a wrong password is answered this much slower
+MAX_BODY = 4096
+MAX_DAYS = 400  # the longest period of one request
+GUARD: web.AppKey[Guard] = web.AppKey("guard", Guard)
+DATA: web.AppKey[Any] = web.AppKey("data", object)
+
+SECURITY_HEADERS = {
+    "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+                               "form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+}
+
+
+def page(name: str) -> str:
+    return (STATIC / name).read_text("utf-8")
+
+
+def who(request: web.Request) -> str:
+    """The client; X-Forwarded-For counts only when the request comes from the local proxy (Tailscale)."""
+    peer = request.remote or ""
+    forwarded = request.headers.get("X-Forwarded-For", "")
+    if peer in ("127.0.0.1", "::1") and forwarded:
+        return forwarded.split(",")[0].strip()
+    return peer
+
+
+def signed_in(request: web.Request) -> bool:
+    return request.app[GUARD].valid(request.cookies.get(COOKIE))
+
+
+def cookie(response: web.StreamResponse, request: web.Request, token: str, max_age: int) -> None:
+    secure = request.headers.get("X-Forwarded-Proto", "").lower() == "https"
+    response.set_cookie(COOKIE, token, max_age=max_age, path="/", httponly=True, samesite="Strict", secure=secure)
+
+
+def login_page(status: int, message: str = "") -> web.Response:
+    text = page("login.html").replace("{message}", f'<p class="error">{message}</p>' if message else "")
+    return web.Response(status=status, text=text, content_type="text/html")
+
+
+@web.middleware
+async def headers(request: web.Request, handler: Any) -> web.StreamResponse:
+    response: web.StreamResponse = await handler(request)
+    for name, value in SECURITY_HEADERS.items():
+        response.headers.setdefault(name, value)
+    return response
+
+
+async def index(request: web.Request) -> web.Response:
+    if signed_in(request):
+        return web.Response(text=page("board.html"), content_type="text/html")
+    return login_page(200)
+
+
+async def style(request: web.Request) -> web.Response:
+    return web.Response(text=page("style.css"), content_type="text/css")
+
+
+async def script(request: web.Request) -> web.Response:
+    if not signed_in(request):
+        return web.Response(status=401)
+    return web.Response(text=page("app.js"), content_type="text/javascript")
+
+
+async def login(request: web.Request) -> web.StreamResponse:
+    guard = request.app[GUARD]
+    client = who(request)
+    left = guard.banned_for(client)
+    if left:
+        return login_page(429, f"Слишком много попыток. Подождите {left} с.")
+    form = await request.post()
+    name = str(form.get("login") or "")[:200]
+    password = str(form.get("password") or "")[:200]
+    token = await asyncio.to_thread(guard.check, client, name, password)  # scrypt off the loop
+    if token is not None:
+        response = web.HTTPSeeOther("/")
+        cookie(response, request, token, 12 * 3600)
+        return response
+    await asyncio.sleep(FAIL_DELAY_S)
+    left = guard.banned_for(client)
+    return login_page(429 if left else 401, f"Слишком много попыток. Подождите {left} с." if left
+                      else "Неверный логин или пароль.")
+
+
+async def logout(request: web.Request) -> web.StreamResponse:
+    request.app[GUARD].logout(request.cookies.get(COOKIE))
+    response = web.HTTPSeeOther("/")
+    cookie(response, request, "", 0)
+    return response
+
+
+def parse_day(text: str | None, default: date) -> date:
+    if not text:
+        return default
+    return date.fromisoformat(text)
+
+
+async def board(request: web.Request) -> web.Response:
+    if not signed_in(request):
+        return web.json_response({"error": "login"}, status=401)
+    data = request.app[DATA]
+    tab = request.query.get("tab", "deposits")
+    today = data.today_date()
+    try:
+        start = parse_day(request.query.get("from"), today)
+        end = parse_day(request.query.get("to"), start)
+    except ValueError:
+        return web.json_response({"error": "Даты — ГГГГ-ММ-ДД"}, status=400)
+    if end < start:
+        start, end = end, start
+    if (end - start).days > MAX_DAYS:
+        return web.json_response({"error": f"Период не длиннее {MAX_DAYS} дней"}, status=400)
+    try:
+        body = await data.withdrawals() if tab == "withdrawals" else await data.deposits(start, end)
+    except (asyncpg.PostgresError, OSError) as exc:
+        log.warning("board: %s", type(exc).__name__)
+        return web.json_response({"error": "База недоступна, повторю позже"}, status=503)
+    body["updated"] = datetime.now(MSK).strftime("%H:%M:%S")
+    body["from"], body["to"], body["today"] = start.isoformat(), end.isoformat(), today.isoformat()
+    return web.json_response(body)
+
+
+def make_app(guard: Guard, data: Any) -> web.Application:
+    app = web.Application(middlewares=[headers], client_max_size=MAX_BODY)
+    app[GUARD] = guard
+    app[DATA] = data
+    app.router.add_get("/", index)
+    app.router.add_get("/style.css", style)
+    app.router.add_get("/app.js", script)
+    app.router.add_post("/login", login)
+    app.router.add_post("/logout", logout)
+    app.router.add_get("/api/board", board)
+    return app
+
+
+def dsn() -> str:
+    value = os.environ.get("AUTOCASH_PG_DSN")
+    if value:
+        return value
+    path = ROOT.parent / "secrets" / "AutoCash Secrets" / "pg.env"
+    for line in path.read_text("utf-8-sig").splitlines():
+        if line.startswith("AUTOCASH_PG_DSN="):
+            return line.split("=", 1)[1].strip()
+    raise RuntimeError("AUTOCASH_PG_DSN is not set and not in pg.env")  # the value is never printed
+
+
+async def read_only(con: asyncpg.Connection) -> None:
+    await con.execute("SET default_transaction_read_only = on")
+
+
+async def main(port: int) -> None:
+    pool = await asyncpg.create_pool(dsn(), min_size=1, max_size=3, init=read_only, command_timeout=60)
+    runner = web.AppRunner(make_app(load_guard(), BoardData(pool)), access_log=log)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", port).start()
+    print(f"kassa_site: http://127.0.0.1:{port}  (Ctrl+C - stop)", flush=True)
+    await asyncio.Event().wait()
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    asyncio.run(main(int(sys.argv[1]) if len(sys.argv) > 1 else 8080))

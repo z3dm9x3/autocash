@@ -25,7 +25,9 @@ T = BotTexts()
 
 
 def bot_sent(fake: FakeTelegram, chat_id: int) -> list[tuple[str, int]]:
-    return [(text, msg_id) for account, chat, text, msg_id in fake.sent if account == BOT and chat == chat_id]
+    """What the bot wrote in the chat, without the message that takes away the keyboard of the old bot (D-BOT-9)."""
+    return [(text, msg_id) for account, chat, text, msg_id in fake.sent
+            if account == BOT and chat == chat_id and text != BotTexts().keyboard_cleared]
 
 
 async def bot_app(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any], tmp_path: Any,
