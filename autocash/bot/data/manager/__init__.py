@@ -25,10 +25,12 @@ from datetime import UTC, datetime
 from typing import Any
 
 from autocash.bot import BOT_content as content
+from autocash.bot import BOT_informator as informator
 from autocash.bot import BOT_users as users
 from autocash.bot.BOT_router import BotMessage, is_start, stub
 from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.modules.combinator.CBC import CBC_contract as C
+from autocash.modules.informator import IF_contract as IF
 
 PRESS = "ct:"
 STEPS = ("pic", "text", "link", "freq", "day", "time", "confirm")
@@ -39,6 +41,14 @@ def _b(text: str, data: str) -> dict[str, str]:
 
 
 async def handle(msg: BotMessage) -> None:
+    if users.above_manager(msg.user):  # «ℹ️ Informator ℹ️» of admin / dev (D-IF-1)
+        if msg.data is not None and msg.data.startswith(informator.PRESS):
+            await informator.press(msg, msg.data)
+            return
+        if msg.data is None and not is_start(msg.text) and await informator.typed(msg):
+            return
+        if (msg.data is None and is_start(msg.text)) or (msg.data is not None and msg.data.startswith(PRESS)):
+            await IF.store.drop(msg.pool, msg.user.tg_id)  # Content takes over: no draft of IF is left to catch text
     if not users.can_content(msg.user):
         if msg.data is None:
             await msg.send(stub(msg))
@@ -62,7 +72,10 @@ async def handle(msg: BotMessage) -> None:
 # ---- the menus -----------------------------------------------------------------------------------------------------
 async def main_menu(msg: BotMessage, edit: int | None = None) -> None:
     t = msg.cfg.content.texts
-    await msg.send(t.manager_menu, markup={"inline": [[_b(t.button, "c")]]}, edit=edit, rule="bot.manager.menu")
+    rows = [[_b(t.button, "c")]]
+    if users.above_manager(msg.user):
+        rows.append(informator.button())
+    await msg.send(t.manager_menu, markup={"inline": rows}, edit=edit, rule="bot.manager.menu")
 
 
 async def content_menu(msg: BotMessage, fresh: bool = False) -> None:

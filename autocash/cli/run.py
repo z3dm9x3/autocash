@@ -45,6 +45,7 @@ from autocash.modules.deposits.module import DepositsModule
 from autocash.modules.drop.DRP_module import DropModule
 from autocash.modules.focus.FC_module import FocusModule
 from autocash.modules.index.IX_module import IndexModule
+from autocash.modules.informator.IF_module import InformatorModule
 from autocash.modules.orders.orders_module import OrdersModule
 from autocash.modules.players.players_module import PlayersModule
 from autocash.modules.quickcast2.QK2_module import QuickCast2Module
@@ -69,7 +70,7 @@ AVAILABLE: dict[str, type[Module]] = {"role_manager": RoleManagerModule,
                                       "index": IndexModule, "cashcard": CashcardModule, "away": AwayModule,
                                       "endwork": EndworkModule, "autosup_1_0": Autosup10Module,
                                       "bot": BotModule, "drop": DropModule,
-                                      "check_reader": CheckReaderModule,
+                                      "check_reader": CheckReaderModule, "informator": InformatorModule,
                                       "temp": TempModule}  # TEMP: delete with the module
 
 

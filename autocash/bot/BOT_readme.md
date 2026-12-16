@@ -16,6 +16,7 @@
 | `BOT_card.py` | карточка обращения в формате AS1 (logcard), текст игрока последним полем; отправка и правка |
 | `BOT_tasks.py` | задачи кассиров (D-BOT-8): касса кассира, группа задач менеджера, карточка, нажатия |
 | `BOT_board.py` | табло группы задач (как у sup) |
+| `BOT_informator.py` | «ℹ️ Informator ℹ️» admin / dev (D-IF-1): диалог рассылки группам и игрокам; движок — модуль `informator` (IF) |
 | `BOT_content.py` | «⭐ Content» (D-BOT-10): сырой текст сообщений боту (`bot_inbox`), закреплённый список рассылок, «N отмена» |
 | `BOT_users.py` | роль из Role Manager, вид бота (`bot_views`); метка scamer и MelID игрока (RM, players) |
 | `BOT_config.py` | конфиг (`modules.bot.config`): меню, тексты, `.env` |

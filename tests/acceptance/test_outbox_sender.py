@@ -98,3 +98,19 @@ async def test_buttons_of_an_account_or_in_a_dialog_unbound_are_refused() -> Non
                   OutboundDraft(chat_id=GROUP, text="x", rule="x", sender="robot")):
         with pytest.raises(ValueError):
             await insert_outbound(None, draft, parent_trace_id=None, module="t", ttl_s=1, config_version="")  # type: ignore[arg-type]
+
+
+async def test_a_pin_without_admin_right_does_not_take_the_right_to_write(
+        app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any]) -> None:
+    """D-OBX-18: CHAT_ADMIN_REQUIRED of a pin is not a ban on writing: the bot stays a sender of the chat."""
+    from autocash.core.telegram.api import TelegramError
+
+    app, create = await _app(app_factory, fake, config)
+    fake.fail_next(BOT, TelegramError("CHAT_ADMIN_REQUIRED"), times=3, method="pin")
+    await create(OutboundDraft(chat_id=GROUP, text="табло", rule="board", markup=BUTTONS, dedup_key="t:b1"), "test")
+    row = await _done(app, "t:b1")
+    msg = row["delivered_msg_id"]
+    await create(OutboundDraft(chat_id=GROUP, text="", rule="pin", action="pin", pin_msg_id=msg, via_account=BOT,
+                               dedup_key="t:pin"), "test")
+    await _done(app, "t:pin")
+    assert app.pool.membership.members(GROUP)[BOT] is True  # the pin did not take the right to write

@@ -48,6 +48,7 @@ PlayerID (D-RM-21); **бот** — `rm_users.is_bot` (`/urole <TGID> bot`), ег
 | `ts` | full | тикеты выводов | ticket_system | посты тикетов; ответы с TicketID — пруфы |
 | `sup` | full | рабочая группа Cashcard | cashcard | пересланная заявка → карточка для кассы; табло 07–24 |
 | `failcheck` | full | сбойные чеки | cashcard | как sup |
+| `info` | full | группа Informator: текст рассылки игрокам и команды `/send_to_user <TGID>` ответом; ответы платформы читаются для отчёта | informator | D-IF-1 |
 | `asdebug` | full | заявки debug-режима Autosup 1.0 | autosup_1_0 | читается без шаблона (D-AS-30) |
 | `command` | presence | командная группа | все | работают **все команды всех модулей**; права пользователя по-прежнему нужны (D-RM-24) |
 | `index` | presence | карточки `u`/`p`/`g` | index | только manager+; групп может быть несколько |

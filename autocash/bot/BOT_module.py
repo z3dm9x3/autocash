@@ -39,6 +39,9 @@ class BotModule(Module):
     express_path: ClassVar[bool] = True  # the raw text of a message to the bot: a mailing of Content (D-BOT-10)
     config_model: ClassVar[type[BaseModel] | None] = BotConfig
     migrations: ClassVar[Path | None] = Path(__file__).parent / "BOT_migrations"
+    # The draft of «ℹ️ Informator ℹ️» (D-IF-1) lives in the tables of IF: they exist even when IF is not connected.
+    migrate_after: ClassVar[dict[str, Path]] = {
+        "informator": Path(__file__).parents[1] / "modules" / "informator" / "IF_migrations"}
     periodic_s: ClassVar[float | None] = 15.0  # the boards of the task groups (D-BOT-8)
 
     def __init__(self) -> None:

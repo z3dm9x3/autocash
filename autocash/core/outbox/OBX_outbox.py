@@ -1223,7 +1223,10 @@ class Outbox:
         account = acc.account_id
         attempt = (task.id, account, "error", code)
         task.pinned = None  # Telegram answered: the message was not delivered by this attempt
-        changed = self._pool.apply_error(acc, code, task.chat_id)  # FT-10.5: the pool learns first
+        # FT-10.5: the pool learns first. CHAT_ADMIN_REQUIRED of a pin / delete / invite is a missing admin right, not a
+        # ban on writing: the account stays a sender of the chat (D-OBX-18).
+        admin_only = code == "CHAT_ADMIN_REQUIRED" and task.action not in ("send", "edit", "forward")
+        changed = self._pool.apply_error(acc, code, None if admin_only else task.chat_id)
         if code in BLOCKED:
             await self._finish(task, "sending", Status.NOT_DELIVERED, Reason.USER_IS_BLOCKED, attempt=attempt)
         elif code in WRITE_FORBIDDEN and (task.chat_id > 0 or not self._senders(task.chat_id)):

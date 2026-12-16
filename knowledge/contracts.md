@@ -55,6 +55,7 @@ Definition of Done (AGENTS.md, правило 7); сторож сам наход
 | players | `players_contract.py` | `add_link`, `note_name`, `idents`, `resolve`, `heal` | orders, AS 1.0 |
 | role_manager | `RM_contract.py` | `bare`, `SERVICE_USERS` | AS 1.0, AW, бот |
 | combinator/CBC | `CBC_contract.py` (в папке подмодуля; сторож понимает контракт подмодуля) | `targets`, `target`, `compose`, `create`, `cancel`, `content_runs`, `pics`, `pic_card`, `texts`, `text`, `links`, `link`, `add_text`, `add_pic`, `add_link`, `add_source`, `address_of` (Content, D-BOT-10) | бот |
+| informator | `IF_contract.py` | `store` (черновик, группы, `create`), `players` (разбор списка игроков), `text`, `Group` | бот (`BOT_informator.py`) |
 | quickkast | `QK_contract.py` | `Catalog`, `Resolved`, `shared` | QK2 |
 | pdf_reader | `PDFR_contract.py` | `to_text`, `to_document`, `PdfDocument`, `PdfError` | AS 1.0, Check Reader |
 | cashcard | `CK_contract.py` | `units`, `duration`, `link`, `slot_now`, `working` | бот (табло задач) |

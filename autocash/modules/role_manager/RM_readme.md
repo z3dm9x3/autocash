@@ -217,3 +217,4 @@
 (рассылки CB Content). `/urole <TGID> content` / `-content` — поставить / снять только метку. `/urole <TGID>`
 показывает «доступ content». admin и dev видят Content без метки. Запись в `logs`: «[RM] Доступ content выдан / снят».
 Миграция `031_rm_content.sql` (колонка и пересоздание `rm_v_users`).
+Миграция `032_rm_info_role.sql`: роль группы `info` (policy full) — группа Informator (D-IF-1).
