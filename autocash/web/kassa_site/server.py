@@ -34,7 +34,8 @@ GUARD: web.AppKey[Guard] = web.AppKey("guard", Guard)
 DATA: web.AppKey[Any] = web.AppKey("data", object)
 
 SECURITY_HEADERS = {
-    "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+    "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; "
+                               "connect-src 'self'; "
                                "form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
@@ -87,10 +88,19 @@ async def style(request: web.Request) -> web.Response:
     return web.Response(text=page("style.css"), content_type="text/css")
 
 
-async def script(request: web.Request) -> web.Response:
-    if not signed_in(request):
-        return web.Response(status=401)
-    return web.Response(text=page("app.js"), content_type="text/javascript")
+async def font(request: web.Request) -> web.Response:
+    """The blackletter of the big number (KaTeX_Fraktur Bold, MIT: static/fraktur-LICENSE.txt); public like the CSS."""
+    return web.Response(body=(STATIC / "fraktur-bold.woff2").read_bytes(), content_type="font/woff2",
+                        headers={"Cache-Control": "public, max-age=86400"})
+
+
+def script_of(name: str) -> Any:
+    async def handler(request: web.Request) -> web.Response:
+        if not signed_in(request):
+            return web.Response(status=401)
+        return web.Response(text=page(name), content_type="text/javascript")
+
+    return handler
 
 
 async def login(request: web.Request) -> web.StreamResponse:
@@ -142,7 +152,7 @@ async def board(request: web.Request) -> web.Response:
     if (end - start).days > MAX_DAYS:
         return web.json_response({"error": f"Период не длиннее {MAX_DAYS} дней"}, status=400)
     try:
-        body = await data.withdrawals() if tab == "withdrawals" else await data.deposits(start, end)
+        body = await (data.withdrawals(start, end) if tab == "withdrawals" else data.deposits(start, end))
     except (asyncpg.PostgresError, OSError) as exc:
         log.warning("board: %s", type(exc).__name__)
         return web.json_response({"error": "База недоступна, повторю позже"}, status=503)
@@ -157,7 +167,9 @@ def make_app(guard: Guard, data: Any) -> web.Application:
     app[DATA] = data
     app.router.add_get("/", index)
     app.router.add_get("/style.css", style)
-    app.router.add_get("/app.js", script)
+    app.router.add_get("/fraktur.woff2", font)
+    app.router.add_get("/app.js", script_of("app.js"))
+    app.router.add_get("/odometer.js", script_of("odometer.js"))
     app.router.add_post("/login", login)
     app.router.add_post("/logout", logout)
     app.router.add_get("/api/board", board)

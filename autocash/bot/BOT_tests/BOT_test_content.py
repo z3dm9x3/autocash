@@ -18,6 +18,7 @@ from autocash.bot.BOT_module import BotModule
 from autocash.core.app import App
 from autocash.core.config.loader import bare_group_id
 from autocash.modules.combinator.CBC import CBC_contract as C
+from autocash.modules.combinator.CBC import CBC_sources as S
 from autocash.modules.combinator.CBC.CBC_module import CBContentModule
 from autocash.modules.role_manager.RM_module import RoleManagerModule
 from tests.conftest import ACCOUNT, AppFactory
@@ -31,6 +32,7 @@ PLAIN = 9303  # a manager without the mark
 GROUP = -1001000000931  # cbc
 DB = -1001000000932  # cbcdb
 PROMO5 = -1005865745040  # TESTCASH Promo #5 (the seed of cbc.content_targets)
+PROMO7 = -1005870000001  # a channel of the pool that is not an address of Content yet
 T = ContentTexts()
 TZ = ZoneInfo("Europe/Moscow")
 
@@ -61,6 +63,8 @@ async def content_app(app_factory: AppFactory, fake: FakeTelegram, config: dict[
     fake.add_chat(GROUP, "supergroup", "CBC work", members=(ACCOUNT, BOT))
     fake.add_chat(DB, "supergroup", "CBC DB", members=(ACCOUNT, BOT))
     fake.add_chat(PROMO5, "channel", "Promo 5", members=(ACCOUNT, BOT))
+    fake.add_chat(PROMO7, "channel", "Promo 7", members=(ACCOUNT, BOT))
+    fake.usernames["promo_bot_x"] = 9310
     app = await started(app_factory(cfg=config, accounts=(ACCOUNT, BOT), modules=[
         RoleManagerModule(), CBContentModule(), BotModule()]))
     app.store.directory.set_group(bare_group_id(GROUP), "cbc")
@@ -96,7 +100,7 @@ async def test_channel_mailing_with_picture(app_factory: AppFactory, fake: FakeT
     assert buttons(fake, MANAGER, menu) == ["ct:c"]
     await press(fake, menu, "c")
     await answer(fake, T.menu, 0)
-    assert buttons(fake, MANAGER, menu) == ["ct:n", "ct:l", "ct:mm"]
+    assert buttons(fake, MANAGER, menu) == ["ct:n", "ct:l", "ct:s", "ct:mm"]
     await press(fake, menu, "n")
     await answer(fake, T.ask_target, 0)
     assert buttons(fake, MANAGER, menu) == ["ct:t:rucash_bot", "ct:t:promo4", "ct:t:promo5", "ct:c"]
@@ -219,10 +223,8 @@ async def test_picture_text_link_of_cbc(app_factory: AppFactory, fake: FakeTeleg
     await pool.execute("INSERT INTO cbc.texts (id, plain, entities, links, chat_id, src_msg, author, how) VALUES "
                        "(3, 'Бонус тут', $1::jsonb, 1, $2, 1, $3, 'command')",
                        '[{"_": "MessageEntityTextUrl", "offset": 6, "length": 3, "url": "nullink"}]', GROUP, MANAGER)
-    await pool.execute("INSERT INTO cbc.runs (trace_id, kind, chat_id, cmd_msg_id, cmd_account_id, author, command, "
-                       "state, link) VALUES (gen_random_uuid(), 'post', $1, 1, $2, $3, '', 'done', "
-                       "'https://t.me/mbkassarucash/510')", GROUP, ACCOUNT, MANAGER)
-    link_run = await pool.fetchval("SELECT max(id) FROM cbc.runs")
+    link_id = await pool.fetchval("INSERT INTO cbc.links (url, author) VALUES ('https://t.me/mbkassarucash/510', $1) "
+                                  "RETURNING id", MANAGER)
 
     fake.post(MANAGER, MANAGER, "/start")
     menu = await answer(fake, T.manager_menu, 0)
@@ -237,8 +239,8 @@ async def test_picture_text_link_of_cbc(app_factory: AppFactory, fake: FakeTeleg
     assert buttons(fake, MANAGER, text_msg) == ["ct:tx:3", "ct:x"]
     await press(fake, text_msg, "tx:3")
     link_msg = await answer(fake, T.ask_link, n)
-    assert buttons(fake, MANAGER, link_msg) == ["ct:dl", f"ct:ln:{link_run}", "ct:x"]
-    await press(fake, link_msg, f"ln:{link_run}")
+    assert buttons(fake, MANAGER, link_msg) == ["ct:dl", f"ct:ln:{link_id}", "ct:x"]
+    await press(fake, link_msg, f"ln:{link_id}")
     freq = await answer(fake, T.ask_freq, n)
     await press(fake, freq, "f:mid")
     preview = await answer(fake, "Бонус тут", n)
@@ -248,11 +250,107 @@ async def test_picture_text_link_of_cbc(app_factory: AppFactory, fake: FakeTeleg
     assert shown.entities == [{"_": "MessageEntityTextUrl", "offset": 6, "length": 3,
                                "url": "https://t.me/mbkassarucash/510"}]
     await press(fake, preview, "ok")
-    await answer(fake, f"{T.approved}\n№{link_run + 1}", n)
+    await answer(fake, f"{T.approved}\n№1", n)
     run = await pool.fetchrow("SELECT * FROM cbc.runs WHERE how = 'content'")
     assert (run["pic_id"], run["link"], run["button_url"]) == (
         7, "https://t.me/mbkassarucash/510", "https://t.me/mbkassarucash/510")
     assert await pool.fetchval("SELECT run_id FROM cbc.pics WHERE id = 7") is None  # the picture of CBC stays its
+
+
+async def test_add_source(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any],
+                          tmp_path: Any) -> None:
+    """«➕ Добавить источник» (customer 2026-12-16): a text, a picture, a link go to CB Content with a card in cbcdb;
+    an address is registered as typed (⚠️, cannot be chosen), found - it is named and its card is edited."""
+    app = await content_app(app_factory, fake, config, tmp_path)
+    pool = app.db.pool
+    fake.post(MANAGER, MANAGER, "/start")
+    menu = await answer(fake, T.manager_menu, 0)
+    await press(fake, menu, "c")
+    await answer(fake, T.menu, 0)
+    assert buttons(fake, MANAGER, menu) == ["ct:n", "ct:l", "ct:s", "ct:mm"]
+
+    async def add(menu_id: int, expect: str, text: str = "", **kw: Any) -> int:
+        await press(fake, menu_id, "s")
+        await wait_for(lambda: pool.fetchval("SELECT step = 'source' FROM bot_content_drafts WHERE tg_id = $1",
+                                             MANAGER), what="the source step")
+        n = len(bot_sent(fake, MANAGER))
+        fake.post(MANAGER, MANAGER, text, **kw)
+        await answer(fake, expect, n)
+        return await answer(fake, T.menu, n)
+
+    menu = await add(menu, T.added_text, "Играй и Участвовать!")
+    text_row = await pool.fetchrow("SELECT * FROM cbc.texts WHERE how = 'content'")
+    assert (text_row["author"], text_row["links"], text_row["words"]) == (MANAGER, 0, 1)  # as /cbc addtext keeps it
+    menu = await add(menu, T.added_link, "https://t.me/test_link/5")
+    menu = await add(menu, T.link_exists, "t.me/test_link/5")
+    assert await pool.fetchval("SELECT count(*) FROM cbc.links WHERE url = 'https://t.me/test_link/5'") == 1
+    menu = await add(menu, T.added_pic, media_type="photo")
+    pic = await pool.fetchrow("SELECT * FROM cbc.pics WHERE how = 'content'")
+    assert (pic["author"], pic["src_account"], pic["run_id"]) == (MANAGER, BOT, None)
+    # each has its card in cbcdb
+    for table, row in (("texts", text_row), ("pics", pic)):
+        await wait_for(lambda t=table, r=row: pool.fetchval(f"SELECT card_msg FROM cbc.{t} WHERE id = $1", r["id"]),
+                       what=f"the card of {table}", timeout=40)
+    await wait_for(lambda: pool.fetchval("SELECT card_msg FROM cbc.links WHERE url = 'https://t.me/test_link/5'"),
+                   what="the card of the link", timeout=40)
+
+    # addresses: one that is there already, a bot, a channel of the pool, one the pool does not know
+    menu = await add(menu, T.source_exists.format(title="RUCASH Bot"), "@mbkassa_rucash_bot")
+    menu = await add(menu, T.source_exists.format(title="RUCASH Promo #4"), "5881300389")  # the number without -100
+    menu = await add(menu, T.added_bot, "@promo_bot_x")
+    bot_row = await pool.fetchrow("SELECT * FROM cbc.content_targets WHERE raw = '@promo_bot_x'")
+    assert (bot_row["status"], bot_row["kind"], bot_row["tg_id"], bot_row["title"]) == (
+        "ok", "bot", 9310, "@promo_bot_x (9310)")
+    menu = await add(menu, T.added_channel, "587 0000 001")
+    channel_row = await pool.fetchrow("SELECT * FROM cbc.content_targets WHERE raw = '5870000001'")
+    assert (channel_row["status"], channel_row["what"], channel_row["chat_ref"], channel_row["title"]) == (
+        "ok", "канал", str(PROMO7), f"Promo 7 ({PROMO7})")
+    menu = await add(menu, T.source_check, "5870000999")
+    wait_row = await pool.fetchrow("SELECT * FROM cbc.content_targets WHERE raw = '5870000999'")
+    assert (wait_row["status"], wait_row["title"]) == ("check", "⚠️ 5870000999")
+    menu = await add(menu, T.source_check, "@no_such_place")
+
+    # the card of the address: «⚠️ … на проверке» in cbcdb, edited when the address is found
+    def card_texts() -> list[str]:
+        return [m.text for m in fake.chats[DB].messages if m.text.startswith(("⚠️ Источник", "✅ Источник"))]
+
+    await wait_for(lambda: card_texts() and "⚠️ Источник на проверке\n5870000999" in card_texts(),
+                   what="the card of the address", timeout=40)
+
+    # it is in the list of addresses, with ⚠️, and cannot be chosen while it is looked for
+    await press(fake, menu, "n")
+    await answer(fake, T.ask_target, 0)
+    assert f"ct:t:{wait_row['code']}" in buttons(fake, MANAGER, menu)
+    markup = fake.markups[(BOT, MANAGER, menu)]["inline"]
+    assert "⚠️ 5870000999" in [b["text"] for row in markup for b in row]
+    n = len(bot_sent(fake, MANAGER))
+    await press(fake, menu, f"t:{wait_row['code']}")
+    await answer(fake, T.pending_pick, n)
+
+    # the pool sees it (a supergroup): the next look finds it, names it, edits the card
+    await pool.execute("INSERT INTO sources (chat_id, kind, title, roles, policy, known) VALUES "
+                       "(-1005870000999, 'supergroup', 'Late group', ARRAY['other'], 'presence', true)")
+    await pool.execute("UPDATE cbc.content_targets SET created_at = now() - interval '1 minute' WHERE code = $1",
+                       wait_row["code"])
+    await wait_for(lambda: pool.fetchval("SELECT status = 'ok' FROM cbc.content_targets WHERE code = $1",
+                                         wait_row["code"]), what="the address found", timeout=60)
+    row = await pool.fetchrow("SELECT * FROM cbc.content_targets WHERE code = $1", wait_row["code"])
+    assert (row["what"], row["tg_id"], row["title"]) == ("группа", -1005870000999, "Late group (-1005870000999)")
+    await wait_for(lambda: any(a == ACCOUNT and t == "✅ Источник: Late group (-1005870000999)\nТип: группа"
+                               for a, c, _, t in fake.edits if c == DB), what="the card edited", timeout=60)
+
+
+def test_source_of_and_addresses() -> None:
+    assert content.source_of("", "photo") == ("pic", None)
+    assert content.source_of("587 000 1", None) == ("address", "5870001")
+    assert content.source_of("-1005881300389", None) == ("address", "-1005881300389")
+    assert content.source_of("@some_bot", None) == ("address", "@some_bot")
+    assert content.source_of("https://t.me/x/1", None) == ("link", "https://t.me/x/1")
+    assert content.source_of("t.me/x", None) == ("link", "https://t.me/x")
+    assert content.source_of("-", None) == ("text", None)  # not a link, not an address: it is a text
+    assert content.source_of("Привет 123", None) == ("text", None)
+    assert S.candidates(5881300389) == [5881300389, -1005881300389, -5881300389]
+    assert S.candidates(-1005881300389) == [-1005881300389]
 
 
 def test_compose_and_answers() -> None:

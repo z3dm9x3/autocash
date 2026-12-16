@@ -180,6 +180,30 @@ function card(row) {
   return el;
 }
 
+// The big number is a drum counter. It spins up when the real balance (deposits - withdrawals) passes the highest
+// number shown for this period; a withdrawal does not spin it: it holds until the deposits make up for it
+// (customer, 2026-12-15: it was 10k, a withdrawal of 5k and a deposit of 2k came - the number stays until the deposits
+// have given the 5k back and go on). A new period (or the first answer) sets the real number.
+const odo = Odometer.create($("balance-num"));
+const hold = {key: null, shown: null};
+
+function showBalance(b) {
+  if (!b) return;
+  const net = Math.round(b.net);
+  const todo = Odometer.holdNext(hold, `${iso(state.from)}|${iso(state.to)}`, net);
+  if (todo.set) odo.set(Math.abs(net), {spin: todo.spin, minus: net < 0});
+  const held = net < hold.shown;
+  $("balance-num").classList.toggle("minus", hold.shown < 0);
+  const note = $("balance-hold");
+  note.hidden = !held;
+  if (held) note.textContent = `Удерживается: выводы ещё не отыграны · фактически ${money(net)} ₽ (до пика ${money(hold.shown - net)} ₽)`;
+  $("balance-label").textContent = `Депозиты − Выводы · ${$("period").textContent}`;
+  const parts = $("balance-parts");
+  const dep = Object.assign(document.createElement("b"), {textContent: `${money(b.deposits)} ₽`});
+  const out = Object.assign(document.createElement("b"), {textContent: `${money(b.withdrawals)} ₽`});
+  parts.replaceChildren("Депозиты ", dep, "  −  Выводы ", out, ` (${b.withdrawals_count.toLocaleString("ru-RU")} выплат)`);
+}
+
 function render(rows) {
   // FLIP: remember where every card was, put the cards in their new places, then glide them there.
   const before = new Map();
@@ -220,6 +244,7 @@ async function refresh() {
       showPeriod();
     }
     render(data.rows);
+    showBalance(data.balance);
     $("updated").textContent = data.updated;
   } catch (e) {
     $("error").textContent = "Нет связи с сервером";

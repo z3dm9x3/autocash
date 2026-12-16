@@ -1,6 +1,8 @@
 """orders: the Google sheet of the kassas (D-ORDERS-21) - read every `sheet_every_min` minutes as CSV.
 
-The sheet is open by its link: the CSV export of one tab (`sheet_tab`, «Лист2» - all the kassas) is read without a key.
+The sheet is open by its link: the CSV export of one tab (`sheet_tab`, «Все кассы» - all the kassas)
+is read without a key;
+a tab name that is not there gives the first tab without an error (D-ORDERS-26).
 Its rows replace `orders_cassa_sheet`; the manager of a row goes to `orders_cassa.manager` of the kassa with the same
 name. The bot takes the kassa and the manager of a cashier from it by his TGID (D-BOT-8). A failed read keeps the last
 rows and goes to the journal `errors`.
@@ -100,7 +102,7 @@ async def sync(svc: Services, sheet_id: str, tab: str, timeout_s: float = 30.0) 
         raise ValueError("таблица касс пуста")
     pool = svc.db.pool
     async with pool.acquire() as conn, conn.transaction():
-        await conn.execute("DELETE FROM orders_cassa_sheet WHERE tab = $1", tab)
+        await conn.execute("DELETE FROM orders_cassa_sheet")  # one tab is read: a renamed one goes too
         await conn.executemany(
             "INSERT INTO orders_cassa_sheet (row_no, tab, structure, epos, name, manager, city, cashier_tg, cassa_id) "
             "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, "

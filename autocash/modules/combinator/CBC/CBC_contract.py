@@ -11,6 +11,10 @@ cbcdb from the dialog of the bot (`_cards`), «N отмена» in the bot asks 
     pics(pool, n) / pic_card(pool, id)       the pictures of CBC to choose from; the card of one (for a preview)
     texts(pool, n) / text(pool, id)          the texts of CBC to choose from; one with its formatting
     links(pool, n) / link(pool, run_id)      the links of the mailings of CBC (the newest, no repeats); one of them
+    add_text / add_pic / add_link            «Добавить источник»: a text, a picture, a link of CB Content
+                                             (each gets a card in cbcdb)
+    add_source(pool, svc, ...)               a new address of Content: registered as typed, looked for (10 s here, then
+                                             by CBC); it can be chosen once it is found (`Target.ready`)
     create(pool, ...)                        the run (and the picture); its number and first moment
     cancel(pool, run_id, author)             «N отмена»: CBC takes the run off at its next tick
     content_runs(pool)                       the mailings of Content not finished: the list of the bot
@@ -18,6 +22,7 @@ cbcdb from the dialog of the bot (`_cards`), «N отмена» in the bot asks 
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import uuid
@@ -27,6 +32,7 @@ from typing import Any
 
 import asyncpg
 
+from autocash.modules.combinator.CBC import CBC_sources as S
 from autocash.modules.combinator.CBC.CBC_text import (
     DAILY,
     NULLINK,
@@ -39,6 +45,7 @@ from autocash.modules.combinator.CBC.CBC_text import (
     fill,
     first_line,
     first_moment,
+    prepare_text,
     units,
 )
 
@@ -56,6 +63,7 @@ class Target:
     kind: str  # bot | channel
     chat_ref: str
     link: str | None
+    ready: bool = True  # False: an address added in the bot that is not found yet (⚠️), it cannot be chosen
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,7 +103,12 @@ class Created:
 
 
 def _target(row: Any) -> Target:
-    return Target(row["code"], row["title"], row["kind"], row["chat_ref"], row["link"])
+    return Target(row["code"], row["title"], row["kind"], row["chat_ref"], row["link"], row["status"] == "ok")
+
+
+def address_of(text: str) -> str | None:
+    """«Добавить источник»: «@name» or digits and spaces (a TGID) is an address of Content, else None."""
+    return S.address_of(text)
 
 
 async def targets(pool: Any) -> list[Target]:
@@ -165,16 +178,87 @@ async def text(pool: Any, text_id: int) -> tuple[str, Entities] | None:
 
 
 async def links(pool: Any, n: int) -> list[Item]:
-    """The links of the mailings of CBC, the newest first, each once."""
-    rows = await pool.fetch(
-        "SELECT max(id) AS id, link FROM cbc.runs WHERE link IS NOT NULL AND link <> '' GROUP BY link "
-        "ORDER BY max(id) DESC LIMIT $1", n)
-    return [Item(int(r["id"]), r["link"]) for r in rows]
+    """The links of CB Content (`cbc.links`: those of the mailings before, those added in the bot), the newest first."""
+    rows = await pool.fetch("SELECT id, url FROM cbc.links ORDER BY created_at DESC, id DESC LIMIT $1", n)
+    return [Item(int(r["id"]), r["url"]) for r in rows]
 
 
-async def link(pool: Any, run_id: int) -> str | None:
-    value = await pool.fetchval("SELECT link FROM cbc.runs WHERE id = $1", run_id)
+async def link(pool: Any, link_id: int) -> str | None:
+    value = await pool.fetchval("SELECT url FROM cbc.links WHERE id = $1", link_id)
     return str(value) if value else None
+
+
+# ---- «Добавить источник» -------------------------------------------------------------------------------------------
+async def add_text(pool: Any, *, author: int, plain: str, entities: Entities, chat: int, msg: int) -> int | None:
+    """A text of CB Content as /cbc addtext keeps it (the links are `nullink`, &a part& a link, УЧАСТВОВАТЬ a link
+    when there is none); None - there is no text. Its card in cbcdb is made by CBC."""
+    prepared = prepare_text(plain, entities)
+    if prepared is None:
+        return None
+    new_plain, new_entities, links_count, words = prepared
+    for attempt in range(5):
+        try:
+            return int(await pool.fetchval(
+                "INSERT INTO cbc.texts (id, plain, entities, links, words, chat_id, src_msg, author, how) "
+                f"SELECT {_free('cbc.texts')}, $1, $2::jsonb, $3, $4, $5, $6, $7, $8 RETURNING id",
+                new_plain, json.dumps(new_entities, ensure_ascii=False), links_count, words, chat, msg, author, HOW))
+        except asyncpg.UniqueViolationError:
+            if attempt == 4:
+                raise
+    raise AssertionError("unreachable")
+
+
+async def add_pic(pool: Any, *, author: int, bot_id: int, chat: int, msg: int, media_type: str) -> int:
+    """A picture of CB Content from the dialog of the bot: its card in cbcdb is read there by CBC."""
+    for attempt in range(5):
+        try:
+            return int(await pool.fetchval(
+                "INSERT INTO cbc.pics (id, media_type, chat_id, src_msg, author, how, src_account) "
+                f"SELECT {_free('cbc.pics')}, $1, $2, $3, $4, $5, $6 RETURNING id",
+                media_type or "photo", chat, msg, author, HOW, bot_id))
+        except asyncpg.UniqueViolationError:
+            if attempt == 4:
+                raise
+    raise AssertionError("unreachable")
+
+
+async def add_link(pool: Any, *, author: int, url: str) -> tuple[int, bool]:
+    """A link of CB Content: (its number, True if it is new)."""
+    row = await pool.fetchrow("INSERT INTO cbc.links (url, author, how) VALUES ($1, $2, $3) "
+                              "ON CONFLICT (url) DO NOTHING RETURNING id", url, author, HOW)
+    if row is not None:
+        return int(row["id"]), True
+    return int(await pool.fetchval("SELECT id FROM cbc.links WHERE url = $1", url)), False
+
+
+@dataclass(frozen=True, slots=True)
+class Added:
+    state: str  # found | check | exists
+    what: str  # бот | канал | группа (found, exists); '' while it is looked for
+    title: str
+    code: str
+    ready: bool
+
+
+async def add_source(pool: Any, svc: Any, *, author: int, raw: str, wait_s: float = S.FIRST_LOOK_S) -> Added:
+    """A new address of Content (`raw`: «@name» or the digits of a TGID, see `CBC_sources.address_of`). Registered as
+    typed; looked for `wait_s` seconds (the base, then the accounts of the pool); not found - it stays «⚠️» and CBC
+    goes on looking."""
+    reg = await S.register(pool, author, raw)
+    if reg.exists:
+        return Added("exists", reg.what or "", reg.title, reg.code, reg.ready)
+    try:
+        found = await asyncio.wait_for(S.scan(pool, svc, reg.code, raw), wait_s)
+    except TimeoutError:
+        found = None
+    if found is not None:
+        return Added("found", found.what, found.title, reg.code, True)
+    return Added("check", "", reg.title, reg.code, False)
+
+
+def _free(table: str) -> str:
+    return (f"coalesce((SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM {table} WHERE id = 1)), "
+            f"(SELECT min(t.id) + 1 FROM {table} t WHERE NOT EXISTS (SELECT 1 FROM {table} u WHERE u.id = t.id + 1)))")
 
 
 # The smallest free number of a picture (as CBC gives it, D-CBC-9); CBC writes under its own lock, so a clash with it
@@ -212,6 +296,9 @@ async def create(pool: Any, *, author: int, bot_id: int, tgt: Target, composed: 
                     own if own is not None else pic_id, tgt.code, composed.button_url, composed.link)
                 if own is not None:
                     await conn.execute("UPDATE cbc.pics SET run_id = $2 WHERE id = $1", own, run_id)
+                if composed.link:  # the link of a mailing is a link of CB Content
+                    await conn.execute("INSERT INTO cbc.links (url, author, how) VALUES ($1, $2, $3) "
+                                       "ON CONFLICT (url) DO NOTHING", composed.link, author, HOW)
                 return Created(int(run_id), moment.at, own if own is not None else pic_id)
         except asyncpg.UniqueViolationError:
             if attempt == 4:

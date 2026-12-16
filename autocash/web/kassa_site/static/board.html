@@ -20,9 +20,16 @@
   </div>
 </header>
 <p id="error" class="error banner" hidden></p>
+<section class="balance" aria-live="polite">
+  <div class="balance-label" id="balance-label">Депозиты − Выводы</div>
+  <div class="balance-sum" id="balance-sum"><span class="gold odo" id="balance-num"></span><span class="rub">₽</span></div>
+  <div class="balance-hold" id="balance-hold" hidden></div>
+  <div class="balance-parts" id="balance-parts"></div>
+</section>
 <h2 class="group-title" id="on-title">Включены <span class="hint">(заявки за последние 30 минут)</span></h2>
 <main id="on" class="grid"></main>
 <h2 class="group-title" id="off-title">Выключены</h2>
 <main id="off" class="grid off"></main>
+<script src="/odometer.js"></script>
 <script src="/app.js"></script>
 </body></html>

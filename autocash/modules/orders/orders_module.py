@@ -89,7 +89,7 @@ class OrdersConfig(BaseModel):
     paid_old_priority: int = 20
     # The Google sheet of the kassas (D-ORDERS-21): the manager of a kassa, the kassa of a cashier (the bot, D-BOT-8).
     sheet_id: str = ""  # the id of the sheet (config/autocash.yaml); "" - not read
-    sheet_tab: str = "Лист2"  # all the kassas
+    sheet_tab: str = "Все кассы"  # all the kassas
     sheet_every_min: float = 60.0
 
 

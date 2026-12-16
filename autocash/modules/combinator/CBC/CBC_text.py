@@ -490,6 +490,21 @@ def post_link(template: str, channel_id: int, post: int, username: str = "") -> 
 
 
 # ---- answers: lists and a template with a header (D-CBC-9) -----------------------------------------------------
+def prepare_text(plain: str, entities: Entities) -> tuple[str, Entities, int, int] | None:
+    """A message as a template of /cbc addtext keeps it: every link `nullink`, &a part& a link (D-CBC-13), a template
+    without links gets УЧАСТВОВАТЬ as one (D-CBC-11). Returns the text, the entities, the links, the words; None - no
+    text."""
+    plain, entities, links = nullify(plain, entities)
+    plain, entities, parts = ampersands(plain, entities)
+    links += parts
+    if not plain.strip():
+        return None
+    words = 0
+    if links == 0:
+        entities, words = participate(plain, entities)
+    return plain, entities, links, words
+
+
 def first_line(plain: str) -> str:
     """The start of a template for a list: its first line, at most FIRST_LINE characters; "..." if it goes on."""
     body = plain.strip()

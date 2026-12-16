@@ -1,3 +1,4 @@
+@font-face { font-family: "Fraktur"; src: url("/fraktur.woff2") format("woff2"); font-weight: 700; font-display: swap; }
 :root { color-scheme: dark; --bg: #0f1419; --card: #1a212b; --line: #263040; --text: #e6e9ee; --muted: #9aa7b8;
   --dim: #6f7c8e; --accent: #3b82f6; }
 * { box-sizing: border-box; }
@@ -71,3 +72,32 @@ input { padding: 10px 12px; border-radius: 8px; border: 1px solid #2f3b4d; backg
   font-size: 16px; }
 .error { color: #f87171; font-size: 14px; margin: 0; }
 .banner { padding: 8px 20px; }
+
+/* the big number: the deposits minus the withdrawals - gold, blackletter */
+.balance { text-align: center; padding: 22px 16px 10px; }
+.balance-label { color: var(--muted); font-size: 14px; letter-spacing: .12em; text-transform: uppercase; }
+.balance-sum { display: flex; justify-content: center; align-items: baseline; gap: .15em; line-height: 1.05;
+  margin: 4px 0 2px; }
+.gold { font-family: "Fraktur", "Old English Text MT", "UnifrakturCook", "Blackadder ITC", Georgia, serif;
+  font-weight: 700; font-size: clamp(44px, 8.5vw, 140px); font-variant-numeric: tabular-nums; letter-spacing: .02em;
+  background: linear-gradient(100deg, #8a5a00 0%, #f5c542 22%, #fff4b0 38%, #e0a21a 52%, #fff0a0 66%, #c98a00 82%, #7a4e00 100%);
+  background-size: 220% 100%; -webkit-background-clip: text; background-clip: text; color: transparent;
+  -webkit-text-fill-color: transparent; filter: drop-shadow(0 0 14px rgba(245, 197, 66, .45))
+  drop-shadow(0 3px 0 rgba(60, 35, 0, .9)); animation: shine 7s linear infinite; }
+.gold.minus { background-image: linear-gradient(100deg, #7a1d1d 0%, #f87171 30%, #ffd2d2 45%, #e05252 60%, #7a1d1d 100%);
+  filter: drop-shadow(0 0 14px rgba(248, 113, 113, .4)) drop-shadow(0 3px 0 rgba(60, 10, 10, .9)); }
+.rub { font-size: clamp(28px, 5vw, 64px); color: #e0a21a; font-weight: 600; text-shadow: 0 0 12px rgba(245, 197, 66, .4); }
+.balance-parts { color: var(--muted); font-size: 14px; font-variant-numeric: tabular-nums; }
+.balance-parts b { color: var(--text); font-weight: 600; }
+@keyframes shine { 0% { background-position: 0% 0; } 100% { background-position: 220% 0; } }
+@media (prefers-reduced-motion: reduce) { .gold { animation: none; } .rec .dot { animation: none; } }
+
+/* the drum counter: wheels of digits, the lower ones blur while they spin */
+.odo { display: inline-flex; align-items: flex-end; line-height: 1; }
+.odo .wheel { display: inline-block; height: 1em; overflow: hidden; width: .6em; text-align: center; }
+.odo .strip { display: block; }
+.odo .dg { display: block; height: 1em; line-height: 1; }
+.odo .sep { display: inline-block; width: .22em; }
+.odo .sgn { display: inline-block; }
+.odo .wheel.fast .strip { filter: blur(1.6px); }
+.balance-hold { color: #eab308; font-size: 13px; margin-top: 4px; }

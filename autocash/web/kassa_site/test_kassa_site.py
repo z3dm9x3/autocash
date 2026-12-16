@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import secrets
+import shutil
+import subprocess
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -29,10 +31,12 @@ class FakeData:
         return date(2026, 12, 15)
 
     async def deposits(self, start: date, end: date) -> dict[str, Any]:
-        return {"rows": [{"kassa": "Blade", "on": True, "turnover": 5.0, "lines": ["Заявок: 1"]}]}
+        return {"rows": [{"kassa": "Blade", "on": True, "turnover": 5.0, "lines": ["Заявок: 1"]}],
+                "balance": {"deposits": 5.0, "withdrawals": 2.0, "withdrawals_count": 1, "net": 3.0}}
 
-    async def withdrawals(self) -> dict[str, Any]:
-        return {"rows": [{"kassa": "Blade", "on": False, "turnover": 0.0, "lines": []}]}
+    async def withdrawals(self, start: date, end: date) -> dict[str, Any]:
+        return {"rows": [{"kassa": "Blade", "on": False, "turnover": 0.0, "lines": []}],
+                "balance": {"deposits": 5.0, "withdrawals": 2.0, "withdrawals_count": 1, "net": 3.0}}
 
 
 @pytest.fixture
@@ -55,6 +59,7 @@ async def test_closed_without_a_login(client: Any) -> None:
     r = await client.get("/")
     assert 'action="/login"' in await r.text() and "default-src 'none'" in r.headers["Content-Security-Policy"]
     assert (await client.get("/app.js")).status == 401
+    assert (await client.get("/odometer.js")).status == 401
     assert (await client.get("/api/board")).status == 401
 
 
@@ -62,7 +67,11 @@ async def test_login_opens_the_board(client: Any) -> None:
     r = await login(client, PASSWORD)
     assert r.status == 303 and "HttpOnly" in r.headers["Set-Cookie"] and "SameSite=Strict" in r.headers["Set-Cookie"]
     page = await (await client.get("/")).text()
-    assert "Депозиты" in page and "Выводы" in page and 'id="rec"' in page
+    assert "Депозиты" in page and "Выводы" in page and 'id="rec"' in page and 'id="balance-num"' in page
+    assert "Odometer" in await (await client.get("/odometer.js")).text()
+    font = await client.get("/fraktur.woff2")
+    assert font.status == 200 and font.content_type == "font/woff2" and "font-src 'self'" in font.headers[
+        "Content-Security-Policy"]
     body = await (await client.get("/api/board?tab=deposits&from=2026-12-14&to=2026-12-15")).json()
     assert body["rows"][0]["kassa"] == "Blade" and body["from"] == "2026-12-14" and body["today"] == "2026-12-15"
     body = await (await client.get("/api/board")).json()  # no dates: today of the server
@@ -101,6 +110,13 @@ async def test_past_days_are_read_once_and_today_again(monkeypatch: pytest.Monke
     async def active(pool: Any, kind: str, now: datetime) -> Any:
         return ["Blade", "Kamelot"], {"Kamelot"}
 
+    reads: list[tuple[date, date]] = []
+
+    async def read_withdrawn(self: Any, start: datetime, end: datetime) -> tuple[float, int]:
+        reads.append((start.astimezone(data.MSK).date(), end.astimezone(data.MSK).date()))
+        return 40.0, 2  # per part: the past days and today each
+
+    monkeypatch.setattr(data.BoardData, "_read_withdrawn", read_withdrawn)
     monkeypatch.setattr(ORS_board, "read", read)
     monkeypatch.setattr(ORS_board, "active", active)
     monkeypatch.setattr(data, "TODAY_TTL_S", 0.0)
@@ -112,5 +128,16 @@ async def test_past_days_are_read_once_and_today_again(monkeypatch: pytest.Monke
     assert calls.count(past) == 1 and calls.count(today) == 3
     blade = next(r for r in body["rows"] if r["kassa"] == "Blade")
     assert "Заявок: 2" in blade["lines"] and blade["turnover"] == 200.0  # past + today
+    balance = body["balance"]  # the deposits done minus the withdrawals done, past + today
+    assert balance == {"deposits": 200.0, "withdrawals": 80.0, "withdrawals_count": 4, "net": 120.0}
+    assert reads.count(past) == 1 and reads.count(today) == 3  # the same rule as for the deposits
     assert [r["kassa"] for r in body["rows"]] == ["Kamelot", "Blade"]  # on first, then by turnover
     assert body["rows"][1]["on"] is False
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_odometer_and_the_hold_of_the_balance() -> None:
+    """The drum counter and the hold of the balance (static/odometer.js), run by node on a stub of the DOM."""
+    result = subprocess.run(["node", str(Path(__file__).with_name("test_odometer.js"))], capture_output=True,
+                            text=True, encoding="utf-8", timeout=120, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr

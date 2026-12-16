@@ -19,6 +19,12 @@ from autocash.modules.orders.orders_contract import ORS_board, stat_card
 MSK = ZoneInfo("Europe/Moscow")
 TODAY_TTL_S = 1.0  # today is read again at most this often
 PAST_KEEP = 16  # periods of past days kept in memory
+# The withdrawals that are done: the check of the code is a tick, with or without the text (the same two results the
+# Autosup 1.0 takes for a paid withdrawal). Read through the views of the owner (D-ARCH-1); the day is the MSK one.
+WITHDRAWN_SQL = (
+    "SELECT coalesce(sum(w.amount), 0)::float8, count(*) FROM orders_v_withdrawals w "
+    "JOIN orders_v_kassas k ON k.chat_id = w.chat_id WHERE k.kassa IS NOT NULL "
+    "AND w.result IN ('success', 'bare_ok') AND w.message_date >= $1 AND w.message_date < $2")
 
 
 def moment(day: date) -> datetime:
@@ -34,6 +40,8 @@ class BoardData:
         self.past: dict[tuple[date, date, date], tuple[dict[str, ORS_board.Part], bool]] = {}
         self.today: tuple[date, float, dict[str, ORS_board.Part], bool] | None = None
         self.active: dict[str, tuple[float, list[str], set[str]]] = {}
+        self.out_past: dict[tuple[date, date, date], tuple[float, int]] = {}
+        self.out_today: tuple[date, float, tuple[float, int]] | None = None
 
     def today_date(self) -> date:
         return self.clock().astimezone(MSK).date()
@@ -62,22 +70,59 @@ class BoardData:
             self.active[kind] = hit = (now, kassas, on)
         return hit[1], hit[2]
 
+    async def _withdrawn(self, start: date, end: date, today: date) -> tuple[float, int]:
+        """The sum and the number of the withdrawals done in start..end: past days once, today again (as deposits)."""
+        total, count = 0.0, 0
+        if start < today:
+            key = (start, min(end, today - timedelta(days=1)), today)
+            if key not in self.out_past:
+                if len(self.out_past) >= PAST_KEEP:
+                    self.out_past.pop(next(iter(self.out_past)))
+                self.out_past[key] = await self._read_withdrawn(moment(key[0]), moment(key[1] + timedelta(days=1)))
+            total, count = self.out_past[key]
+        if end == today:
+            now = time.monotonic()
+            if self.out_today is None or self.out_today[0] != today or now - self.out_today[1] >= TODAY_TTL_S:
+                read = await self._read_withdrawn(moment(today), moment(today + timedelta(days=1)))
+                self.out_today = (today, now, read)
+            total, count = total + self.out_today[2][0], count + self.out_today[2][1]
+        return total, count
+
+    async def _read_withdrawn(self, start: datetime, end: datetime) -> tuple[float, int]:
+        async with self.pool.acquire() as con, con.transaction(readonly=True):
+            await con.execute("SET LOCAL statement_timeout = 30000")
+            row = await con.fetchrow(WITHDRAWN_SQL, start, end)
+        return float(row[0]), int(row[1])
+
+    async def _deposit_parts(self, start: date, end: date, today: date) -> tuple[dict[str, ORS_board.Part], bool]:
+        """The parts of the kassas for start..end (end is not after today): past days once, today again."""
+        parts: dict[str, ORS_board.Part] = {}
+        appeals = True
+        if start <= end:
+            if start < today:
+                past, appeals = await self._past(start, min(end, today - timedelta(days=1)), today)
+                parts = dict(past)
+            if end == today:
+                now_parts, now_appeals = await self._today(today)
+                appeals = appeals and now_appeals
+                for kassa, part in now_parts.items():
+                    parts[kassa] = ORS_board.merge(parts[kassa], part) if kassa in parts else part
+        return parts, appeals
+
+    async def _balance(self, parts: dict[str, ORS_board.Part], start: date, end: date, today: date) -> dict[str, Any]:
+        """The big number of the site: the deposits done minus the withdrawals done, in roubles, of all the kassas."""
+        deposits = sum(p.turnover for p in parts.values())
+        withdrawals, count = await self._withdrawn(start, end, today) if start <= end else (0.0, 0)
+        return {"deposits": deposits, "withdrawals": withdrawals, "withdrawals_count": count,
+                "net": deposits - withdrawals}
+
     async def deposits(self, start: date, end: date) -> dict[str, Any]:
         """Every kassa of deposits: on / off, its turnover and the lines of its card of /stat for start..end."""
         async with self.lock:
             today = self.today_date()
             end = min(end, today)
-            parts: dict[str, ORS_board.Part] = {}
-            appeals = True
-            if start <= end:
-                if start < today:
-                    past, appeals = await self._past(start, min(end, today - timedelta(days=1)), today)
-                    parts = dict(past)
-                if end == today:
-                    now_parts, now_appeals = await self._today(today)
-                    appeals = appeals and now_appeals
-                    for kassa, part in now_parts.items():
-                        parts[kassa] = ORS_board.merge(parts[kassa], part) if kassa in parts else part
+            parts, appeals = await self._deposit_parts(start, end, today)
+            balance = await self._balance(parts, start, end, today)
             kassas, on = await self._active("deposits")
         rows: list[dict[str, Any]] = []
         for kassa in sorted(set(kassas) | set(parts), key=str.lower):
@@ -86,12 +131,17 @@ class BoardData:
             rows.append({"kassa": kassa, "on": kassa in on, "turnover": part.turnover,
                          "lines": text.splitlines()[1:]})
         rows.sort(key=lambda r: (not r["on"], -float(r["turnover"]), str(r["kassa"]).lower()))
-        return {"rows": rows}
+        return {"rows": rows, "balance": balance}
 
-    async def withdrawals(self) -> dict[str, Any]:
-        """Every kassa of withdrawals: on / off only - no statistics of withdrawals is ready (customer, 2026-12-15)."""
+    async def withdrawals(self, start: date, end: date) -> dict[str, Any]:
+        """Every kassa of withdrawals: on / off only - no statistics of withdrawals is ready (customer, 2026-12-15);
+        the big number of the site is the same on both tabs."""
         async with self.lock:
+            today = self.today_date()
+            end = min(end, today)
+            parts, _ = await self._deposit_parts(start, end, today)
+            balance = await self._balance(parts, start, end, today)
             kassas, on = await self._active("withdrawals")
         rows: list[dict[str, Any]] = [{"kassa": k, "on": k in on, "turnover": 0.0, "lines": []} for k in kassas]
         rows.sort(key=lambda r: (not r["on"], str(r["kassa"]).lower()))
-        return {"rows": rows}
+        return {"rows": rows, "balance": balance}

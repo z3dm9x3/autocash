@@ -49,6 +49,7 @@ from autocash.core.outbox.OBX_tasks import OutboundDraft, chain_step
 from autocash.core.telegram.api import FloodWait, RawEvent, TelegramError
 from autocash.core.trace.codes import Reason, Status
 from autocash.modules.api import Context, Event, Module, Services
+from autocash.modules.combinator.CBC import CBC_sources as sources
 from autocash.modules.combinator.CBC.CBC_contest import build as contest_build
 from autocash.modules.combinator.CBC.CBC_contest import first_emoji, pick, winners_of
 from autocash.modules.combinator.CBC.CBC_info import answer as info_answer
@@ -75,7 +76,6 @@ from autocash.modules.combinator.CBC.CBC_text import (
     CommandError,
     Order,
     When,
-    ampersands,
     answer_of,
     channel_ref,
     describe,
@@ -85,10 +85,9 @@ from autocash.modules.combinator.CBC.CBC_text import (
     matches_trigger,
     message_link,
     next_moment,
-    nullify,
     parse,
-    participate,
     post_link,
+    prepare_text,
     shown,
     text_list,
     watch_moment,
@@ -544,7 +543,7 @@ class CBContentModule(Module):
                                         "AND watch_chat IS NOT NULL ORDER BY id", WATCH):
                 watches.setdefault(row["watch_chat"], []).append(dict(row))
             self._watches = watches
-            for step in (self._intake, self._cards, self._told, self._contests):
+            for step in (self._intake, self._cards, self._sources, self._source_cards, self._told, self._contests):
                 try:
                     await step()
                 except Exception:
@@ -649,14 +648,10 @@ class CBContentModule(Module):
             await self._remove(run, msg["msg_id"])
 
     async def _add_text(self, run: dict[str, Any], msg: Any) -> None:
-        plain, entities, links = nullify(msg["plain"], _entities(msg["entities"]))
-        plain, entities, parts = ampersands(plain, entities)  # &a part& -> a link nullink (D-CBC-13)
-        links += parts
-        if not plain.strip():
+        prepared = prepare_text(msg["plain"], _entities(msg["entities"]))
+        if prepared is None:
             raise Refused("в сообщении нет текста")
-        words = 0
-        if links == 0:
-            entities, words = participate(plain, entities)  # D-CBC-11
+        plain, entities, links, words = prepared
         text_id = await self.svc.db.pool.fetchval(
             "INSERT INTO cbc.texts (id, plain, entities, links, words, chat_id, src_msg, author, how) "
             f"SELECT {_FREE.format(table='cbc.texts')}, $1, $2::jsonb, $3, $4, $5, $6, $7, $8 RETURNING id",
@@ -714,6 +709,8 @@ class CBContentModule(Module):
         if kind == "text":
             card = OutboundDraft(chat_id=chat, text=row["plain"], entities=shown(_entities(row["entities"])),
                                  rule="cbc.card", via_account=account, dedup_key=key)
+        elif kind == "link":
+            card = OutboundDraft(chat_id=chat, text=row["url"], rule="cbc.card", via_account=account, dedup_key=key)
         else:
             assert media is not None
             card = OutboundDraft(chat_id=chat, text="", rule="cbc.card", via_account=account, dedup_key=key,
@@ -734,7 +731,7 @@ class CBContentModule(Module):
             return False
         if info is not None and info["finished_at"] is None:
             return None
-        table = "cbc.texts" if kind == "text" else "cbc.pics"
+        table = {"text": "cbc.texts", "link": "cbc.links"}.get(kind, "cbc.pics")
         await self.svc.db.pool.execute(
             f"UPDATE {table} SET card_chat = $2, card_msg = $3, info_msg = $4 WHERE id = $1 AND created_at = $5",
             row["id"], card["chat_id"], card["delivered_msg_id"],
@@ -751,10 +748,10 @@ class CBContentModule(Module):
             return
         chat, members = db
         pool = self.svc.db.pool
-        for kind, table in (("text", "cbc.texts"), ("pic", "cbc.pics")):
+        for kind, table in (("text", "cbc.texts"), ("link", "cbc.links"), ("pic", "cbc.pics")):
             rows = await pool.fetch(
                 f"SELECT * FROM {table} WHERE card_chat IS DISTINCT FROM $1 AND (card_msg IS NOT NULL OR $2"
-                + (" OR src_account IS NOT NULL" if kind == "pic" else "") + ") ORDER BY id", chat, kind == "text")
+                + (" OR src_account IS NOT NULL" if kind == "pic" else "") + ") ORDER BY id", chat, kind != "pic")
             for row in map(dict, rows):
                 state = await self._card_state(kind, row, chat)
                 if state is not None:
@@ -764,8 +761,8 @@ class CBContentModule(Module):
                 if await pool.fetchval("SELECT 1 FROM outbound_tasks WHERE dedup_key = $1",
                                        _card_key(kind, row, chat)):
                     continue  # on its way
-                if kind == "text":
-                    await self._send_card("text", row, members[0], chat)
+                if kind in ("text", "link"):
+                    await self._send_card(kind, row, members[0], chat)
                 elif row["card_msg"] is None:  # a picture of Content: read in the dialog of the bot (D-BOT-10)
                     if row["src_account"] in members:
                         await self._send_card("pic", row, row["src_account"], chat, (row["chat_id"], row["src_msg"]))
@@ -774,6 +771,58 @@ class CBContentModule(Module):
                         "SELECT cmd_account_id FROM cbc.runs WHERE id = $1", row["run_id"])
                     await self._send_card("pic", row, account if account in members else members[0], chat,
                                           (row["card_chat"], row["card_msg"]))
+
+    async def _sources(self) -> None:
+        """The addresses of Content added in the bot and not found yet: looked for (CBC_sources)."""
+        await sources.scan_pending(self.svc.db.pool, self.svc)
+
+    async def _source_cards(self) -> None:
+        """The card of every address added in the bot, in cbcdb: «⚠️ Источник на проверке» while it is looked for,
+        edited when it is found (customer 2026-12-16: the message of the group is the answer)."""
+        db = self._db_group()
+        if db is None or not db[1]:
+            return
+        chat, members = db
+        pool = self.svc.db.pool
+        for row in map(dict, await pool.fetch(
+                "SELECT * FROM cbc.content_targets WHERE active AND raw IS NOT NULL ORDER BY created_at")):
+            code, text = row["code"], sources.card_text(row)
+            if row["card_task"] is not None:
+                task = await pool.fetchrow("SELECT status, finished_at, delivered_msg_id, account_id, chat_id "
+                                           "FROM outbound_tasks WHERE id = $1", row["card_task"])
+                if task is not None and task["finished_at"] is None:
+                    continue  # on its way
+                if task is not None and task["status"] == "delivered":
+                    if row["card_msg"] is None or row["card_chat"] != chat:  # the card itself
+                        await pool.execute(
+                            "UPDATE cbc.content_targets SET card_task = NULL, card_chat = $2, card_msg = $3, "
+                            "card_account = $4, card_text = card_next, card_edits = 0 WHERE code = $1",
+                            code, task["chat_id"], task["delivered_msg_id"], task["account_id"])
+                    else:  # an edit
+                        await pool.execute("UPDATE cbc.content_targets SET card_task = NULL, card_text = card_next "
+                                           "WHERE code = $1", code)
+                else:  # failed: a new try (not more than 3)
+                    await pool.execute("UPDATE cbc.content_targets SET card_task = NULL, card_tries = card_tries + 1 "
+                                       "WHERE code = $1", code)
+                continue
+            if row["card_tries"] > 3:
+                continue
+            if row["card_msg"] is None or row["card_chat"] != chat:
+                key = f"{NAME}:card:source:{code}:{int(row['created_at'].timestamp())}:{chat}:{row['card_tries']}"
+                draft = OutboundDraft(chat_id=chat, text=text, rule="cbc.card.source", via_account=members[0],
+                                      dedup_key=key)
+            elif row["card_text"] != text:
+                key = f"{NAME}:card:source:{code}:{row['card_msg']}:edit:{row['card_edits'] + 1}"
+                draft = OutboundDraft(chat_id=chat, text=text, rule="cbc.card.source.edit", action="edit",
+                                      target_msg_id=int(row["card_msg"]),
+                                      via_account=int(row["card_account"] or members[0]), dedup_key=key)
+            else:
+                continue
+            await self._outbox(draft)
+            task_id = await pool.fetchval("SELECT id FROM outbound_tasks WHERE dedup_key = $1", key)
+            await pool.execute("UPDATE cbc.content_targets SET card_task = $2, card_next = $3, "
+                               "card_edits = card_edits + $4 WHERE code = $1", code, task_id, text,
+                               1 if draft.action == "edit" else 0)
 
     async def _lost_pic(self, row: dict[str, Any], chat: int) -> None:
         """A picture whose old card Telegram does not give: told in cbcdb once."""
@@ -796,12 +845,13 @@ class CBContentModule(Module):
             "(xpath('/row/u/text()', query_to_xml(format('SELECT username AS u FROM rm_v_users WHERE tg_id = %s', "
             "$1::bigint), false, true, '')))[1]::text END", row["author"])
         who = f"@{name} (TGID {row['author']})" if name else f"TGID {row['author']}"
-        title = self.svc.chats().get(row["chat_id"], ([], None))[1] or str(row["chat_id"])
+        title = self.svc.chats().get(row.get("chat_id") or 0, ([], None))[1] or str(row.get("chat_id"))
         how = {"command": f"/cbc add{'text' if kind == 'text' else 'pic'} в «{title}»", CONTENT: "бот, Content",
                "forward": "переслано в CBC DB", "sent": "отправлено в CBC DB",
                "earlier": "добавлен до карточек"}.get(row["how"], row["how"])
-        what = f"текст №{row['id']}" if kind == "text" else f"изображение №{row['id']}"
-        return (f"ID: {what}\nТип: {'текст' if kind == 'text' else 'изображение'}\n"
+        names = {"text": "текст", "link": "ссылка"}
+        what = f"{names.get(kind, 'изображение')} №{row['id']}"
+        return (f"ID: {what}\nТип: {names.get(kind, 'изображение')}\n"
                 f"Добавлен: {row['created_at'].astimezone(zone):%d.%m.%Y %H:%M}\nКто: {who}\nСпособ: {how}")
 
     async def _intake(self) -> None:

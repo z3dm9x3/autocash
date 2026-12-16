@@ -50,6 +50,20 @@ def link_of(text: str) -> tuple[bool, str | None]:
     return True, text if text.lower().startswith("http") else f"https://{text}"
 
 
+def source_of(text: str, media_type: str | None) -> tuple[str, str | None]:
+    """What the user sent to «Добавить источник» (customer 2026-12-16): a file - a picture; digits and spaces or @name -
+    an address (a TGID, a bot); a link - a link; else a text. Returns (kind, the address or the link)."""
+    if media_type:
+        return "pic", None
+    address = C.address_of(text)
+    if address is not None:
+        return "address", address
+    ok, link = link_of(text)
+    if ok and link:
+        return "link", link
+    return "text", None
+
+
 def once_date(clock: str, now: datetime, tz: str) -> tuple[datetime, bool]:
     """The moment of a once mailing at `clock`: today, or tomorrow if today's is gone (True)."""
     zone = ZoneInfo(tz)

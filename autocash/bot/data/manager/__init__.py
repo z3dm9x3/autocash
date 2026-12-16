@@ -65,10 +65,10 @@ async def main_menu(msg: BotMessage, edit: int | None = None) -> None:
     await msg.send(t.manager_menu, markup={"inline": [[_b(t.button, "c")]]}, edit=edit, rule="bot.manager.menu")
 
 
-async def content_menu(msg: BotMessage) -> None:
+async def content_menu(msg: BotMessage, fresh: bool = False) -> None:
     t = msg.cfg.content.texts
-    await msg.send(t.menu, markup={"inline": [[_b(t.create, "n")], [_b(t.list_button, "l")], [_b(t.back, "mm")]]},
-                   edit=msg.msg_id, rule="bot.content.menu")
+    rows = [[_b(t.create, "n")], [_b(t.list_button, "l")], [_b(t.add_source, "s")], [_b(t.back, "mm")]]
+    await msg.send(t.menu, markup={"inline": rows}, edit=None if fresh else msg.msg_id, rule="bot.content.menu")
 
 
 async def show_list(msg: BotMessage) -> None:
@@ -126,9 +126,11 @@ async def ask_link(msg: BotMessage, edit: int | None, again: bool = False) -> No
     t = msg.cfg.content.texts
     links = [[_b(t.link_item.format(link=x.label.removeprefix("https://"))[:60], f"ln:{x.id}")]
              for x in await C.links(msg.pool, msg.cfg.content.pick)]
+    draft = await _draft(msg)
+    tgt = await C.target(msg.pool, draft["target"]) if draft is not None else None
+    default = [[_b(t.default_link, "dl")]] if tgt is not None and tgt.link else []  # a new address has none yet
     await msg.send(t.bad_link if again else t.ask_link,
-                   markup={"inline": [[_b(t.default_link, "dl")], *links, _abort_row(msg)]}, edit=edit,
-                   rule="bot.content.link")
+                   markup={"inline": [*default, *links, _abort_row(msg)]}, edit=edit, rule="bot.content.link")
 
 
 async def ask_freq(msg: BotMessage, edit: int | None) -> None:
@@ -183,6 +185,9 @@ async def typed(msg: BotMessage, draft: dict[str, Any]) -> bool:
         await _set(msg, link=link, link_set=True, step="freq")
         await ask_freq(msg, None)
         return True
+    if step == "source":
+        await add_source(msg)
+        return True
     if step == "time":
         clock = content.clock_of(text)
         if clock is None:
@@ -200,6 +205,52 @@ async def chosen_time(msg: BotMessage, draft: dict[str, Any], clock: str) -> Non
     else:
         await _set(msg, clock=clock, step="confirm")
     await preview(msg)
+
+
+async def add_source(msg: BotMessage) -> None:
+    """«Добавить источник»: a text, a picture, a link or an address of Content is registered in CB Content (its card
+    in cbcdb); an address is looked for 10 seconds, then CBC goes on."""
+    t = msg.cfg.content.texts
+    user = msg.user.tg_id
+    plain, entities = await content.raw_text(msg.pool, user, msg.msg_id, msg.text)
+    kind, value = content.source_of(plain, msg.media_type)
+    answers: list[str] = []
+    try:
+        if kind == "pic":
+            await C.add_pic(msg.pool, author=user, bot_id=msg.bot_id, chat=user, msg=msg.msg_id,
+                            media_type=msg.media_type or "photo")
+            answers.append(t.added_pic)
+            if plain.strip() and await C.add_text(msg.pool, author=user, plain=plain, entities=entities, chat=user,
+                                                  msg=msg.msg_id) is not None:
+                answers.append(t.added_text)  # a picture with a caption is both
+        elif kind == "address":
+            assert value is not None and msg.services is not None
+            added = await C.add_source(msg.pool, msg.services, author=user, raw=value)
+            if added.state == "found":
+                answers.append({"бот": t.added_bot, "канал": t.added_channel}.get(added.what, t.added_group))
+            elif added.state == "exists":
+                answers.append(t.source_exists.format(title=added.title))
+            else:
+                answers.append(t.source_check)
+        elif kind == "link":
+            assert value is not None
+            _, new = await C.add_link(msg.pool, author=user, url=value)
+            answers.append(t.added_link if new else t.link_exists)
+        else:
+            added_text = await C.add_text(msg.pool, author=user, plain=plain, entities=entities, chat=user,
+                                          msg=msg.msg_id)
+            if added_text is None:
+                await msg.send(t.ask_source, markup={"inline": [_abort_row(msg)]}, rule="bot.content.source")
+                return
+            answers.append(t.added_text)
+    except Exception as exc:  # the dialog must not hang: the user is told, the draft goes
+        await _drop(msg)
+        await msg.send(t.no_source.format(error=type(exc).__name__), rule="bot.content.source.failed")
+        raise
+    await _drop(msg)
+    for answer in answers:
+        await msg.send(answer, rule="bot.content.source.added")
+    await content_menu(msg, fresh=True)
 
 
 def schedule_of(msg: BotMessage, draft: dict[str, Any]) -> C.Schedule:
@@ -285,6 +336,10 @@ async def press(msg: BotMessage, data: str) -> None:
     parts = data[len(PRESS):].split(":")
     t = msg.cfg.content.texts
     what = parts[0]
+    if what in ("mm", "c", "l", "s"):
+        draft = await _draft(msg)
+        if draft is not None and draft["step"] == "source":
+            await _drop(msg)  # the menu is left: the next message is not a source
     if what == "mm":
         await main_menu(msg, edit=msg.msg_id)
         return
@@ -294,13 +349,23 @@ async def press(msg: BotMessage, data: str) -> None:
     if what == "l":
         await show_list(msg)
         return
+    if what == "s":
+        await msg.pool.execute(
+            "INSERT INTO bot_content_drafts (tg_id, step, target) VALUES ($1, 'source', '') "
+            "ON CONFLICT (tg_id) DO UPDATE SET step = 'source', target = '', updated_at = now()", msg.user.tg_id)
+        await msg.send(t.ask_source, markup={"inline": [_abort_row(msg)]}, edit=msg.msg_id, rule="bot.content.source")
+        return
     if what == "n":
         await _drop(msg)
         await ask_target(msg)
         return
     if what == "t" and len(parts) == 2:
-        if await C.target(msg.pool, parts[1]) is None:
+        picked = await C.target(msg.pool, parts[1])
+        if picked is None:
             await ask_target(msg)
+            return
+        if not picked.ready:  # added in the bot, not found yet (⚠️)
+            await msg.send(t.pending_pick, rule="bot.content.pending")
             return
         await msg.pool.execute(
             "INSERT INTO bot_content_drafts (tg_id, step, target) VALUES ($1, 'pic', $2) ON CONFLICT (tg_id) DO UPDATE "
