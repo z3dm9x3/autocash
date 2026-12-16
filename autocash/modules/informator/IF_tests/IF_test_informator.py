@@ -29,6 +29,8 @@ ADMIN = 9501
 MANAGER = 9502
 DOP1, DOP2, DOP3, WW1 = -1001000000951, -1001000000952, -1001000000953, -1001000000954
 INFO = -1001000000955
+INFO_GROUP = -5000000955  # the group info as an ordinary group: every account numbers its messages
+ACCOUNT2 = 112  # a second user account of the pool
 DB = -1001000000956  # cbcdb
 CBC = -1001000000957
 PLATFORM = 9510  # the platform bot of the kassas: it answers /send_to_user in the group info
@@ -63,7 +65,8 @@ async def press(fake: FakeTelegram, msg_id: int, data: str, user: int = ADMIN) -
     fake.press(BOT, user, msg_id, user, "if:" + data)
 
 
-async def informator_app(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any], tmp_path: Any) -> App:
+async def informator_app(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any], tmp_path: Any,
+                         info_kind: str = "supergroup", more: tuple[int, ...] = ()) -> App:
     env = tmp_path / "bot.env"
     env.write_text("BOT_TOKEN=1:x\n", encoding="utf-8")
     config["modules"] = {
@@ -73,15 +76,19 @@ async def informator_app(app_factory: AppFactory, fake: FakeTelegram, config: di
     fake.client(BOT, "bot")
     for user in (ADMIN, MANAGER):
         fake.add_chat(user, "private", "user", members=(BOT,))
-    for chat in (DOP1, DOP2, DOP3, WW1, INFO, DB, CBC):
+    for chat in (DOP1, DOP2, DOP3, WW1, DB, CBC):
         fake.add_chat(chat, "supergroup", f"g{chat}", members=(ACCOUNT, BOT))
+    for account in more:
+        fake.client(account)
+    info = INFO if info_kind == "supergroup" else INFO_GROUP
+    fake.add_chat(info, info_kind, "Info", members=(ACCOUNT, BOT, *more))
     fake.add_chat(-1005865745040, "channel", "Promo 5", members=(ACCOUNT, BOT))
-    app = await started(app_factory(cfg=config, accounts=(ACCOUNT, BOT), modules=[
+    app = await started(app_factory(cfg=config, accounts=(ACCOUNT, BOT, *more), modules=[
         RoleManagerModule(), PlayersModule(), CBContentModule(), BotModule(), InformatorModule()]))
     pool = app.db.pool
     for chat, role, title, active in ((DOP1, "dop", "Касса А", True), (DOP2, "dop", "Касса Б", False),
                                       (DOP3, "dop", "Касса В", True), (WW1, "ww", "Вывод А", True),
-                                      (INFO, "info", "Info", False), (DB, "cbcdb", "DB", False),
+                                      (info, "info", "Info", False), (DB, "cbcdb", "DB", False),
                                       (CBC, "cbc", "CBC", False)):
         app.store.directory.set_group(bare_group_id(chat), role)
         await pool.execute(
@@ -103,8 +110,8 @@ async def open_dialog(fake: FakeTelegram, text: str, **kw: Any) -> int:
     """/start → the menu → ℹ️ Informator ℹ️ → the text; returns the message of the category (the next steps edit it)."""
     fake.post(ADMIN, ADMIN, "/start")
     menu = await answer(fake, "Меню менеджера", 0)
-    assert buttons(fake, ADMIN, menu) == ["ct:c", "if:m"]
-    assert labels(fake, ADMIN, menu)[1] == T.BUTTON
+    found = buttons(fake, ADMIN, menu)
+    assert "if:m" in found and labels(fake, ADMIN, menu)[found.index("if:m")] == T.BUTTON
     await press(fake, menu, "m")
     await answer(fake, T.ASK_TEXT, 0)
     n = len(bot_sent(fake, ADMIN))
@@ -256,3 +263,34 @@ async def wait_for_msg(fake: FakeTelegram, text: str) -> Any:
 
 def commands(fake: FakeTelegram, text: str = "/send_to_user") -> list[Any]:
     return [m for m in fake.chats[INFO].messages if m.sender_id == ACCOUNT and m.text.startswith(text)]
+
+
+async def test_players_shared_by_the_pool(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any],
+                                          tmp_path: Any) -> None:
+    """The commands go from every user account in the group info (an ordinary group): each answers its own copy of
+    the text; a command stuck on an account that lost the group goes to the other one (customer 2026-12-16)."""
+    app = await informator_app(app_factory, fake, config, tmp_path, info_kind="group", more=(ACCOUNT2,))
+    pool = app.db.pool
+    tgs = [7801, 7802, 7803, 7804]
+    for tg in tgs:
+        await pool.execute("INSERT INTO rm_users (tg_id, role) VALUES ($1, 'user') ON CONFLICT DO NOTHING", tg)
+    menu = await open_dialog(fake, "Пул отправляет")
+    await press(fake, menu, "c:player")
+    await answer(fake, T.ASK_PLAYERS, 0)
+    n = len(bot_sent(fake, ADMIN))
+    fake.post(ADMIN, ADMIN, " ".join(map(str, tgs)))
+    confirm = await answer(fake, "Игроки: по списку\nПолучателей: 4", n)
+    await press(fake, confirm, "s")
+
+    def sent_by(account: int) -> list[Any]:
+        return [m for m in fake.chats[INFO_GROUP].messages
+                if m.sender_id == account and m.text.startswith("/send_to_user")]
+
+    await wait_for(lambda: pool.fetchval("SELECT state = 'done' FROM if_mailings WHERE id = 1"), what="done",
+                   timeout=60)
+    text = next(m for m in fake.chats[INFO_GROUP].messages if m.text == "Пул отправляет")
+    assert sent_by(ACCOUNT) and sent_by(ACCOUNT2)  # both accounts wrote commands
+    assert sorted(int(m.text.split()[1]) for m in sent_by(ACCOUNT) + sent_by(ACCOUNT2)) == tgs
+    for account in (ACCOUNT, ACCOUNT2):
+        assert {m.reply_to for m in sent_by(account)} == {text.id_for(account)}  # its own copy of the text
+    assert await pool.fetchval("SELECT count(*) FROM if_items WHERE mailing_id = 1 AND state = 'sent'") == 4

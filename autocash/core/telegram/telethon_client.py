@@ -468,15 +468,16 @@ class TelethonClient:
     async def _peer(self, chat_id: int) -> Any:
         """The input peer of a chat. Telethon keeps access hashes in memory only, and a new private
         dialog may arrive without the user's hash (a short update), and none survive a restart
-        (D-OBX-6). Then the recent dialogs of the account are read once: they carry the hash."""
+        (D-OBX-6). Then the recent dialogs of the account are read once: they carry the hash. A group too
+        (2026-12-16): a miss of the cache is not «the account left the chat» (that drops the membership)."""
         client = self._client
         if chat_id == self.account_id and self.kind != "bot":
             return types.InputPeerSelf()  # Saved Messages of the account (D-SVS-1)
         try:
             return await client.get_input_entity(chat_id)
         except ValueError:
-            if chat_id < 0 or self.kind == "bot":
-                raise
+            if self.kind == "bot":
+                raise  # a bot has no dialogs to read
         log.info("peer %s is not in the cache of account %s: reading the recent dialogs", chat_id, self.account_id)
         if self.extra_call is not None:
             await self.extra_call("getDialogs")

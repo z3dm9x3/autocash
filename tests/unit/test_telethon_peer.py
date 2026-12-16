@@ -68,6 +68,9 @@ async def test_a_peer_that_is_nowhere_stays_an_error() -> None:
     with pytest.raises(TelegramError) as err:
         await adapter(fake).pin_message(777, 5)
     assert err.value.code == "PEER_ID_INVALID" and fake.dialog_reads == 1
-    with pytest.raises(TelegramError):  # groups are not looked up in the dialogs
+    with pytest.raises(TelegramError) as err:  # a group is looked up in the dialogs too (2026-12-16), once
         await adapter(fake).pin_message(-100123, 5)
-    assert fake.dialog_reads == 1
+    assert err.value.code == "PEER_ID_INVALID" and fake.dialog_reads == 2
+    with pytest.raises(TelegramError):  # a bot has no dialogs to read
+        await adapter(fake, "bot").pin_message(-100123, 5)
+    assert fake.dialog_reads == 2

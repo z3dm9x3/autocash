@@ -16,29 +16,38 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, ClassVar
 
 from pydantic import BaseModel
 
 from autocash.core.outbox.OBX_tasks import OutboundDraft
+from autocash.core.telegram.api import FloodWait, TelegramError
+from autocash.core.trace.codes import Reason
 from autocash.modules.api import Context, Event, Module, Services
 from autocash.modules.combinator.CBC import CBC_contract as C
 from autocash.modules.informator import IF_text as T
 
 log = logging.getLogger(__name__)
 NAME = "informator"
-TASK_FIELDS = "status, finished_at, reason_code, delivered_msg_id, account_id"
+TASK_FIELDS = "status, finished_at, reason_code, delivered_msg_id, account_id, last_wait_reason"
 NOT_FOUND = "не найден"  # the platform: «Пользователь с id … не найден.»
 
 
 REPLY_WINDOW = 100_000  # messages: the answer of the platform is among the latest ones (D-IF-1)
 
 
+SUPERGROUP = 10**12  # a marked id below -10**12: a supergroup, one numbering of messages for every account
+COPY_PAGES = 10  # pages of history an account reads to find its copy of the text
+# A command waits for its account and the account cannot send there: it goes to another one.
+STUCK = frozenset({"NO_ACCOUNT_IN_CHAT", "ACCOUNT_DOWN", "ACCOUNT_INACTIVE", "PEER_FLOOD", "WRITE_FORBIDDEN"})
+
+
 class IFConfig(BaseModel):
     priority: int = 7  # the mailing itself (customer 2026-12-16); the report goes at the common priority
-    window: int = 1  # commands for players on their way at once (1: the next one after the answer of the platform)
+    window: int = 1  # commands on their way at once per account (1: the next one after the answer of the platform)
+    stuck_s: float = 120.0  # a command not sent for this long goes to another account
     reply_wait_s: float = 10.0  # how long the answer of the platform to a command is waited for
     pic_wait_s: float = 180.0  # how long the card of the picture in cbc db is waited for
     text_wait_s: float = 900.0  # how long an account of the pool for the group info is waited for
@@ -147,18 +156,28 @@ class InformatorModule(Module):
 
     # ---- players -------------------------------------------------------------------------------------------------
     async def _players(self, m: dict[str, Any], items: list[dict[str, Any]]) -> None:
+        """The commands go from every user account of the pool in the group info, each answering its own copy of the
+        text, `window` at a time per account; a command stuck on an account (it lost the group, waits too long) is
+        taken back and given to another one."""
         if m["text_msg"] is None:
             await self._text(m, items)
             return
-        cfg = self.cfg()
+        cfg, pool = self.cfg(), self.svc.db.pool
         now = datetime.now(UTC)
+        replies = await self._replies(m)
         for it in items:
             if it["state"] == "queued":
                 task = await self._task(it["dedup_key"])
-                if task is None or task["finished_at"] is None:
+                if task is None:
+                    continue
+                if task["finished_at"] is None:
+                    stuck = task["last_wait_reason"] in STUCK or (
+                        it["queued_at"] is not None and (now - it["queued_at"]).total_seconds() > cfg.stuck_s)
+                    if stuck and await _cancel(pool, it["dedup_key"]):
+                        await self._again(m, it, replies, str(task["last_wait_reason"] or "долго"))
                     continue
                 if task["status"] != "delivered":
-                    await self._set(it["id"], "failed", str(task["reason_code"] or task["status"]))
+                    await self._again(m, it, replies, str(task["reason_code"] or task["status"]))
                 elif it["kind"] == "all" or task["delivered_msg_id"] is None:
                     await self._set(it["id"], "sent")
                 else:
@@ -166,21 +185,97 @@ class InformatorModule(Module):
             elif it["state"] == "delivered":
                 await self._answer(m, it, now, cfg)
         fresh = await self._items(m["id"])
-        busy = sum(1 for i in fresh if i["state"] in ("queued", "delivered"))
-        for it in [i for i in fresh if i["state"] == "wait"][:max(0, cfg.window - busy)]:
+        busy: dict[int, int] = {a: 0 for a in replies}
+        for i in fresh:
+            if i["state"] in ("queued", "delivered") and i["account_id"] in busy:
+                busy[int(i["account_id"])] += 1
+        for it in (i for i in fresh if i["state"] == "wait"):
+            free = sorted((n, a) for a, n in busy.items() if n < cfg.window)
+            if not free:
+                break
+            account = free[0][1]
+            key = it["dedup_key"].split("#")[0] + (f"#{it['tries']}" if it["tries"] else "")
             await self._send(OutboundDraft(
                 chat_id=int(m["info_chat"]), text="/mailing" if it["kind"] == "all" else f"/send_to_user {it['tg_id']}",
                 rule="if.command", kind="bulk", priority=cfg.priority, sender="user",
-                via_account=int(m["account_id"]), reply_to=int(m["text_msg"]), dedup_key=it["dedup_key"]))
-            await self._set(it["id"], "queued")
+                via_account=account, reply_to=replies[account], dedup_key=key))
+            await self._set(it["id"], "queued", None, account_id=account, dedup_key=key, queued_at=now)
+            busy[account] += 1
+
+    async def _again(self, m: dict[str, Any], it: dict[str, Any], replies: dict[int, int], why: str) -> None:
+        """A command that did not go: to another account (that account is left out of this mailing), at most 3 times."""
+        if it["account_id"] is not None:
+            await self.svc.db.pool.execute(
+                "UPDATE if_mailings SET replies = replies || jsonb_build_object($2::text, -1) WHERE id = $1",
+                m["id"], str(it["account_id"]))
+            replies.pop(int(it["account_id"]), None)
+        if it["tries"] >= 3:
+            await self._set(it["id"], "failed", why)
+        else:
+            await self._set(it["id"], "wait", None, tries=it["tries"] + 1, account_id=None)
+
+    async def _replies(self, m: dict[str, Any]) -> dict[int, int]:
+        """Every active user account of the pool in the group info -> its number of the text of the mailing (in a
+        supergroup the same for all; in an ordinary group each finds its copy once, by one read of its history)."""
+        chat, sender = int(m["info_chat"]), int(m["account_id"])
+        known = {int(a): int(v) for a, v in (json.loads(m["replies"]) if isinstance(m["replies"], str)
+                                            else m["replies"] or {}).items()}
+        accounts = self.svc.accounts()
+        users = [a for a in self.svc.chats().get(chat, ([], None))[0] if accounts.get(a) == "user"]
+        changed = False
+        for a in users:
+            if a in known:
+                continue
+            if a == sender or chat < -SUPERGROUP:
+                known[a] = int(m["text_msg"])
+            else:
+                found = await self._copy(a, chat, sender, m)
+                if found is None:
+                    continue  # not now (a read waits): the next tick
+                known[a] = found
+            changed = True
+        if changed:
+            await self.svc.db.pool.execute("UPDATE if_mailings SET replies = $2::jsonb WHERE id = $1", m["id"],
+                                           json.dumps({str(a): v for a, v in known.items()}))
+        return {a: v for a, v in known.items() if v > 0 and a in users}
+
+    async def _copy(self, account: int, chat: int, sender: int, m: dict[str, Any]) -> int | None:
+        """The number of the text of the mailing as `account` sees it: its history after the last message it knows
+        there; -1 - not found (the account is left out); None - try later."""
+        if self.svc.read_history is None:
+            return -1
+        pool = self.svc.db.pool
+        after = int(await pool.fetchval(
+            "SELECT greatest(coalesce((SELECT max(delivered_msg_id) FROM outbound_tasks WHERE chat_id = $1 AND "
+            "account_id = $2 AND created_at < $3), 0), coalesce((SELECT max(msg_id) FROM messages WHERE "
+            "chat_id = $1 AND account_id = $2 AND msg_date < $3), 0))", chat, account, m["created_at"]) or 0)
+        want = (m["plain"] or "").strip()
+        try:
+            for _ in range(COPY_PAGES):
+                events = await self.svc.read_history(account, chat, after, 100)
+                for ev in events:
+                    text = (ev.plain if ev.plain is not None else ev.text) or ""
+                    if ev.sender_id == sender and text.strip() == want:
+                        return int(ev.msg_id)
+                if not events:
+                    return -1
+                after = max(int(ev.msg_id) for ev in events)
+        except FloodWait:
+            return None
+        except TelegramError as exc:
+            log.info("IF: account %s does not read the group info: %s", account, exc.code)
+            return -1
+        return -1
 
     async def _answer(self, m: dict[str, Any], it: dict[str, Any], now: datetime, cfg: IFConfig) -> None:
-        """The platform answers a command with a message to it: «Сообщение отправлено пользователю …» or
-        «Пользователь с id … не найден». No answer in time - the command went, the player is counted as sent."""
+        """The platform answers a command with a message about its player: «Сообщение отправлено пользователю …» or
+        «Пользователь с id … не найден». Found by the TGID (the copy of the answer kept may be of another account,
+        with its own numbers). No answer in time - the command went, the player is counted as sent."""
         reply = await self.svc.db.pool.fetchval(
-            "SELECT text FROM messages WHERE chat_id = $1 AND reply_to = $2 AND event = 'new' "
-            "AND ingest_id > (SELECT max(ingest_id) FROM messages) - $3 ORDER BY ingest_id LIMIT 1",
-            int(m["info_chat"]), int(it["msg_id"]), REPLY_WINDOW)  # no index by reply_to: only the fresh tail
+            "SELECT text FROM messages WHERE chat_id = $1 AND event = 'new' AND msg_date >= $2 "
+            "AND NOT (sender_id = ANY($3::bigint[])) AND text ~ ('(^|\\D)' || $4 || '(\\D|$)') "
+            "ORDER BY ingest_id LIMIT 1", int(m["info_chat"]), it["delivered_at"] - timedelta(seconds=5),
+            list(self.svc.accounts()), str(it["tg_id"]))
         if reply is not None:
             if NOT_FOUND in str(reply).lower():
                 await self._set(it["id"], "failed", str(reply)[:200])
@@ -260,3 +355,13 @@ class InformatorModule(Module):
 def _entities(value: Any) -> list[dict[str, Any]]:
     data = json.loads(value) if isinstance(value, str) else value
     return list(data or [])
+
+
+async def _cancel(pool: Any, key: str) -> bool:
+    """As /cancel does: a task not being sent is finished (a worker that wakes for it drops it)."""
+    done = await pool.fetchval(
+        "UPDATE outbound_tasks SET status = 'cancelled', reason_code = $2, finished_at = now(), "
+        "cancelled_by = 'informator', wait_until = NULL "
+        "WHERE dedup_key = $1 AND finished_at IS NULL AND stage <> 'sending' RETURNING id",
+        key, str(Reason.CANCELLED_BY_USER))
+    return done is not None
