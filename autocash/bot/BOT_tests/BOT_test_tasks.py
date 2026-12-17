@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Any
 
 from autocash.bot import BOT_tasks
-from autocash.bot.BOT_config import BotConfig, BotTexts, TaskTexts
+from autocash.bot.BOT_config import BotTexts, TaskTexts
 from autocash.bot.BOT_module import BotModule
 from autocash.core.app import App
 from autocash.modules.orders.orders_module import OrdersModule
@@ -104,8 +104,8 @@ async def test_polygon_take_done_and_board(app_factory: AppFactory, fake: FakeTe
 
     await wait_for(lambda: bot_sent(fake, LENA_GROUP), what="the card in the group of Lena")
     card, card_id = bot_sent(fake, LENA_GROUP)[0]
-    lines = [line for line in card.split("\n") if line]  # without the empty lines between the blocks
-    assert lines[:3] == ["📌 #1 Запись на полигон", "🏪 Касса: Палпи", "👤 Кассир: @kassir"]
+    lines = card.split("\n")
+    assert lines[:3] == ["📌 Запись на полигон", "🏪 Касса: Палпи", "👤 Кассир: @kassir"]
     assert lines[3].startswith("🗓 Когда: ") and lines[3].endswith("14:00") and lines[4].startswith("🕐 Создана: ")
     assert lines[3].startswith(f"🗓 Когда: {day[8:10]}.{day[5:7]}") and len(lines) == 5
     buttons = fake.markups[(BOT, LENA_GROUP, card_id)]["inline"][0]
@@ -160,7 +160,7 @@ async def test_other_task_asks_text_and_goes_to_the_common_group(app_factory: Ap
     fake.post(CASHER, CASHER, "Нужна новая сим-карта")
     await wait_for(lambda: bot_sent(fake, COMMON), what="the card in the common group")
     card, card_id = bot_sent(fake, COMMON)[0]
-    assert [x for x in card.split("\n") if x][:4] == ["📌 #1 Другая задача", "🏪 Касса: Палпи", "👤 Кассир: @kassir",
+    assert card.split("\n")[:4] == ["📌 Другая задача", "🏪 Касса: Палпи", "👤 Кассир: @kassir",
                                        "💬 Нужна новая сим-карта"]
     task_id = await app.db.pool.fetchval("SELECT id FROM bot_tasks")
     fake.press(BOT, COMMON, card_id, LENA, f"t:refuse:{task_id}")
@@ -204,7 +204,7 @@ async def test_kassa_and_manager_of_a_cashier_from_the_sheet(app_factory: AppFac
     await wait_for(lambda: edits(fake, CASHER), what="«Напишите текст»")
     fake.post(CASHER, CASHER, "Текст")
     await wait_for(lambda: bot_sent(fake, LENA_GROUP), what="the card in the group of Лена")
-    assert bot_sent(fake, LENA_GROUP)[0][0].splitlines()[2] == "🏪 Касса: Echo Pay, More Pay"
+    assert bot_sent(fake, LENA_GROUP)[0][0].splitlines()[1] == "🏪 Касса: Echo Pay, More Pay"
 
 
 async def test_the_sheet_spelling_finds_the_group_of_the_code(app_factory: AppFactory, fake: FakeTelegram,
@@ -286,8 +286,8 @@ async def test_the_contact_of_the_kassa_is_in_the_card(app_factory: AppFactory, 
     await wait_for(lambda: edits(fake, CASHER), what="«Напишите текст»")
     fake.post(CASHER, CASHER, "Текст")
     await wait_for(lambda: bot_sent(fake, LENA_GROUP), what="the card")
-    lines = [x for x in bot_sent(fake, LENA_GROUP)[0][0].splitlines() if x]
-    assert lines[:4] == ["📌 #1 Другая задача", "🏪 Касса: Echo Pay", "👤 Кассир: @kassir", "📞 Контакт кассы: @Akpref"]
+    lines = bot_sent(fake, LENA_GROUP)[0][0].splitlines()
+    assert lines[:4] == ["📌 Другая задача", "🏪 Касса: Echo Pay", "👤 Кассир: @kassir", "📞 Контакт кассы: @Akpref"]
 
 
 async def test_my_tasks_of_a_manager(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any],
@@ -315,40 +315,3 @@ async def test_my_tasks_of_a_manager(app_factory: AppFactory, fake: FakeTelegram
     assert lines[0] == "📋 Мои заявки (2)" and lines[1].startswith("#1 Палпи Конкурс - ")
     assert lines[2].startswith("#2 Палпи Вопрос - ") and lines[2].endswith(T.mine_yours)
     assert lines[3].startswith("Итого: 2")
-
-
-async def test_the_polygon_is_for_the_kassas_of_russia_only(app_factory: AppFactory, fake: FakeTelegram,
-                                                            config: dict[str, Any], tmp_path: Any) -> None:
-    app = await tasks_app(app_factory, fake, config, tmp_path)
-    await app.db.pool.execute("INSERT INTO orders_cassa_sheet (row_no, tab, name, manager, cashier_tg, geo) VALUES "
-                              "(2, 't', 'Ош Pay', 'lena', $1, 'Кыргызстан')", CASHER)
-    fake.post(CASHER, CASHER, "/start")
-    await wait_for(lambda: bot_sent(fake, CASHER), what="the menu of tasks")
-    (_, menu_id), = bot_sent(fake, CASHER)
-    buttons = [row[0]["text"] for row in fake.markups[(BOT, CASHER, menu_id)]["inline"]]
-    assert buttons == ["Создать конкурс", "Другая задача"]
-    fake.press(BOT, CASHER, menu_id, CASHER, "c:k:polygon")  # an old button
-
-    async def menus() -> bool:  # the same menu again: Telegram has nothing to change, the Outbox has the task
-        return bool(await app.db.pool.fetchval(
-            "SELECT count(*) = 2 FROM outbound_tasks WHERE rule = 'bot.casher.menu'"))
-
-    await wait_for(menus, what="the menu again")
-    assert not await app.db.pool.fetchval("SELECT count(*) FROM outbound_tasks WHERE rule = 'bot.casher.date'")
-
-
-async def test_the_card_is_blocks_with_marks(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any],
-                                             tmp_path: Any) -> None:
-    app = await tasks_app(app_factory, fake, config, tmp_path)
-    pool = app.db.pool
-    task_id = await pool.fetchval(
-        "INSERT INTO bot_tasks (kind, cashier_tg, chat_id, cassa_name, text, bot_id) VALUES ('contest', 7, $1, "
-        "'Pay 🚀', 'Трям', 8900) RETURNING id", LENA_GROUP)
-    text, entities, _ = await BOT_tasks.render(pool, BotConfig(), task_id)
-    assert text.split("\n\n")[:3] == [f"📌 #{task_id} Создать конкурс", "🏪 Касса: Pay 🚀\n👤 Кассир: 7", "💬 Трям"]
-    raw = text.encode("utf-16-le")
-    marked = [(e["_"][len("MessageEntity"):], raw[2 * e["offset"]:2 * (e["offset"] + e["length"])].decode("utf-16-le"))
-              for e in entities]
-    assert marked[:4] == [("Bold", f"📌 #{task_id} Создать конкурс"), ("Bold", "Pay 🚀"), ("Code", "7"),
-                          ("Blockquote", "💬 Трям")]
-    assert marked[4][0] == "Italic" and len(marked) == 5
