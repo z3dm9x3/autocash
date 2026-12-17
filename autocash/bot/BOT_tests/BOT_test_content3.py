@@ -73,7 +73,7 @@ async def group_dialog(fake: FakeTelegram, pool: Any) -> int:
 async def test_the_dialog_in_the_group_cbc(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any],
                                            tmp_path: Any) -> None:
     publish.forget()
-    app = await content_app(app_factory, fake, config, tmp_path)
+    app = await content_app(app_factory, fake, config, tmp_path, contest=True)
     pool = app.db.pool
     await group_dialog(fake, pool)
     # the text went to cbcdb as a forward of the user account (custom emoji kept)
@@ -122,6 +122,10 @@ async def test_the_dialog_in_the_group_cbc(app_factory: AppFactory, fake: FakeTe
     await wait_for(lambda: any(a == ACCOUNT and c == PROMO5 and m == post for a, c, m, _ in fake.edits),
                    what="the edit")
     assert fake.chats[PROMO5].messages[-1].entities == EMOJI
+    # Promo #5 is the source of contests: the post of Content (and its edit) opens none (the live test, 2026-12-17)
+    await wait_for(lambda: pool.fetchval("SELECT state = 'done' FROM cbc.post_edits"), what="the edit done")
+    assert not await pool.fetchval("SELECT count(*) FROM cbc.contests")
+    assert not await pool.fetchval("SELECT count(*) FROM cbc.contest_skips")
 
 
 async def test_no_admin_deletes_the_post(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any],

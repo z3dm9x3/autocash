@@ -50,10 +50,14 @@ def buttons(fake: FakeTelegram, chat_id: int, msg_id: int) -> list[str]:
     return [b.get("data") or b.get("url") or "" for row in fake.markups[(BOT, chat_id, msg_id)]["inline"] for b in row]
 
 
-async def content_app(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any], tmp_path: Any) -> App:
+async def content_app(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any], tmp_path: Any,
+                      contest: bool = False) -> App:
     env = tmp_path / "bot.env"
     env.write_text("BOT_TOKEN=1:x\n", encoding="utf-8")
-    config["modules"] = {"role_manager": {}, "cbc": {"config": {"command": "/mailing", "channel": PROMO5}},
+    cbc: dict[str, Any] = {"command": "/mailing", "channel": PROMO5}
+    if contest:  # Promo #5 is the source of contests too (as live, D-CBC-17)
+        cbc["contest"] = {"source": PROMO5, "target": PROMO7, "delay_s": 1}
+    config["modules"] = {"role_manager": {}, "cbc": {"config": cbc},
                          "bot": {"config": {"env_file": str(env)}}}
     fake.client(BOT, "bot")
     for user in (MANAGER, PLAIN):

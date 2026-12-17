@@ -1044,6 +1044,11 @@ class CBContentModule(Module):
                 ev.chat_id, ev.msg_id):
             return
         text = _plain(ev)
+        if await pool.fetchval(  # a post of Content itself (D-BOT-12) - and its edit - is no contest
+                "SELECT 1 FROM outbound_tasks WHERE chat_id = $1 AND module = $2 AND rule = 'cbc.content' "
+                "AND created_at > now() - interval '1 day' AND (delivered_msg_id = $3 OR text = $4) LIMIT 1",
+                ev.chat_id, NAME, ev.msg_id, text):
+            return
         account = self._contest_account(contest)
         if account is None:
             await self._contest_skip(ev, "нет активного аккаунта, который состоит в обоих каналах")
