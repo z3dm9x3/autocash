@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -259,6 +260,17 @@ class CBContentModule(Module):
             _reply(ctx, f"{PREFIX}: команда /{COMMAND} работает только в группе с ролью {ROLE}")
             return
         in_db = role == DB_ROLE
+        if in_db and rec.reply_to is not None and _DEL_REPLY.match(rec.text or ""):
+            # /cbc del as an answer to a card (customer 2026-12-17): the record of the card goes - a text, a picture,
+            # a link, an address of Content - with its card and the command itself; the answer only if refused.
+            ctx.drafts.append(OutboundDraft(
+                chat_id=rec.chat_id, text="", rule="cbc.remove", action="delete", target_msg_id=rec.msg_id,
+                prefer_account=rec.account_id, priority=PRIORITY, dedup_key=f"{NAME}:db:{rec.trace_id}:remove"))
+            async with self._lock:
+                refused = await self._del_by_card(rec.chat_id, int(rec.reply_to), rec.sender_id or 0)
+            if refused:
+                _reply(ctx, refused, ttl=True)
+            return
         if in_db:  # the command goes after 3 minutes, as its answer (D-CBC-12)
             ctx.drafts.append(OutboundDraft(
                 chat_id=rec.chat_id, text="", rule="cbc.remove", action="delete", target_msg_id=rec.msg_id,
@@ -459,6 +471,39 @@ class CBContentModule(Module):
         log.info("CBC: picture %s deleted by %s", pic_id, author)
         self.svc.notify(as_card(f"{PREFIX}: изображение №{pic_id} удалено ({author})", logcard.SUCCESS))
         return f"{PREFIX} ✅ изображение №{pic_id} удалено"
+
+    async def _del_by_card(self, chat: int, msg: int, author: int) -> str | None:
+        """/cbc del as an answer to a card in cbcdb (or to its info message): the text, the picture, the link or the
+        address of Content of that card goes with it. None - done; else why not."""
+        pool = self.svc.db.pool
+        text_id = await pool.fetchval("SELECT id FROM cbc.texts WHERE card_chat = $1 AND $2 IN (card_msg, info_msg)",
+                                      chat, msg)
+        if text_id is not None:
+            answer = await self._del_text(int(text_id), author)
+            return None if "✅" in answer else answer
+        pic_id = await pool.fetchval("SELECT id FROM cbc.pics WHERE card_chat = $1 AND $2 IN (card_msg, info_msg)",
+                                     chat, msg)
+        if pic_id is not None:
+            answer = await self._del_pic(int(pic_id), author)
+            return None if "✅" in answer else answer
+        link = await pool.fetchrow("DELETE FROM cbc.links WHERE card_chat = $1 AND $2 IN (card_msg, info_msg) "
+                                   "RETURNING *", chat, msg)
+        if link is not None:
+            await self._drop_card(dict(link), f"link:{link['id']}:{int(link['created_at'].timestamp())}")
+            self.svc.notify(as_card(f"{PREFIX}: ссылка №{link['id']} удалена ({author})", logcard.SUCCESS))
+            return None
+        target = await pool.fetchrow("SELECT * FROM cbc.content_targets WHERE card_chat = $1 AND card_msg = $2",
+                                     chat, msg)
+        if target is not None:
+            busy = await pool.fetchval("SELECT id FROM cbc.runs WHERE ctarget = $1 AND state = ANY($2::text[]) "
+                                       "ORDER BY id LIMIT 1", target["code"], list(OPEN))
+            if busy is not None:
+                return f"{PREFIX}: адрес «{target['title']}» нужен рассылке #{busy}: сначала /cbc del {busy}"
+            await pool.execute("DELETE FROM cbc.content_targets WHERE code = $1", target["code"])
+            await self._drop_card({"card_chat": chat, "card_msg": msg, "info_msg": None}, f"source:{target['code']}")
+            self.svc.notify(as_card(f"{PREFIX}: адрес «{target['title']}» удалён ({author})", logcard.SUCCESS))
+            return None
+        return f"{PREFIX}: это не карточка базы (текст, изображение, ссылка или адрес)"
 
     async def _drop_card(self, row: dict[str, Any], name: str) -> None:
         """The card and its info message out of cbcdb (D-CBC-12)."""
@@ -1815,6 +1860,9 @@ def _reply(ctx: Context, text: str, entities: list[dict[str, Any]] | None = None
     draft.priority = PRIORITY
     if ttl:
         draft.delete_after_s = DB_TTL_S
+
+
+_DEL_REPLY = re.compile(r"^\s*/cbc(?:@\w+)?\s+del\s*$", re.IGNORECASE)  # /cbc del as an answer to a card
 
 
 def _card_key(kind: str, row: dict[str, Any], chat: int) -> str:

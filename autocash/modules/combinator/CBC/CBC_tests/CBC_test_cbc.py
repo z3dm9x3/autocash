@@ -684,3 +684,30 @@ async def test_a_bot_of_the_pool_publishes_the_contest_and_a_user_account_sends_
     await wait_for(lambda: [m.sender_id for m in fake.chats[TARGET].messages] == [POOL_BOT], what="the bot posts")
     await wait_for(lambda: len(fake.chats[BOT].messages) == 2, what="to the bot of the kassa")
     assert {m.sender_id for m in fake.chats[BOT].messages} == {ACCOUNT}
+
+
+async def test_del_as_an_answer_to_a_card(app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any]) -> None:
+    """/cbc del as an answer to a card in cbcdb (customer 2026-12-17): the text, the link of that card go with the card,
+    its info and the command; a message that is not a card - refused."""
+    app = await cbc_app(app_factory, fake, cfg, db=True)
+    pool = app.db.pool
+    await pool.execute("INSERT INTO cbc.texts (id, plain, entities, links, chat_id, src_msg, author, how) "
+                       "VALUES (1, 'Текст', '[]', 0, $1, 1, $2, 'content')", DB, ADMIN)
+    await pool.execute("INSERT INTO cbc.links (url, author) VALUES ('https://t.me/x/1', $1)", ADMIN)
+    await wait_for(lambda: pool.fetchval("SELECT card_msg IS NOT NULL AND info_msg IS NOT NULL FROM cbc.texts"),
+                   what="the card of the text", timeout=30)
+    await wait_for(lambda: pool.fetchval("SELECT card_msg IS NOT NULL FROM cbc.links"), what="the card of the link",
+                   timeout=30)
+    text = await pool.fetchrow("SELECT card_msg, info_msg FROM cbc.texts")
+    link = await pool.fetchval("SELECT card_msg FROM cbc.links")
+
+    command = fake.post(DB, ADMIN, "/cbc del", reply_to=text["info_msg"])  # the info message counts too
+    await wait_for(lambda: pool.fetchval("SELECT count(*) = 0 FROM cbc.texts"), what="the text deleted")
+    await wait_for(lambda: {text["card_msg"], text["info_msg"], command.id_for(ACCOUNT)}
+                   <= {m for _, c, m in fake.deletes if c == DB}, what="the card, its info and the command gone")
+    assert await pool.fetchval("SELECT count(*) FROM cbc.texts_deleted") == 1
+    fake.post(DB, ADMIN, "/cbc del", reply_to=link)
+    await wait_for(lambda: pool.fetchval("SELECT count(*) = 0 FROM cbc.links"), what="the link deleted")
+    other = fake.post(DB, ADMIN, "просто сообщение")
+    fake.post(DB, ADMIN, "/cbc del", reply_to=other.id_for(ACCOUNT))
+    await wait_for(lambda: any("не карточка базы" in m.text for m in fake.chats[DB].messages), what="refused")
