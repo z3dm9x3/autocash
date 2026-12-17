@@ -156,6 +156,15 @@ async def test_no_admin_deletes_the_post(app_factory: AppFactory, fake: FakeTele
     assert await pool.fetchval("SELECT state FROM cbc.post_edits WHERE run_id = $1", run["id"]) == "failed"
 
 
+async def test_an_operator_on_an_account_of_the_pool(app_factory: AppFactory, fake: FakeTelegram,
+                                                     config: dict[str, Any], tmp_path: Any) -> None:
+    """/start typed by hand on an account of the pool in the group cbc is the menu too (the live test 2026-12-17)."""
+    publish.forget()
+    await content_app(app_factory, fake, config, tmp_path)
+    fake.post(GROUP, ACCOUNT, "/start")
+    await group_answer(fake, TEXTS.menu, 0)
+
+
 def test_dates_and_the_schedule_in_words() -> None:
     today = date(2026, 12, 17)
     assert content.dates_of("16.12", today) == [date(2027, 12, 16)]  # gone this year: the next one

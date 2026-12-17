@@ -121,7 +121,9 @@ class BotModule(Module):
         if event.kind != "new" or event.chat_id is None:
             return
         if event.chat_id < 0:
-            if self._reader(event.chat_id) == event.account_id and event.sender_id not in self.svc.accounts():
+            # a person, or an account of the pool typed by hand (an operator); what Autocash sent itself - no
+            if self._reader(event.chat_id) == event.account_id and (
+                    event.sender_id not in self.svc.accounts() or origin == "human"):
                 self._spawn(self._group_message(event), "bot-group")
             return
         if event.sender_id != event.chat_id or not self.is_bot(event.account_id):
