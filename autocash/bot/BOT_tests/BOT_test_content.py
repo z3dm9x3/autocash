@@ -151,8 +151,8 @@ async def test_channel_mailing_with_picture(app_factory: AppFactory, fake: FakeT
     await wait_for(lambda: bot_sent(fake, PROMO5), what="the post in the channel")
     text, post = bot_sent(fake, PROMO5)[0]
     assert text == "Акция! Забирай бонус"
-    assert fake.markups[(BOT, PROMO5, post)]["inline"] == [[{"text": "Участвовать",
-                                                              "url": "https://t.me/mbkassa_rucash_bot"}]]
+    assert fake.markups[(BOT, PROMO5, post)]["inline"] == [[{
+        "text": "Участвовать", "url": "https://t.me/mbkassa_rucash_bot", "style": "success"}]]  # green
     assert fake.chats[PROMO5].messages[-1].media_type == "photo"
     # right after, the user account - an admin of the channel - edits the text in; the button of the bot stays
     await wait_for(lambda: any(a == ACCOUNT and c == PROMO5 and m == post for a, c, m, _ in fake.edits),

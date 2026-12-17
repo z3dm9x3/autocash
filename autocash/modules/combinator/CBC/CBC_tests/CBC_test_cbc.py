@@ -29,7 +29,7 @@ TEMPLATE = "🔥 Новая раздача! Жми ссылка и забира�
 
 @pytest.fixture
 def cfg(config: dict[str, Any]) -> dict[str, Any]:
-    config["modules"] = {"cbc": {"config": {"next_wait_s": 3}}}
+    config["modules"] = {"cbc": {"config": {"next_wait_s": 3, "intake": True}}}
     config["users"] = {ADMIN: ["admin"]}
     config["sources"] = [*config["sources"], {"chat_id": CHANNEL, "name": "content", "policy": "ignore"}]
     return config

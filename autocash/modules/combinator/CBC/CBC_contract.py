@@ -372,9 +372,9 @@ class ContentRun:
 async def content_runs(pool: Any) -> list[ContentRun]:
     rows = await pool.fetch(
         "SELECT r.id, r.sched, r.sday, r.son, r.clock, r.run_at, r.pic_id, r.plain, r.author, "
-        "coalesce(t.title, r.ctarget) AS title FROM cbc.runs r "
+        "coalesce(t.title, r.ctarget, 'бот кассы (/cbc)') AS title FROM cbc.runs r "
         "LEFT JOIN cbc.content_targets t ON t.code = r.ctarget "
-        "WHERE r.how = $1 AND r.state = 'queued' AND r.cancel_req IS NULL ORDER BY r.id", HOW)
+        "WHERE (r.how = $1 OR r.kind = 'post') AND r.state = 'queued' AND r.cancel_req IS NULL ORDER BY r.id", HOW)
     out = []
     for r in rows:
         when = When(r["sched"] or ONCE, day=r["sday"], on=r["son"])

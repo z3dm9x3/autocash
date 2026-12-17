@@ -81,6 +81,7 @@ from autocash.modules.combinator.CBC.CBC_text import (
     channel_ref,
     describe,
     fill,
+    first_line,
     first_moment,
     listing,
     matches_trigger,
@@ -135,6 +136,9 @@ class CBCConfig(BaseModel):
     # (D-CBC-7). Not read by the core.
     channel: int | str = "@mbkassarucash"
     bot: str = "@mbkassa_rucash_bot"  # the receiver: @username or a marked id
+    # A message sent or forwarded to cbcdb by hand becomes a text / a picture (D-CBC-13). Off since 2026-12-17
+    # (customer): texts and pictures come only through the bot (Content, «Добавить источник») and /cbc addtext|addpic.
+    intake: bool = False
     command: str = "/mailing"  # sent as an answer to the post in the bot dialog; one for every template
     # {channel}: the id without -100 (t.me/c: members only); {username}: the public name; {post}: the number
     link: str = "https://t.me/c/{channel}/{post}"
@@ -166,6 +170,7 @@ class CBContentModule(Module):
         self._bg: set[asyncio.Task[Any]] = set()
         self._cleaned = 0.0
         self._channel: tuple[str, int] | None = None  # @username -> its marked id, once resolved
+        self._resolving: asyncio.Task[None] | None = None  # the read of the channel: in the background
         # The worker, /cbc del, deltext and delpic change runs, texts and pictures one at a time (D-CBC-9).
         self._lock = asyncio.Lock()
         # Watchers that watch (D-CBC-14): the marked id of a channel -> their runs; renewed every tick.
@@ -523,7 +528,10 @@ class CBContentModule(Module):
     async def periodic(self) -> None:
         pool = self.svc.db.pool
         cfg = self.cfg()
-        await self._resolve_channel(cfg)
+        if self._channel_id(cfg) is None and (self._resolving is None or self._resolving.done()):
+            # In the background (2026-12-17): at a start the reads of the pool are busy for minutes, and the sends of
+            # the runs - Content needs no channel - must not wait for it.
+            self._resolving = asyncio.create_task(self._resolve_channel(cfg), name="cbc-channel")
         if time.time() - self._cleaned > CLEAN_EVERY_S:
             self._cleaned = time.time()
             await pool.execute("DELETE FROM cbc.inbox WHERE received_at < now() - make_interval(secs => $1)",
@@ -858,6 +866,8 @@ class CBContentModule(Module):
     async def _intake(self) -> None:
         """A message sent or forwarded to cbcdb, that no /cbc addtext|addpic there took, becomes a text or a
         picture: a run of its own, without a report (the card is the answer)."""
+        if not self.cfg().intake:
+            return
         pool = self.svc.db.pool
         db_chats = [c for c in self.svc.chats() if c < 0 and self._role(c) == DB_ROLE]
         if not db_chats:
@@ -867,7 +877,13 @@ class CBContentModule(Module):
                 "AND received_at < now() - make_interval(secs => $2) AND NOT EXISTS ("
                 " SELECT 1 FROM cbc.runs r WHERE r.chat_id = i.chat_id AND r.author = i.sender_id "
                 " AND r.how = 'command' AND r.kind = ANY($3::text[]) AND r.state = 'wait' "
-                " AND r.cmd_msg_id < i.msg_id) ORDER BY msg_id", db_chats, INTAKE_AFTER_S, list(ADDS)):
+                " AND r.cmd_msg_id < i.msg_id) "
+                # A message the pool itself put there (a card, its info, a forward of Content) is no new text: it
+                # is told apart by the Outbox, not by the text - a custom emoji makes the text differ (2026-12-17: a
+                # card taken as a new text made a card again, a loop).
+                "AND NOT EXISTS (SELECT 1 FROM outbound_tasks o WHERE o.chat_id = i.chat_id "
+                " AND o.delivered_msg_id = i.msg_id AND o.account_id = i.account_id) "
+                "ORDER BY msg_id", db_chats, INTAKE_AFTER_S, list(ADDS)):
             # A picture with a text is both: a picture and a text, each with its card (D-CBC-13).
             picture = msg["media_type"] in PICTURES
             kinds = ([ADDPIC] if picture else []) + ([ADDTEXT] if not picture or msg["plain"].strip() else [])
@@ -1552,7 +1568,8 @@ class CBContentModule(Module):
                 raise Refused(f"{need} не состоит в «{tgt['title']}»" + (" и в cbc db" if media[0] else ""))
             account = ready[0][1]
             await self._set(run, account_id=account, target=chat)
-            markup = {"inline": [[{"text": BUTTON, "url": run["button_url"]}]]} if run["button_url"] else None
+            markup = ({"inline": [[{"text": BUTTON, "url": run["button_url"], "style": "success"}]]}  # green
+                      if run["button_url"] else None)
             if accounts.get(account) == "bot":
                 entities = publish.for_bot(entities)  # an admin edits the custom emoji in right after (D-BOT-12)
             await self._outbox(OutboundDraft(
@@ -1589,6 +1606,27 @@ class CBContentModule(Module):
         self.svc.notify(as_card(f"{PREFIX}: Content #{run['id']} отменён в боте ({run['cancel_req']})",
                                 logcard.SUCCESS))
 
+    async def _sent_card(self, run: dict[str, Any], at: datetime, cfg: CBCConfig) -> None:
+        """Every send of CBC that went (Content and /cbc) - a card in the work group cbc (customer 2026-12-17)."""
+        group = self._work_group()
+        if group is None:
+            return
+        pool = self.svc.db.pool
+        where: str | None = None
+        if run["how"] == CONTENT:
+            where = await pool.fetchval("SELECT title FROM cbc.content_targets WHERE code = $1", run["ctarget"])
+        post = await pool.fetchval("SELECT msg_id FROM cbc.post_edits WHERE run_id = $1 AND at = $2", run["id"], at)
+        start = first_line(run["plain"] or "")
+        local = at.astimezone(ZoneInfo(cfg.timezone))
+        card = (logcard.card(PREFIX, f"📤 Рассылка №{run['id']} отправлена", logcard.SUCCESS)
+                .row("куда", where or self.cfg().bot or "бот")
+                .row("когда", f"{local:%d.%m %H:%M}")
+                .row("пост", logcard.Msg("открыть", int(run["target"]), int(post)) if post and run["target"] else "")
+                .row("текст", f"«{start}»" if start else "без текста"))
+        text, entities = card.render()
+        await self._outbox(OutboundDraft(chat_id=group, text=text, entities=entities, rule="cbc.sent", kind="notify",
+                                         dedup_key=f"{NAME}:{run['id']}:sent:{int(at.timestamp())}"))
+
     async def _content_told(self, run: dict[str, Any], text: str, key: str, *, pin: bool = False) -> None:
         """A failure of a mailing of Content: to the work group cbc (the bot dialog of its author is not ours); an
         important one is pinned (D-BOT-12)."""
@@ -1613,6 +1651,7 @@ class CBContentModule(Module):
             run["id"], at, ok, error)
         if ok:
             await self._set(run, sent=run["sent"] + 1, last_at=at)
+            await self._sent_card(run, at, cfg)
         else:
             local = at.astimezone(ZoneInfo(cfg.timezone))
             log.info("CBC: run %s, the send of %s failed: %s", run["id"], at, error)

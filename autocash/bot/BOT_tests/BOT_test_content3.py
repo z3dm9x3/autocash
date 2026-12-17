@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -28,6 +29,7 @@ from autocash.bot.BOT_tests.BOT_test_content import (
 )
 from autocash.bot.BOT_tests.BOT_test_content import T as TEXTS
 from autocash.modules.combinator.CBC import CBC_publish as publish
+from autocash.modules.combinator.CBC.CBC_module import INTAKE_AFTER_S
 from tests.conftest import ACCOUNT, AppFactory
 from tests.fake_telegram.server import FakeTelegram
 from tests.helpers import wait_for
@@ -93,7 +95,8 @@ async def test_the_dialog_in_the_group_cbc(app_factory: AppFactory, fake: FakeTe
     press(fake, freq, "h:15")
     await wait_for(lambda: pool.fetchval("SELECT clocks @> '{12:00,15:00}' FROM bot_content_drafts WHERE tg_id = $1",
                                          WRITER), what="two times")
-    assert "✅12" in [b["text"] for row in fake.markups[(BOT, GROUP, freq)]["inline"] for b in row]
+    await wait_for(lambda: "✅12" in [b["text"] for row in fake.markups[(BOT, GROUP, freq)]["inline"] for b in row],
+                   what="the hour marked")
     press(fake, freq, "hd")
     tomorrow = datetime.now(UTC).astimezone(TZ).date() + timedelta(days=1)
     words = content.when_text("once", [tomorrow], [], ["12:00", "15:00"])
@@ -109,6 +112,9 @@ async def test_the_dialog_in_the_group_cbc(app_factory: AppFactory, fake: FakeTe
     await group_answer(fake, f"{TEXTS.approved}\n№1", n)
     text = await pool.fetchrow("SELECT * FROM cbc.texts WHERE how = 'content'")
     assert (text["card_chat"], text["card_msg"], text["author"]) == (DB, copy.id_for(ACCOUNT), WRITER)
+    # the forward in cbcdb is the card of the text, not a new text of CBC (2026-12-17: a loop of cards)
+    await asyncio.sleep(INTAKE_AFTER_S + 2)
+    assert await pool.fetchval("SELECT count(*) FROM cbc.texts") == 1
     run = await pool.fetchrow("SELECT * FROM cbc.runs WHERE how = 'content'")
     assert (run["sched"], list(run["clock"]), run["son"], run["author"]) == ("once", ["12:00", "15:00"], tomorrow,
                                                                             WRITER)
@@ -125,6 +131,11 @@ async def test_the_dialog_in_the_group_cbc(app_factory: AppFactory, fake: FakeTe
     # Promo #5 is the source of contests: the post of Content (and its edit) opens none (the live test, 2026-12-17)
     await wait_for(lambda: pool.fetchval("SELECT state = 'done' FROM cbc.post_edits"), what="the edit done")
     assert not await pool.fetchval("SELECT count(*) FROM cbc.contests")
+    # a card of the send in the group cbc: the number, where, when, the post, the start of the text
+    await wait_for(lambda: any(x.startswith("[CBC]") and "Рассылка №1 отправлена" in x for x, _ in group_sent(fake)),
+                   what="the card of the send")
+    card = next(x for x, _ in group_sent(fake) if "Рассылка №1 отправлена" in x)
+    assert "TESTCASH Promo #5" in card and f"«{TEXT}»" in card
     assert not await pool.fetchval("SELECT count(*) FROM cbc.contest_skips")
 
 

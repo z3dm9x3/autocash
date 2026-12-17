@@ -6,6 +6,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -31,6 +32,7 @@ MIGRATIONS = {
     "autosup_1_0": ROOT / "autocash/modules/autosup_1_0/AS_migrations",
     "informator": ROOT / "autocash/modules/informator/IF_migrations",
     "bot": ROOT / "autocash/bot/BOT_migrations",
+    "orders": ROOT / "autocash/modules/orders/orders_migrations",  # the geo of a cashier (D-BOT-14)
 }
 BOT_ID = 900
 INCOME = -1001000000900
@@ -42,6 +44,8 @@ CFG = BotConfig(botsup=BotsupConfig(operator_hours="00:00-24:00"))  # the operat
 class Runtime:
     def __init__(self, groups: dict[int, str]) -> None:
         self.groups = groups
+
+    config = SimpleNamespace(modules={})  # no sheet of the kassas
 
     def group_role(self, chat_id: int) -> str | None:
         return self.groups.get(chat_id)
@@ -87,7 +91,8 @@ class Chat:
 async def db(pg_dsn: str) -> AsyncIterator[Database]:
     database = Database(pg_dsn)
     await database.connect()
-    await database.migrate(MIGRATIONS, {"autosup_1_0": ("ticket_system",), "bot": ("informator",)})
+    await database.migrate(MIGRATIONS, {"autosup_1_0": ("ticket_system",), "bot": ("informator", "orders"),
+                                        "orders": ("role_manager", "players")})
     yield database
     await database.close()
 

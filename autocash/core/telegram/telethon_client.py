@@ -178,7 +178,8 @@ def reply_markup_of(markup: dict[str, Any] | None) -> Any:
         return types.ReplyKeyboardHide()
     if markup.get("inline"):
         return types.ReplyInlineMarkup(rows=[types.KeyboardButtonRow(buttons=[
-            types.KeyboardButtonUrl(text=str(b["text"]), url=str(b["url"])) if b.get("url") else
+            types.KeyboardButtonUrl(text=str(b["text"]), url=str(b["url"]), style=button_style(b.get("style")))
+            if b.get("url") else
             types.KeyboardButtonCallback(text=str(b["text"]), data=str(b["data"]).encode("utf-8"),
                                          style=button_style(b.get("style"))) for b in row])
             for row in markup["inline"]])
