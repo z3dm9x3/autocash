@@ -1,0 +1,170 @@
+"""«⭐ Content» 3.0 (D-BOT-12) on the fake Telegram.
+
+- The dialog in the work group cbc: /start of anyone there (no check of the role) is the menu of Content; the typed text
+  (with a custom emoji) is forwarded to cbcdb by the user account of the pool; the post as it goes is shown by that
+  account, the schedule in words with «Утверждаем» / «Отмена» by the bot; several times at once.
+- The send to a channel: the bot posts without the custom emoji, the admin user account edits them in (priority 2).
+- No admin to edit: a warning when the channel is chosen; at the send the post is deleted after the window and the
+  group cbc gets a pinned important warning.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime, timedelta
+from typing import Any
+
+import pytest
+
+from autocash.bot import BOT_content as content
+from autocash.bot.BOT_tests.BOT_test_content import (
+    BOT,
+    DB,
+    GROUP,
+    PROMO5,
+    TZ,
+    bot_sent,
+    buttons,
+    content_app,
+)
+from autocash.bot.BOT_tests.BOT_test_content import T as TEXTS
+from autocash.modules.combinator.CBC import CBC_publish as publish
+from tests.conftest import ACCOUNT, AppFactory
+from tests.fake_telegram.server import FakeTelegram
+from tests.helpers import wait_for
+
+WRITER = 9320  # someone in the group cbc with no role in RM
+EMOJI = [{"_": "MessageEntityCustomEmoji", "offset": 0, "length": 2, "document_id": 5368324170671202286},
+         {"_": "MessageEntityBold", "offset": 3, "length": 5}]
+TEXT = "🔥 Бонус дня"
+
+
+def group_sent(fake: FakeTelegram) -> list[tuple[str, int]]:
+    return bot_sent(fake, GROUP)
+
+
+async def group_answer(fake: FakeTelegram, wanted: str, before: int) -> int:
+    await wait_for(lambda: any(t == wanted for t, _ in group_sent(fake)[before:])
+                   or any(c == GROUP and t == wanted for a, c, _, t in fake.edits if a == BOT), what=wanted)
+    sent = [m for t, m in group_sent(fake)[before:] if t == wanted]
+    return sent[-1] if sent else [m for a, c, m, t in fake.edits if a == BOT and c == GROUP and t == wanted][-1]
+
+
+def press(fake: FakeTelegram, msg_id: int, data: str) -> None:
+    fake.press(BOT, GROUP, msg_id, WRITER, "ct:" + data)
+
+
+async def group_dialog(fake: FakeTelegram, pool: Any) -> int:
+    """/start in the group → ⭐ Content → a mailing to Promo #5 with no picture and the typed text; returns the message
+    of the bot the steps edit."""
+    fake.post(GROUP, WRITER, "/start")
+    menu = await group_answer(fake, TEXTS.menu, 0)
+    assert buttons(fake, GROUP, menu) == ["ct:n", "ct:l", "ct:s", "ct:mm"]
+    press(fake, menu, "n")
+    await group_answer(fake, TEXTS.ask_target, 0)
+    press(fake, menu, "t:promo5")
+    await group_answer(fake, TEXTS.ask_pic, 0)
+    press(fake, menu, "np")
+    await group_answer(fake, TEXTS.ask_text, 0)
+    n = len(group_sent(fake))
+    fake.post(GROUP, WRITER, TEXT, entities=EMOJI)
+    return await group_answer(fake, TEXTS.ask_link, n)
+
+
+async def test_the_dialog_in_the_group_cbc(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any],
+                                           tmp_path: Any) -> None:
+    publish.forget()
+    app = await content_app(app_factory, fake, config, tmp_path)
+    pool = app.db.pool
+    await group_dialog(fake, pool)
+    # the text went to cbcdb as a forward of the user account (custom emoji kept)
+    await wait_for(lambda: [f for f in fake.forwards if f[0] == ACCOUNT and f[1] == DB and f[2] == GROUP],
+                   what="the forward to cbcdb")
+    copy = next(m for m in fake.chats[DB].messages if m.text == TEXT)
+    assert copy.entities == EMOJI and copy.sender_id == ACCOUNT
+
+    n = len(group_sent(fake))
+    fake.post(GROUP, WRITER, "-")  # no link
+    freq = await group_answer(fake, TEXTS.ask_freq, n)
+    press(fake, freq, "f:once")
+    await group_answer(fake, TEXTS.ask_date, n)
+    press(fake, freq, "dt:1")  # tomorrow
+    await group_answer(fake, TEXTS.ask_time, n)
+    press(fake, freq, "h:12")
+    press(fake, freq, "h:15")
+    await wait_for(lambda: pool.fetchval("SELECT clocks @> '{12:00,15:00}' FROM bot_content_drafts WHERE tg_id = $1",
+                                         WRITER), what="two times")
+    assert "✅12" in [b["text"] for row in fake.markups[(BOT, GROUP, freq)]["inline"] for b in row]
+    press(fake, freq, "hd")
+    tomorrow = datetime.now(UTC).astimezone(TZ).date() + timedelta(days=1)
+    words = content.when_text("once", [tomorrow], [], ["12:00", "15:00"])
+    confirm = await group_answer(fake, f"{words}\nАдрес: TESTCASH Promo #5", n)
+    assert buttons(fake, GROUP, confirm) == ["ct:ok", "ct:no"]
+    # the post as it goes - by the user account, with the custom emoji
+    await wait_for(lambda: [m for m in fake.chats[GROUP].messages if m.sender_id == ACCOUNT and m.text == TEXT],
+                   what="the post in the group")
+    shown = next(m for m in fake.chats[GROUP].messages if m.sender_id == ACCOUNT and m.text == TEXT)
+    assert shown.entities == EMOJI
+
+    press(fake, confirm, "ok")
+    await group_answer(fake, f"{TEXTS.approved}\n№1", n)
+    text = await pool.fetchrow("SELECT * FROM cbc.texts WHERE how = 'content'")
+    assert (text["card_chat"], text["card_msg"], text["author"]) == (DB, copy.id_for(ACCOUNT), WRITER)
+    run = await pool.fetchrow("SELECT * FROM cbc.runs WHERE how = 'content'")
+    assert (run["sched"], list(run["clock"]), run["son"], run["author"]) == ("once", ["12:00", "15:00"], tomorrow,
+                                                                            WRITER)
+
+    # the send: the bot posts without the custom emoji, the admin user account edits them in
+    await pool.execute("UPDATE cbc.runs SET run_at = now() WHERE id = $1", run["id"])
+    await wait_for(lambda: bot_sent(fake, PROMO5), what="the post in the channel")
+    _, post = bot_sent(fake, PROMO5)[0]
+    sent = await pool.fetchval("SELECT entities FROM outbound_tasks WHERE rule = 'cbc.content'")
+    assert "CustomEmoji" not in str(sent)
+    await wait_for(lambda: any(a == ACCOUNT and c == PROMO5 and m == post for a, c, m, _ in fake.edits),
+                   what="the edit")
+    assert fake.chats[PROMO5].messages[-1].entities == EMOJI
+
+
+async def test_no_admin_deletes_the_post(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any],
+                                         tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    publish.forget()
+    monkeypatch.setattr(publish, "EDIT_WINDOW_S", 3.0)
+    app = await content_app(app_factory, fake, config, tmp_path)
+    fake.chats[PROMO5].admins = {BOT}  # the bot publishes, nobody edits
+    pool = app.db.pool
+    await group_dialog(fake, pool)
+    assert TEXTS.no_admins.format(channel="TESTCASH Promo #5") in [t for t, _ in group_sent(fake)]
+    n = len(group_sent(fake))
+    fake.post(GROUP, WRITER, "-")
+    freq = await group_answer(fake, TEXTS.ask_freq, n)
+    press(fake, freq, "f:mid")
+    confirm = await group_answer(fake, "Каждый день, в 15:30\nАдрес: TESTCASH Promo #5", n)
+    press(fake, confirm, "ok")
+    await group_answer(fake, f"{TEXTS.approved}\n№1", n)
+    run = await pool.fetchrow("SELECT * FROM cbc.runs WHERE how = 'content'")
+    await pool.execute("UPDATE cbc.runs SET run_at = now() WHERE id = $1", run["id"])
+    await wait_for(lambda: bot_sent(fake, PROMO5), what="the post in the channel")
+    _, post = bot_sent(fake, PROMO5)[0]
+    await wait_for(lambda: any(c == PROMO5 and m == post for _, c, m in fake.deletes), what="the post deleted",
+                   timeout=30)
+    await wait_for(lambda: any("ВАЖНО" in t and "удалён" in t for t, _ in group_sent(fake)), what="the warning")
+    warning = next(m for t, m in group_sent(fake) if "ВАЖНО" in t)
+    await wait_for(lambda: any(c == GROUP and m == warning for _, c, m in fake.pins), what="the warning pinned")
+    assert await pool.fetchval("SELECT state FROM cbc.post_edits WHERE run_id = $1", run["id"]) == "failed"
+
+
+def test_dates_and_the_schedule_in_words() -> None:
+    today = date(2026, 12, 17)
+    assert content.dates_of("16.12", today) == [date(2027, 12, 16)]  # gone this year: the next one
+    assert content.dates_of("20.12, 8.01 8.01.27", today) == [date(2026, 12, 20), date(2027, 1, 8)]
+    assert content.dates_of("17.12.2026", today) == [today]
+    assert content.dates_of("1.01.20", today) is None  # gone
+    assert content.dates_of("31.02", today) is None
+    assert content.clocks_of("12, 9:30 15:00") == ["09:30", "12:00", "15:00"]
+    assert content.when_text("once", [date(2026, 12, 16)], [], ["12:00", "17:00"]) == \
+        "Однократно, 16 декабря (среда) в 12:00 и 17:00"
+    assert content.when_text("week", [], [4], ["15:00"]) == "Каждую пятницу, в 15:00"
+    assert content.when_text("week", [], [6, 5], ["12:00", "15:00", "19:00"]) == \
+        "Каждую субботу и воскресенье, в 12:00, 15:00 и 19:00"
+    assert content.when_text("once", [date(2026, 12, 19), date(2027, 1, 8)], [], ["12:30", "12:34"]) == \
+        "19 декабря (суббота) и 8 января (пятница), в 12:30 и 12:34"
+    assert content.when_text("mid", [], [], ["15:30"]) == "Каждый день, в 15:30"

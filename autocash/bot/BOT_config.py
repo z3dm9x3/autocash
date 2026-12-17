@@ -14,6 +14,7 @@ from dotenv import dotenv_values
 from pydantic import BaseModel
 
 from autocash.accounts import ACCOUNTS_DIR, load_accounts
+from autocash.bot import BOT_phrases as phrases
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -126,14 +127,15 @@ class TaskKind(BaseModel):
     title: str  # the type of the request: the first line of the card, the board
     slot: bool = False  # the date (next `days` days) and the hour are chosen first; the card has them as its text
     ask_text: bool = True  # the cashier writes the text of the task
+    board: str = "Вопрос"  # the name on the board and in «Мои заявки» (customer 2026-12-16: all other - «Вопрос»)
 
 
 class TasksConfig(BaseModel):
     """The tasks of the cashiers to the task groups of the managers (D-BOT-8)."""
     kinds: list[TaskKind] = [
         TaskKind(code="polygon", button="Записаться на полигон", title="Запись на полигон", slot=True,
-                 ask_text=False),
-        TaskKind(code="contest", button="Создать конкурс", title="Создать конкурс"),
+                 ask_text=False, board="Полигон"),
+        TaskKind(code="contest", button="Создать конкурс", title="Создать конкурс", board="Конкурс"),
         TaskKind(code="other", button="Другая задача", title="Другая задача"),
     ]
     group_role: str = "mgr"  # the role of the task groups (/grole manager [Имя], D-RM-31)
@@ -144,7 +146,7 @@ class TasksConfig(BaseModel):
     # The board (as the board of sup, D-CK-11): from `work_from` every `board_every_h` hours before `work_to`, pinned.
     work_from: str = "07:00"
     work_to: str = "24:00"
-    board_every_h: float = 5.0
+    board_every_h: float = 17.0  # one board a day, at work_from (as the board of failcheck, D-CK-9): then it is edited
     edit_every_s: float = 10.0
     board_title: str = "Задачи"
 
@@ -157,7 +159,7 @@ class TaskTexts(BaseModel):
     date: str = "Выберите дату:"
     time: str = "Выберите время на {date}:"
     ask_text: str = "Напишите текст задачи «{kind}» одним сообщением."
-    sent: str = "Задача #{id} «{kind}» отправлена менеджеру."
+    sent: str = "Задача «{kind}» отправлена менеджеру."
     no_group: str = "Сейчас задачу некому принять. Попробуйте позже."
     cancel: str = "Отмена"
     cancelled: str = "Задача отменена."
@@ -172,10 +174,25 @@ class TaskTexts(BaseModel):
     status_done: str = "✅ Выполнено — {who}"
     status_declined: str = "❌ Отклонено — {who}"
     # to the cashier in the bot after a press; {id}, {kind}, {who} - @username of the manager
-    notify_taken: str = "Задача #{id} «{kind}» взята в работу."
-    notify_refused: str = "По задаче #{id} «{kind}» отказано."
-    notify_done: str = "Задача #{id} «{kind}» выполнена."
-    notify_declined: str = "Задача #{id} «{kind}» отклонена."
+    # the number of the task is not shown to the cashier (customer 2026-12-16); «взята в работу» and «выполнена» -
+    # one of many phrases by chance (BOT_phrases.py)
+    notify_taken: list[str] = phrases.TAKEN
+    notify_refused: str = "⛔ По задаче «{kind}» отказано."
+    notify_done: list[str] = phrases.DONE
+    notify_declined: str = "⛔ Задача «{kind}» отклонена."
+    # the card of the task for the manager: the type (bold), then the lines; no line without its value
+    card_title: str = "📌 {kind}"
+    card_kassa: str = "🏪 Касса: {v}"
+    card_cashier: str = "👤 Кассир: {v}"
+    card_contact: str = "📞 Контакт кассы: {v}"
+    card_when: str = "🗓 Когда: {v}"
+    card_text: str = "💬 {v}"
+    card_created: str = "🕐 Создана: {v}"
+    mine_button: str = "📋 Мои заявки"
+    mine_title: str = "📋 Мои заявки ({n})"
+    mine_none: str = "Открытых заявок нет."
+    mine_yours: str = " · у вас"
+    mine_taken: str = " · в работе"
     no_cassa: str = "—"  # the kassa of a cashier the base does not know (cashiers of Polygon)
     weekdays: list[str] = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
 
@@ -218,10 +235,24 @@ class ContentTexts(BaseModel):
     ask_freq: str = "Как часто рассылка?"
     freq: dict[str, str] = {"once": "Однократно", "me": "Утром и вечером", "mid": "В середине дня",
                             "three": "Три раза в день", "week": "Раз в неделю"}
-    ask_time: str = "Выберете время"
+    ask_time: str = "Выберете время (кнопками, можно несколько, или текстом: 12, 15:30, 19:00)"
     bad_time: str = "Время — кнопкой или текстом: hh или hh:mm"
     ask_day: str = "Выберете день"
-    days: list[str] = ["Пн", "Вт", "Ср", "Чт", "Пт"]
+    days: list[str] = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+    # Content 3.0 (D-BOT-12)
+    ask_date: str = "Выберете дату (кнопкой или текстом: дд.мм, дд.мм.гг, дд.мм.гггг; несколько — через запятую)"
+    bad_date: str = "Не понял дату. Пример: 20.12, 8.01.27 — дата не раньше сегодняшней"
+    today: str = "Сегодня"
+    tomorrow: str = "Завтра"
+    done: str = "Готово"
+    pick_some: str = "Выберите хотя бы одно"
+    no_admins: str = ("Ни у одного аккаунта из пула нет прав администратора в канале {channel}, "
+                      "перед публикацией выдайте права")
+    fwd_wait: str = "Текст ещё пересылается в cbc database — нажмите «Утверждаем» ещё раз через пару секунд"
+    fwd_failed: str = "Текст не переслан в cbc database: {error}. Создайте рассылку заново"
+    no_reader: str = "В группе нет пользовательского аккаунта пула: текст некому переслать в cbc database"
+    button_line: str = "Кнопка «Участвовать» → {link}"
+    address_line: str = "Адрес: {target}"
     summary: str = "Адрес: {target}\nКогда: {when}"
     moved: str = "⏰ {time} сегодня уже прошло — рассылка будет завтра, {date}"
     approve: str = "Утверждаем"

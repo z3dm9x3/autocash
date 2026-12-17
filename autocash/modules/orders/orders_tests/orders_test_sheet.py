@@ -8,10 +8,15 @@ from typing import Any
 import pytest
 
 from autocash.modules.orders import orders_sheet
+from autocash.modules.orders.orders_module import OrdersModule
 from autocash.modules.orders.orders_tests.orders_test_banks import orders_app
 from autocash.modules.orders.orders_tests.orders_test_cassa import cassa
+from autocash.modules.orders.orders_tests.orders_test_live import live_cfg
+from autocash.modules.players.players_module import PlayersModule
+from autocash.modules.role_manager.RM_module import RoleManagerModule
 from tests.conftest import AppFactory
 from tests.fake_telegram.server import FakeTelegram
+from tests.helpers import started
 
 HEAD = ("Структура,Касса,cash_name Название кассы,cash_work_tg_account Контактные данные,cash_group Канал в тг,"
         "Менеджер,cash_city Город,cashier_tg_id ID TG,manager_name ,manager_work_tg_account ,manager_tg_id \n")
@@ -63,3 +68,31 @@ async def test_sync_replaces_rows_and_sets_managers(app_factory: AppFactory, fak
     assert await orders_sheet.sync(services, "x", "Лист2") == 1  # the rows of the tab are replaced
     assert await pool.fetchval("SELECT count(*) FROM orders_cassa_sheet") == 1
     assert await pool.fetchval("SELECT manager FROM orders_cassa WHERE cassa_id = $1", pulpy) == "Данил"
+
+
+def test_the_contact_of_the_kassa_is_read() -> None:
+    """D-BOT-11: `cash_work_tg_account` - the contact of the kassa; no column - no contact."""
+    assert [r.contact for r in orders_sheet.parse(CSV)] == ["@Akpref", "", ""]
+    assert [r.contact for r in orders_sheet.parse(NEW)] == ["@v1tOjlyk", "@goleodoro"]
+    no_contact = NEW.replace("cash_work_tg_account", "x")
+    assert [r.contact for r in orders_sheet.parse(no_contact)] == ["", ""]
+
+
+async def test_refresh_reads_the_sheet_out_of_turn_not_often(app_factory: AppFactory, fake: FakeTelegram,
+                                                             config: dict[str, Any],
+                                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    """D-BOT-11: a cashier is not in the sheet - the bot reads it once more, not more often than once in the gap."""
+    cfg = live_cfg(config)
+    cfg["modules"]["orders"]["config"].update(sheet_id="x", sheet_tab="Все кассы", sheet_every_min=1000.0)
+    app = await started(app_factory(cfg=cfg, modules=[RoleManagerModule(), PlayersModule(), OrdersModule()]))
+    services = app.modules[[m.name for m in app.modules].index("orders")].services
+    assert services is not None
+    texts = iter([CSV, HEAD + "Россия RUB,1349261,Pulpy,,,Данил,Москва,8259310634,\n"])
+    monkeypatch.setattr(orders_sheet, "_fetch", lambda url, timeout_s: next(texts))
+    monkeypatch.setattr(orders_sheet, "_last_refresh", 0.0)
+    assert await orders_sheet.refresh(services) is True
+    assert await app.db.pool.fetchval("SELECT count(*) FROM orders_cassa_sheet") == 3
+    assert await orders_sheet.refresh(services) is False  # too soon: the sheet is not read
+    assert await app.db.pool.fetchval("SELECT count(*) FROM orders_cassa_sheet") == 3
+    assert await orders_sheet.refresh(services, gap_s=0.0) is True
+    assert await app.db.pool.fetchval("SELECT count(*) FROM orders_cassa_sheet") == 1

@@ -46,6 +46,13 @@ class BotMessage:
     data: str | None = None  # a press: the data of the button
     media_type: str | None = None
     file_name: str | None = None
+    group: int | None = None  # Content 3.0 (D-BOT-12): the dialog goes in this group cbc, not with the bot
+    reader: int | None = None  # group: the user account of the pool whose numbers `msg_id` of a typed message is in
+
+    @property
+    def chat(self) -> int:
+        """Where the dialog goes: the group cbc, or the dialog with the bot."""
+        return self.group if self.group is not None else self.user.tg_id
 
     @property
     def texts(self) -> BotTexts:

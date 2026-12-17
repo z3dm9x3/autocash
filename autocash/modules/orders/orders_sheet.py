@@ -14,6 +14,7 @@ import asyncio
 import csv
 import io
 import logging
+import time
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -28,6 +29,7 @@ URL = "https://docs.google.com/spreadsheets/d/{id}/gviz/tq?tqx=out:csv&sheet={ta
 # The columns (D-ORDERS-25). Named by the English code of the header (exactly, or the code and a title after a space:
 # «cash_name Название кассы»); `manager_name` of the sheet is another column, not the manager.
 CODES = {"name": "cash_name", "city": "cash_city", "cashier_tg": "cashier_tg_id"}
+OPTIONAL = {"contact": "cash_work_tg_account"}  # the contact of the kassa (D-BOT-11): no column - no contact
 # Since 15.12 the sheet has no header over these three (customer: the sheet stays as it is): by the old Russian title,
 # else by the place - the structure and the kassa are the first two columns, the manager is just left of cash_city.
 TITLES = {"structure": "Структура", "epos": "Касса", "manager": "Менеджер"}
@@ -43,6 +45,10 @@ def _columns(head: list[str]) -> dict[str, int]:
         if found is None:
             raise ValueError(f"в таблице касс нет столбца «{code}»")
         index[key] = found
+    for key, code in OPTIONAL.items():
+        found = coded(code)
+        if found is not None:
+            index[key] = found
     places = {"structure": 0, "epos": 1, "manager": index["city"] - 1}
     for key, title in TITLES.items():
         found = next((i for i, h in enumerate(head) if h.startswith(title)), None)
@@ -64,6 +70,7 @@ class Row:
     manager: str
     city: str
     cashier_tg: int | None
+    contact: str = ""
 
 
 def parse(text: str) -> list[Row]:
@@ -76,14 +83,14 @@ def parse(text: str) -> list[Row]:
     rows = []
     for n, raw in enumerate(reader[1:], start=2):
         def cell(key: str, raw: list[str] = raw) -> str:
-            i = index[key]
-            return raw[i].strip() if i < len(raw) else ""
+            i = index.get(key)
+            return raw[i].strip() if i is not None and i < len(raw) else ""
         name = cell("name")
         if not name:
             continue
         tg = cell("cashier_tg")
         rows.append(Row(n, cell("structure"), cell("epos"), name, cell("manager"), cell("city"),
-                        int(tg) if tg.isdigit() else None))
+                        int(tg) if tg.isdigit() else None, cell("contact")))
     return rows
 
 
@@ -104,10 +111,12 @@ async def sync(svc: Services, sheet_id: str, tab: str, timeout_s: float = 30.0) 
     async with pool.acquire() as conn, conn.transaction():
         await conn.execute("DELETE FROM orders_cassa_sheet")  # one tab is read: a renamed one goes too
         await conn.executemany(
-            "INSERT INTO orders_cassa_sheet (row_no, tab, structure, epos, name, manager, city, cashier_tg, cassa_id) "
-            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, "
+            "INSERT INTO orders_cassa_sheet (row_no, tab, structure, epos, name, manager, city, cashier_tg, contact, "
+            "cassa_id) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, "
             "(SELECT cassa_id FROM orders_cassa_names WHERE key = orders_cassa_key($5)))",
-            [(r.row_no, tab, r.structure, r.epos, r.name, r.manager or None, r.city, r.cashier_tg) for r in rows])
+            [(r.row_no, tab, r.structure, r.epos, r.name, r.manager or None, r.city, r.cashier_tg, r.contact or None)
+             for r in rows])
         changed: Any = await conn.execute(
             "UPDATE orders_cassa c SET manager = s.manager, updated_at = now() FROM ("
             "SELECT DISTINCT ON (cassa_id) cassa_id, manager FROM orders_cassa_sheet "
@@ -115,3 +124,27 @@ async def sync(svc: Services, sheet_id: str, tab: str, timeout_s: float = 30.0) 
             "WHERE c.cassa_id = s.cassa_id AND c.manager IS DISTINCT FROM s.manager", tab)
     log.info("orders: the sheet of the kassas: %d rows, managers changed: %s", len(rows), changed)
     return len(rows)
+
+
+_REFRESH_GAP_S = 120.0
+_last_refresh = 0.0
+
+
+async def refresh(svc: Services, gap_s: float = _REFRESH_GAP_S) -> bool:
+    """The sheet now, out of turn - a cashier is not in it, the sheet may have got him since the last read (the bot,
+    D-BOT-11). Not more often than once in `gap_s`; True - read. A failure - `errors`, False."""
+    global _last_refresh
+    now = time.monotonic()
+    mod = svc.runtime().config.modules.get("orders")
+    config: dict[str, Any] = (mod.config if mod is not None else None) or {}
+    sheet_id = str(config.get("sheet_id") or "")
+    if not sheet_id or now - _last_refresh < gap_s:
+        return False
+    _last_refresh = now
+    try:
+        await sync(svc, sheet_id, str(config.get("sheet_tab") or "Все кассы"))
+    except Exception as exc:
+        log.warning("orders: the sheet of the kassas (out of turn): %r", exc)
+        svc.error("orders.sheet", exc=exc)
+        return False
+    return True

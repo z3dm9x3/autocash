@@ -169,6 +169,8 @@ Ticket System функцией `orders_set_appeal_flag(ключ, флаг)` (к�
 журнал `errors`, повтор через 10 мин, старые строки остаются. Бот берёт отсюда кассу и менеджера кассира (D-BOT-8).
 `sheet_id: ""` — не читается. В Telegram ничего не пишет.
 
+Контакт кассы — столбец `cash_work_tg_account` (`orders_cassa_sheet.contact`, миграция 021; нет столбца — пусто). Вне очереди таблицу читает `orders_contract.refresh_sheet` (бот: кассира нет в таблице; не чаще раза в 2 мин; D-BOT-11).
+
 ## Кассы (D-ORDERS-20, `orders_cassa.py`, `014_cassa.sql`)
 
 Касса — отдельная запись `orders_cassa` с номером **CassaID**; группы DOP и WW ссылаются на неё полем `orders_kassas.cassa_id`.

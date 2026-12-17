@@ -15,6 +15,9 @@ cbcdb from the dialog of the bot (`_cards`), «N отмена» in the bot asks 
                                              (each gets a card in cbcdb)
     add_source(pool, svc, ...)               a new address of Content: registered as typed, looked for (10 s here, then
                                              by CBC); it can be chosen once it is found (`Target.ready`)
+    channel_ready(pool, svc, code)           Content 3.0: a bot of the pool publishes there and a user account edits
+                                             (None - not a channel)
+    db_group(svc) / add_forwarded_text(...)  Content 3.0: cbcdb; a text forwarded there is a text of CBC (its card)
     create(pool, ...)                        the run (and the picture); its number and first moment
     cancel(pool, run_id, author)             «N отмена»: CBC takes the run off at its next tick
     content_runs(pool)                       the mailings of Content not finished: the list of the bot
@@ -32,6 +35,7 @@ from typing import Any
 
 import asyncpg
 
+from autocash.modules.combinator.CBC import CBC_publish as P
 from autocash.modules.combinator.CBC import CBC_sources as S
 from autocash.modules.combinator.CBC.CBC_text import (
     DAILY,
@@ -104,6 +108,42 @@ class Created:
 
 def _target(row: Any) -> Target:
     return Target(row["code"], row["title"], row["kind"], row["chat_ref"], row["link"], row["status"] == "ok")
+
+
+async def channel_ready(pool: Any, svc: Any, code: str) -> tuple[bool, str] | None:
+    """Content 3.0 (D-BOT-12): (a bot of the pool may publish in the channel and a user account may edit its posts,
+    the title); None - the address is not a channel."""
+    tgt = await target(pool, code)
+    if tgt is None or tgt.kind != "channel" or not tgt.chat_ref.lstrip("-").isdigit():
+        return None
+    return (await P.admins(svc, int(tgt.chat_ref))).ready, tgt.title
+
+
+def db_group(svc: Any) -> int | None:
+    """cbcdb: the first group with the role cbcdb the pool is in."""
+    rt = svc.runtime()
+    for chat in sorted(svc.chats()):
+        if chat < 0 and rt.group_role(chat) == "cbcdb":
+            return int(chat)
+    return None
+
+
+async def add_forwarded_text(pool: Any, *, author: int, plain: str, entities: Entities, chat: int, msg: int,
+                             card: tuple[int, int]) -> int | None:
+    """Content 3.0: a text forwarded to cbcdb as it was written (custom emoji too) is a text of CBC whose card is
+    that very message (CBC makes no card of its own); None - no text."""
+    if not plain.strip():
+        return None
+    for attempt in range(5):
+        try:
+            return int(await pool.fetchval(
+                "INSERT INTO cbc.texts (id, plain, entities, links, words, chat_id, src_msg, author, how, card_chat, "
+                f"card_msg) SELECT {_free('cbc.texts')}, $1, $2::jsonb, 0, 0, $3, $4, $5, $6, $7, $8 RETURNING id",
+                plain, json.dumps(entities, ensure_ascii=False), chat, msg, author, HOW, card[0], card[1]))
+        except asyncpg.UniqueViolationError:
+            if attempt == 4:
+                raise
+    raise AssertionError("unreachable")
 
 
 def address_of(text: str) -> str | None:

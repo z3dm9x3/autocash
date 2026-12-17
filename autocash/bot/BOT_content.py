@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -72,6 +72,75 @@ def once_date(clock: str, now: datetime, tz: str) -> tuple[datetime, bool]:
     if at <= local:
         return at + timedelta(days=1), True
     return at, False
+
+
+# ---- Content 3.0: dates, times, the schedule in words (D-BOT-12) --------------------------------------------------
+_DATE = re.compile(r"^(\d{1,2})\.(\d{1,2})(?:\.(\d{2}|\d{4}))?$")
+MONTHS = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября",
+          "ноября", "декабря"]
+WEEKDAYS = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
+WEEKDAYS_ACC = ["понедельник", "вторник", "среду", "четверг", "пятницу", "субботу", "воскресенье"]
+EVERY = ["Каждый", "Каждый", "Каждую", "Каждый", "Каждую", "Каждую", "Каждое"]
+
+
+def dates_of(text: str, today: date) -> list[date] | None:
+    """«dd.mm», «dd.mm.yy», «dd.mm.yyyy», several by commas or spaces; no year - this year if the date is still to
+    come, else the next one (customer 2026-12-17). None - something is not a date (or a date that is gone)."""
+    parts = [p for p in re.split(r"[,;\s]+", text.strip()) if p]
+    if not parts:
+        return None
+    out: list[date] = []
+    for part in parts:
+        m = _DATE.match(part)
+        if m is None:
+            return None
+        day, month, year = int(m.group(1)), int(m.group(2)), m.group(3)
+        try:
+            if year is None:
+                found = date(today.year, month, day)
+                if found < today:
+                    found = date(today.year + 1, month, day)
+            else:
+                found = date(int(year) + (2000 if len(year) == 2 else 0), month, day)
+        except ValueError:
+            return None
+        if found < today:
+            return None
+        if found not in out:
+            out.append(found)
+    return sorted(out)
+
+
+def clocks_of(text: str) -> list[str] | None:
+    """«15», «9:30», several by commas or spaces → ["09:30", "15:00"]; None - something is not a time."""
+    parts = [p for p in re.split(r"[,;\s]+", text.strip()) if p]
+    found = [clock_of(p) for p in parts]
+    if not found or any(c is None for c in found):
+        return None
+    return sorted({c for c in found if c is not None})
+
+
+def _join(items: list[str]) -> str:
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " и " + items[-1]
+
+
+def _day(d: date) -> str:
+    return f"{d.day} {MONTHS[d.month - 1]} ({WEEKDAYS[d.weekday()]})"
+
+
+def when_text(freq: str, dates: list[date], days: list[int], clocks: list[str]) -> str:
+    """The schedule in words (customer 2026-12-17): «Однократно, 16 декабря (среда) в 12:00 и 17:00», «Каждую
+    пятницу, в 15:00», «Каждую субботу и воскресенье, в 12:00, 15:00 и 19:00», «20 декабря (суббота) и 8 января
+    (четверг), в 12:30 и 12:34», «Каждый день, в 10:00 и 19:00»."""
+    times = _join(list(clocks))
+    if freq == "once":
+        if len(dates) == 1:
+            return f"Однократно, {_day(dates[0])} в {times}"
+        return f"{_join([_day(d) for d in dates])}, в {times}"
+    if freq == "week":
+        ordered = sorted(days)
+        return f"{EVERY[ordered[0]]} {_join([WEEKDAYS_ACC[d] for d in ordered])}, в {times}"
+    return f"Каждый день, в {times}"
 
 
 # ---- the raw text (the express hook of the module) -----------------------------------------------------------------

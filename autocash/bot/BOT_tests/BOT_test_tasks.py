@@ -65,6 +65,11 @@ async def tasks_app(app_factory: AppFactory, fake: FakeTelegram, config: dict[st
     return app
 
 
+def said(phrases: list[str], kind: str, who: str = "@lena") -> set[str]:
+    """Every text of a list of phrases of the cashier («взята в работу», «выполнена») for a task."""
+    return {p.format(kind=kind, who=who) for p in phrases}
+
+
 async def give_kassa(app: App, manager: str | None) -> None:
     """The cashier issued a requisite in the DOP group of the kassa Палпи; its manager is `manager`."""
     pool = app.db.pool
@@ -100,11 +105,16 @@ async def test_polygon_take_done_and_board(app_factory: AppFactory, fake: FakeTe
     await wait_for(lambda: bot_sent(fake, LENA_GROUP), what="the card in the group of Lena")
     card, card_id = bot_sent(fake, LENA_GROUP)[0]
     lines = card.split("\n")
-    assert lines[:3] == ["Запись на полигон", "Палпи", "@kassir"] and lines[3].endswith("14:00")
-    assert ":" not in lines[1] and lines[3].startswith(f"{day[8:10]}.{day[5:7]}")
-    assert [b["text"] for b in fake.markups[(BOT, LENA_GROUP, card_id)]["inline"][0]] == [T.take, T.refuse]
+    assert lines[:3] == ["📌 Запись на полигон", "🏪 Касса: Палпи", "👤 Кассир: @kassir"]
+    assert lines[3].startswith("🗓 Когда: ") and lines[3].endswith("14:00") and lines[4].startswith("🕐 Создана: ")
+    assert lines[3].startswith(f"🗓 Когда: {day[8:10]}.{day[5:7]}") and len(lines) == 5
+    buttons = fake.markups[(BOT, LENA_GROUP, card_id)]["inline"][0]
+    assert [b["text"] for b in buttons] == [T.take, T.refuse]
+    assert [b.get("style") for b in buttons] == ["success", "danger"]  # green and red (D-BOT-11)
     assert not bot_sent(fake, COMMON)
-    await wait_for(lambda: any(t.startswith("Задача #") for t, _ in bot_sent(fake, CASHER)), what="«отправлена»")
+    sent = T.sent.format(kind="Запись на полигон")
+    assert "#" not in sent
+    await wait_for(lambda: any(t == sent for t, _ in bot_sent(fake, CASHER)), what="«отправлена»")
 
     task_id = await app.db.pool.fetchval("SELECT id FROM bot_tasks")
     fake.press(BOT, LENA_GROUP, card_id, STRANGER, f"t:take:{task_id}")  # not a manager: nothing
@@ -113,16 +123,19 @@ async def test_polygon_take_done_and_board(app_factory: AppFactory, fake: FakeTe
     fake.press(BOT, LENA_GROUP, card_id, LENA, f"t:take:{task_id}")
     await wait_for(lambda: any(m == card_id for m, _ in edits(fake, LENA_GROUP)), what="taken")
     assert edits(fake, LENA_GROUP)[-1][1].endswith("🔄 В работе — @lena")
-    assert [b["text"] for b in fake.markups[(BOT, LENA_GROUP, card_id)]["inline"][0]] == [T.done, T.decline]
+    buttons = fake.markups[(BOT, LENA_GROUP, card_id)]["inline"][0]
+    assert [b["text"] for b in buttons] == [T.done, T.decline]
+    assert [b.get("style") for b in buttons] == ["success", "danger"]
     fake.press(BOT, LENA_GROUP, card_id, LENA, f"t:take:{task_id}")  # twice: nothing
     fake.press(BOT, LENA_GROUP, card_id, LENA, f"t:done:{task_id}")
     await wait_for(lambda: any(t.endswith("✅ Выполнено — @lena") for m, t in edits(fake, LENA_GROUP)), what="done")
     assert (BOT, LENA_GROUP, card_id) not in fake.markups  # no buttons after the end
-    await wait_for(lambda: any(t == T.notify_done.format(id=task_id, kind="Запись на полигон")
-                               for t, _ in bot_sent(fake, CASHER)), what="the cashier is told")
-    told = [t for t, _ in bot_sent(fake, CASHER) if t.startswith("Задача #") and "«Запись на полигон»" in t]
-    assert told[-2:] == [T.notify_taken.format(id=task_id, kind="Запись на полигон"),
-                         T.notify_done.format(id=task_id, kind="Запись на полигон")]
+    taken, done = said(T.notify_taken, "Запись на полигон"), said(T.notify_done, "Запись на полигон")
+    await wait_for(lambda: any(t in done for t, _ in bot_sent(fake, CASHER)), what="the cashier is told")
+    sent_text = T.sent.format(kind="Запись на полигон")
+    told = [t for t, _ in bot_sent(fake, CASHER) if "«Запись на полигон»" in t and t != sent_text]
+    assert len(told) == 2 and told[0] in taken and told[1] in done  # a phrase by chance, no number of the task
+    assert all("#" not in t for t in told)
     assert await app.db.pool.fetchval("SELECT status FROM bot_tasks") == "done"
 
     # The board of the group: posted and pinned; the done task left it.
@@ -147,11 +160,12 @@ async def test_other_task_asks_text_and_goes_to_the_common_group(app_factory: Ap
     fake.post(CASHER, CASHER, "Нужна новая сим-карта")
     await wait_for(lambda: bot_sent(fake, COMMON), what="the card in the common group")
     card, card_id = bot_sent(fake, COMMON)[0]
-    assert card.split("\n") == ["Другая задача", "Палпи", "@kassir", "Нужна новая сим-карта"]
+    assert card.split("\n")[:4] == ["📌 Другая задача", "🏪 Касса: Палпи", "👤 Кассир: @kassir",
+                                       "💬 Нужна новая сим-карта"]
     task_id = await app.db.pool.fetchval("SELECT id FROM bot_tasks")
     fake.press(BOT, COMMON, card_id, LENA, f"t:refuse:{task_id}")
     await wait_for(lambda: any(t.endswith("❌ Отказано — @lena") for _, t in edits(fake, COMMON)), what="refused")
-    await wait_for(lambda: any(t == T.notify_refused.format(id=task_id, kind="Другая задача")
+    await wait_for(lambda: any(t == T.notify_refused.format(kind="Другая задача")
                                for t, _ in bot_sent(fake, CASHER)), what="the cashier is told")
     assert await app.db.pool.fetchval("SELECT status FROM bot_tasks") == "refused"
     assert not await app.db.pool.fetchval("SELECT count(*) FROM bot_task_drafts")
@@ -190,7 +204,7 @@ async def test_kassa_and_manager_of_a_cashier_from_the_sheet(app_factory: AppFac
     await wait_for(lambda: edits(fake, CASHER), what="«Напишите текст»")
     fake.post(CASHER, CASHER, "Текст")
     await wait_for(lambda: bot_sent(fake, LENA_GROUP), what="the card in the group of Лена")
-    assert bot_sent(fake, LENA_GROUP)[0][0].splitlines()[1] == "Echo Pay, More Pay"
+    assert bot_sent(fake, LENA_GROUP)[0][0].splitlines()[1] == "🏪 Касса: Echo Pay, More Pay"
 
 
 async def test_the_sheet_spelling_finds_the_group_of_the_code(app_factory: AppFactory, fake: FakeTelegram,
@@ -228,3 +242,76 @@ async def test_the_keyboard_of_the_old_bot_goes_once(app_factory: AppFactory, fa
     assert texts == [BotTexts().keyboard_cleared, T.menu, T.menu]
     assert await app.db.pool.fetchval("SELECT markup::text FROM outbound_tasks WHERE rule = 'bot.keyboard.remove'") \
         == '{"remove": true}'
+
+
+def test_the_age_and_the_lines_of_the_board() -> None:
+    """D-BOT-11: `#56 TestCash Конкурс - 2 дня 15 часов`; every other type is «Вопрос»; a link to every card."""
+    from datetime import UTC, datetime, timedelta
+
+    from autocash.bot import BOT_board
+    from autocash.bot.BOT_config import BotConfig
+
+    assert [BOT_board.age(s) for s in (2 * 86400 + 15 * 3600, 86400, 5 * 86400 + 11 * 3600, 21 * 3600 + 5 * 60,
+                                       3 * 3600 + 12 * 60, 12 * 60, 61, 20)] == [
+        "2 дня 15 часов", "1 день", "5 дней 11 часов", "21 час 5 минут", "3 часа 12 минут", "12 минут",
+        "1 минута", "меньше минуты"]
+    now = datetime.now(UTC)
+    rows = [{"id": 56, "kind": "contest", "cassa_name": "TestCash", "created_at": now - timedelta(days=2, hours=15),
+             "chat_id": LENA_GROUP, "card_msg": 7, "status": "new"},
+            {"id": 57, "kind": "other", "cassa_name": "MONGI", "created_at": now - timedelta(minutes=12),
+             "chat_id": LENA_GROUP, "card_msg": 8, "status": "taken"},
+            {"id": 58, "kind": "polygon", "cassa_name": "Палпи", "created_at": now - timedelta(hours=1),
+             "chat_id": LENA_GROUP, "card_msg": None, "status": "new"}]
+    text, entities = BOT_board.text_of(BotConfig(), rows, now)
+    lines = text.splitlines()
+    assert lines[:4] == ["Задачи (3)", "#56 TestCash Конкурс - 2 дня 15 часов", "#57 MONGI Вопрос - 12 минут",
+                         "#58 Палпи Полигон - 1 час"]
+    assert lines[4] == "Итого: 3 · Конкурс 1 · Вопрос 1 · Полигон 1"
+    assert [e["url"].rsplit("/", 1)[1] for e in entities] == ["7", "8"]  # no link to a card not delivered yet
+
+
+async def test_the_contact_of_the_kassa_is_in_the_card(app_factory: AppFactory, fake: FakeTelegram,
+                                                       config: dict[str, Any], tmp_path: Any) -> None:
+    """D-BOT-11: the contact of the sheet («cash_work_tg_account») - `📞 Контакт кассы: @username`, if there is one."""
+    app = await tasks_app(app_factory, fake, config, tmp_path)
+    pool = app.db.pool
+    await pool.execute("UPDATE rm_groups SET manager_name = 'Лена' WHERE group_tg_id = $1", bare(LENA_GROUP))
+    await pool.execute("INSERT INTO orders_cassa_sheet (row_no, tab, name, manager, cashier_tg, contact) VALUES "
+                       "(2, 'Все кассы', 'Echo Pay', 'Лена', $1, 'Akpref')", CASHER)
+    assert BOT_tasks.contact_of("Akpref") == "@Akpref" and BOT_tasks.contact_of("@x_user") == "@x_user"
+    assert BOT_tasks.contact_of("  ") is None and BOT_tasks.contact_of(None) is None
+    fake.post(CASHER, CASHER, "привет")
+    await wait_for(lambda: bot_sent(fake, CASHER), what="the menu")
+    fake.press(BOT, CASHER, bot_sent(fake, CASHER)[0][1], CASHER, "c:k:other")
+    await wait_for(lambda: edits(fake, CASHER), what="«Напишите текст»")
+    fake.post(CASHER, CASHER, "Текст")
+    await wait_for(lambda: bot_sent(fake, LENA_GROUP), what="the card")
+    lines = bot_sent(fake, LENA_GROUP)[0][0].splitlines()
+    assert lines[:4] == ["📌 Другая задача", "🏪 Касса: Echo Pay", "👤 Кассир: @kassir", "📞 Контакт кассы: @Akpref"]
+
+
+async def test_my_tasks_of_a_manager(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any],
+                                     tmp_path: Any) -> None:
+    """D-BOT-11: the button «Мои заявки» of a manager - the open tasks of his named group and those he took, a link to
+    every card; the tasks of the other groups are not there."""
+    app = await tasks_app(app_factory, fake, config, tmp_path)
+    pool = app.db.pool
+    await pool.execute("INSERT INTO rm_managers (code, name) VALUES ('lena', 'Лена') ON CONFLICT DO NOTHING")
+    await pool.execute("UPDATE rm_groups SET manager_name = 'lena' WHERE group_tg_id = $1", bare(LENA_GROUP))
+    await pool.execute("UPDATE rm_users SET manager_code = 'lena' WHERE tg_id = $1", LENA)
+    for kind, chat, status, taken_by in (("contest", LENA_GROUP, "new", None), ("other", LENA_GROUP, "taken", LENA),
+                                         ("other", COMMON, "new", None), ("other", LENA_GROUP, "done", LENA)):
+        await pool.execute("INSERT INTO bot_tasks (kind, cashier_tg, cassa_name, chat_id, bot_id, status, taken_by) "
+                           "VALUES ($1, $2, 'Палпи', $3, $4, $5, $6)", kind, CASHER, chat, BOT, status, taken_by)
+    fake.add_chat(LENA, "private", "lena", members=(BOT,))
+    fake.post(LENA, LENA, "/start")
+    await wait_for(lambda: bot_sent(fake, LENA), what="the menu of the manager")
+    (text, menu_id), = bot_sent(fake, LENA)
+    assert text == "Меню менеджера"
+    assert [b["data"] for row in fake.markups[(BOT, LENA, menu_id)]["inline"] for b in row] == ["mt:mine"]
+    fake.press(BOT, LENA, menu_id, LENA, "mt:mine")
+    await wait_for(lambda: len(bot_sent(fake, LENA)) == 2, what="the list")
+    lines = bot_sent(fake, LENA)[1][0].splitlines()
+    assert lines[0] == "📋 Мои заявки (2)" and lines[1].startswith("#1 Палпи Конкурс - ")
+    assert lines[2].startswith("#2 Палпи Вопрос - ") and lines[2].endswith(T.mine_yours)
+    assert lines[3].startswith("Итого: 2")

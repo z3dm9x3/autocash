@@ -179,12 +179,22 @@ def reply_markup_of(markup: dict[str, Any] | None) -> Any:
     if markup.get("inline"):
         return types.ReplyInlineMarkup(rows=[types.KeyboardButtonRow(buttons=[
             types.KeyboardButtonUrl(text=str(b["text"]), url=str(b["url"])) if b.get("url") else
-            types.KeyboardButtonCallback(text=str(b["text"]), data=str(b["data"]).encode("utf-8")) for b in row])
+            types.KeyboardButtonCallback(text=str(b["text"]), data=str(b["data"]).encode("utf-8"),
+                                         style=button_style(b.get("style"))) for b in row])
             for row in markup["inline"]])
     if markup.get("keyboard"):
         return types.ReplyKeyboardMarkup(rows=[types.KeyboardButtonRow(buttons=[
             types.KeyboardButton(text=str(text)) for text in row]) for row in markup["keyboard"]], resize=True)
     return None
+
+
+BUTTON_STYLES = {"primary": "bg_primary", "success": "bg_success", "danger": "bg_danger"}
+
+
+def button_style(name: Any) -> types.KeyboardButtonStyle | None:
+    """The colour of an inline button (`style`: primary / success / danger); none or unknown - the usual button."""
+    field = BUTTON_STYLES.get(str(name)) if name else None
+    return types.KeyboardButtonStyle(**{field: True}) if field else None
 
 
 def reaction_event(account_id: int, update: Any) -> RawEvent | None:
@@ -623,6 +633,17 @@ class TelethonClient:
 
     async def resolve_username(self, username: str) -> int:
         return await self._call("contacts.resolveUsername", self._resolve(username))
+
+    async def get_rights(self, chat_id: int) -> dict[str, bool]:
+        return await self._call("channels.getParticipant", self._rights(chat_id))
+
+    async def _rights(self, chat_id: int) -> dict[str, bool]:
+        perms = await self._client.get_permissions(await self._peer(chat_id), "me")
+        creator = bool(getattr(perms, "is_creator", False))
+        return {"admin": creator or bool(getattr(perms, "is_admin", False)),
+                "post": creator or bool(getattr(perms, "post_messages", False)),
+                "edit": creator or bool(getattr(perms, "edit_messages", False)),
+                "delete": creator or bool(getattr(perms, "delete_messages", False))}
 
     async def _resolve(self, username: str) -> int:
         # Telethon stores the users and chats of the answer in its cache: the access hash is known afterwards.

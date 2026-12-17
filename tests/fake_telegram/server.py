@@ -345,7 +345,7 @@ class FakeTelegram:
         if account_id in chat.readonly:
             raise TelegramError("CHAT_WRITE_FORBIDDEN")
         msg = self.post(chat_id, account_id, original.text, forwarded=True, media_type=original.media_type,
-                        reply_to=reply_to)
+                        reply_to=reply_to, entities=original.entities)  # a forward keeps the formatting as is
         new_id = msg.id_for(account_id)
         self.random_ids[(account_id, random_id)] = new_id
         self.forwards.append((account_id, chat_id, from_chat_id, msg_id, new_id))
@@ -384,15 +384,15 @@ class FakeTelegram:
         msg = self._message(account_id, chat, msg_id)
         if msg is None:
             raise TelegramError("MESSAGE_ID_INVALID")
-        if msg.sender_id != account_id:
-            raise TelegramError("MESSAGE_AUTHOR_REQUIRED")
-        key = (account_id, chat_id, msg_id)
+        if msg.sender_id != account_id and not (chat.kind == "channel" and account_id in chat.admins):
+            raise TelegramError("MESSAGE_AUTHOR_REQUIRED")  # an admin of a channel edits any post
+        key = (msg.sender_id or account_id, chat_id, msg_id)
         if msg.text == text and msg.entities == entities and self.markups.get(key) == markup:
             raise TelegramError("MESSAGE_NOT_MODIFIED")
         if markup:  # D-BOT-8: an edit of a bot sets its buttons; without them the inline buttons are gone
             self.markups[key] = markup
-        else:
-            self.markups.pop(key, None)
+        elif self.clients[account_id].kind == "bot":
+            self.markups.pop(key, None)  # a user can not set buttons: his edit keeps those of the bot (D-BOT-12)
         msg.entities = entities
         self.edit(msg, text)
         self.edits.append((account_id, chat_id, msg_id, text))
@@ -581,6 +581,15 @@ class FakeClient:
     async def resolve_username(self, username: str) -> int:
         await asyncio.sleep(0)
         return self.server.resolve(self.account_id, username)
+
+    async def get_rights(self, chat_id: int) -> dict[str, bool]:
+        await asyncio.sleep(0)
+        self.server._api_call(self.account_id, "getParticipant")
+        chat = self.server.chats.get(chat_id)
+        if chat is None or self.account_id not in chat.members:
+            raise TelegramError("CHANNEL_PRIVATE")
+        admin = self.account_id in chat.admins
+        return {"admin": admin, "post": admin, "edit": admin, "delete": admin}
 
     async def delete_messages(self, chat_id: int, msg_ids: list[int]) -> int:
         await asyncio.sleep(0)

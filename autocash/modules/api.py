@@ -181,6 +181,9 @@ class Services:
     # (account, @username) -> the marked id; one read through the limiter of that account, which keeps the
     # access hash and so may write there afterwards. Raises FloodWait / TelegramError as is (D-CB-3).
     resolve: Callable[[int, str], Awaitable[int]] | None = None
+    # (account, chat) -> the rights of the account there: admin / post / edit / delete; one read through its limiter.
+    # Raises FloodWait / TelegramError as is (Content 3.0, D-BOT-12).
+    rights: Callable[[int, int], Awaitable[dict[str, bool]]] | None = None
     # The ACTIVE accounts of the pool: account -> kind ("user" / "bot") (D-CB-3).
     accounts: Callable[[], dict[int, str]] = lambda: {}
     # Every account of the pool (any state) -> its @username without @, lower case, where it has one (D-FC-1).

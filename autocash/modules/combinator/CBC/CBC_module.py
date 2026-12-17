@@ -49,6 +49,7 @@ from autocash.core.outbox.OBX_tasks import OutboundDraft, chain_step
 from autocash.core.telegram.api import FloodWait, RawEvent, TelegramError
 from autocash.core.trace.codes import Reason, Status
 from autocash.modules.api import Context, Event, Module, Services
+from autocash.modules.combinator.CBC import CBC_publish as publish
 from autocash.modules.combinator.CBC import CBC_sources as sources
 from autocash.modules.combinator.CBC.CBC_contest import build as contest_build
 from autocash.modules.combinator.CBC.CBC_contest import first_emoji, pick, winners_of
@@ -1397,8 +1398,8 @@ class CBContentModule(Module):
             return
         key = _send_key(run["id"], at)
         rows = {r["dedup_key"]: r for r in await self.svc.db.pool.fetch(
-            "SELECT dedup_key, status, reason_code, finished_at FROM outbound_tasks WHERE dedup_key = ANY($1)",
-            [f"{key}:0", f"{key}:1"])}
+            "SELECT dedup_key, status, reason_code, finished_at, delivered_msg_id, account_id FROM outbound_tasks "
+            "WHERE dedup_key = ANY($1)", [f"{key}:0", f"{key}:1"])}
         first = rows.get(f"{key}:0")
         if first is None:
             if late > cfg.run_timeout_s:
@@ -1420,7 +1421,74 @@ class CBContentModule(Module):
                 await self._done_send(run, False, f"шаг {i + 1} ({what}): {row['reason_code'] or row['status']}",
                                       cfg)
                 return
+        if run["how"] == CONTENT and (run["target"] or 0) < 0:
+            await self._post_edit(run, key, first, cfg)  # Content 3.0: the text of the post by an admin (D-BOT-12)
+            return
         await self._done_send(run, True, None, cfg)
+
+    async def _post_edit(self, run: dict[str, Any], key: str, first: Any, cfg: CBCConfig) -> None:
+        """The post of a bot in a channel gets its text from an admin with Premium (custom emoji), priority 2, within
+        30 s and 10 tries; else it is deleted and the group cbc gets a pinned warning (CBC_publish)."""
+        pool, at = self.svc.db.pool, run["run_at"]
+        await pool.execute(
+            "INSERT INTO cbc.post_edits (run_id, at, chat_id, msg_id, poster, posted_at) VALUES ($1, $2, $3, $4, $5, "
+            "$6) ON CONFLICT DO NOTHING", run["id"], at, run["target"], first["delivered_msg_id"],
+            first["account_id"], first["finished_at"])
+        row = await pool.fetchrow("SELECT * FROM cbc.post_edits WHERE run_id = $1 AND at = $2", run["id"], at)
+        if row["state"] == "done":
+            await self._done_send(run, True, None, cfg)
+            return
+        if row["msg_id"] is None:
+            await self._edit_failed(run, row, "номер поста неизвестен", cfg)
+            return
+        age = time.time() - row["posted_at"].timestamp()
+        tries = int(row["tries"])
+        task = await pool.fetchrow("SELECT status, reason_code, finished_at FROM outbound_tasks WHERE dedup_key = $1",
+                                   f"{key}:e{tries}") if tries else None
+        if task is not None and task["finished_at"] is None:
+            if age > publish.EDIT_WINDOW_S and await _cancel(pool, f"{key}:e{tries}", NAME):
+                await self._edit_failed(run, row, f"не отредактирован за {publish.EDIT_WINDOW_S:.0f} с", cfg)
+            return
+        if task is not None and task["status"] == "delivered":
+            await pool.execute("UPDATE cbc.post_edits SET state = 'done' WHERE run_id = $1 AND at = $2", run["id"], at)
+            await self._done_send(run, True, None, cfg)
+            return
+        last = f"{task['reason_code'] or task['status']}" if task is not None else None
+        if tries >= publish.EDIT_TRIES or age > publish.EDIT_WINDOW_S:
+            why = (f"попыток: {tries}" if tries >= publish.EDIT_TRIES
+                   else f"не отредактирован за {publish.EDIT_WINDOW_S:.0f} с")
+            await self._edit_failed(run, row, why + (f", последняя ошибка: {last}" if last else ""), cfg)
+            return
+        editors = (await publish.admins(self.svc, int(row["chat_id"]))).editors
+        if not editors:
+            if age > publish.EDIT_WINDOW_S / 2:
+                await self._edit_failed(run, row, "ни у одного пользовательского аккаунта пула нет прав "
+                                                  "администратора в канале", cfg)
+            return
+        text, entities = run["plain"], _entities(run["entities"])
+        if run["link"]:
+            text, entities, _ = fill(text, entities, run["link"])
+        editor = editors[tries % len(editors)]
+        assert self.svc.outbox is not None
+        await self.svc.outbox(OutboundDraft(
+            chat_id=int(row["chat_id"]), text=text, entities=entities, rule="cbc.content.edit", action="edit",
+            target_msg_id=int(row["msg_id"]), via_account=editor, sender="user", priority=publish.EDIT_PRIORITY,
+            dedup_key=f"{key}:e{tries + 1}"), NAME)
+        await pool.execute("UPDATE cbc.post_edits SET tries = tries + 1 WHERE run_id = $1 AND at = $2", run["id"], at)
+
+    async def _edit_failed(self, run: dict[str, Any], row: Any, why: str, cfg: CBCConfig) -> None:
+        """The post goes from the channel (the bot that posted it), the group cbc is told and the message pinned."""
+        pool, at = self.svc.db.pool, run["run_at"]
+        await pool.execute("UPDATE cbc.post_edits SET state = 'failed', error = $3 WHERE run_id = $1 AND at = $2",
+                           run["id"], at, why)
+        if row["msg_id"] is not None:
+            assert self.svc.outbox is not None
+            await self.svc.outbox(OutboundDraft(
+                chat_id=int(row["chat_id"]), text="", rule="cbc.content.delete", action="delete",
+                target_msg_id=int(row["msg_id"]), prefer_account=row["poster"], priority=publish.EDIT_PRIORITY,
+                dedup_key=f"{_send_key(run['id'], at)}:del"), NAME)
+        await self._done_send(run, False, f"текст поста не отредактирован ({why}), пост удалён из канала", cfg,
+                              important=True)
 
     async def _queue_send(self, run: dict[str, Any], key: str, cfg: CBCConfig) -> None:
         if run["how"] == CONTENT:
@@ -1480,6 +1548,8 @@ class CBContentModule(Module):
             account = ready[0][1]
             await self._set(run, account_id=account, target=chat)
             markup = {"inline": [[{"text": BUTTON, "url": run["button_url"]}]]} if run["button_url"] else None
+            if accounts.get(account) == "bot":
+                entities = publish.for_bot(entities)  # an admin edits the custom emoji in right after (D-BOT-12)
             await self._outbox(OutboundDraft(
                 chat_id=chat, text=text, entities=entities or None, rule="cbc.content", via_account=account,
                 sender="bot" if accounts.get(account) == "bot" else "user", markup=markup, dedup_key=f"{key}:0",
@@ -1514,22 +1584,25 @@ class CBContentModule(Module):
         self.svc.notify(as_card(f"{PREFIX}: Content #{run['id']} отменён в боте ({run['cancel_req']})",
                                 logcard.SUCCESS))
 
-    async def _content_told(self, run: dict[str, Any], text: str, key: str) -> None:
-        """A failure of a mailing of Content: to the work group cbc (the bot dialog of its author is not ours)."""
+    async def _content_told(self, run: dict[str, Any], text: str, key: str, *, pin: bool = False) -> None:
+        """A failure of a mailing of Content: to the work group cbc (the bot dialog of its author is not ours); an
+        important one is pinned (D-BOT-12)."""
         group = self._work_group()
         if group is None:
             log.warning("CBC: content run %s: %s (no cbc group)", run["id"], text)
             return
         await self._outbox(OutboundDraft(chat_id=group, text=text, rule="cbc.content.told", kind="notify",
-                                         dedup_key=f"{NAME}:{run['id']}:told:{key}"))
+                                         pin_after_send=pin, dedup_key=f"{NAME}:{run['id']}:told:{key}"))
 
-    async def _done_send(self, run: dict[str, Any], ok: bool, error: str | None, cfg: CBCConfig) -> None:
+    async def _done_send(self, run: dict[str, Any], ok: bool, error: str | None, cfg: CBCConfig, *,
+                         important: bool = False) -> None:
         """A send is over: it is counted, and the run goes to the next moment of its schedule, if any."""
         at: datetime = run["run_at"]
         if run["how"] == CONTENT and not ok:
             local = at.astimezone(ZoneInfo(cfg.timezone))
-            await self._content_told(run, f"{PREFIX} ❌ Content #{run['id']} · {local:%d.%m %H:%M}: {error}",
-                               str(int(at.timestamp())))
+            head = f"{PREFIX} ⚠️ ВАЖНО" if important else f"{PREFIX} ❌"
+            await self._content_told(run, f"{head} Content #{run['id']} · {local:%d.%m %H:%M}: {error}",
+                                     str(int(at.timestamp())), pin=important)
         await self.svc.db.pool.execute(
             "INSERT INTO cbc.sends (run_id, at, ok, error) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
             run["id"], at, ok, error)

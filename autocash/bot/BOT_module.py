@@ -116,13 +116,62 @@ class BotModule(Module):
         return next((a for a, kind in sorted(self.svc.accounts().items()) if kind == "bot"), None)
 
     def express(self, event: RawEvent, origin: str, received: float) -> None:
-        """A message to the bot, raw (the text with its formatting): «⭐ Content» takes it (D-BOT-10)."""
-        if (event.kind != "new" or event.chat_id is None or event.chat_id <= 0 or event.sender_id != event.chat_id
-                or not self.is_bot(event.account_id)):
+        """A message to the bot, raw (the text with its formatting): «⭐ Content» takes it (D-BOT-10). Content 3.0
+        (D-BOT-12): a message of a person in the work group cbc, as the user account that reads the group sees it."""
+        if event.kind != "new" or event.chat_id is None:
             return
-        task = asyncio.create_task(BOT_content.store_raw(self.svc.db.pool, event), name="bot-raw")
+        if event.chat_id < 0:
+            if self._reader(event.chat_id) == event.account_id and event.sender_id not in self.svc.accounts():
+                self._spawn(self._group_message(event), "bot-group")
+            return
+        if event.sender_id != event.chat_id or not self.is_bot(event.account_id):
+            return
+        self._spawn(BOT_content.store_raw(self.svc.db.pool, event), "bot-raw")
+
+    def _spawn(self, coro: Any, name: str) -> None:
+        task = asyncio.create_task(coro, name=name)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    def _reader(self, chat: int) -> int | None:
+        """The group cbc of Content 3.0 and the user account of the pool that reads it (the first by number)."""
+        if self.svc.runtime().group_role(chat) != self.cfg().content.group_role:
+            return None
+        accounts = self.svc.accounts()
+        users = sorted(a for a in self.svc.chats().get(chat, ([], None))[0] if accounts.get(a) == "user")
+        return users[0] if users else None
+
+    async def _group_message(self, event: RawEvent) -> None:
+        """Content 3.0 in the group cbc: /start and the answers of the steps, no check of the role."""
+        assert event.chat_id is not None and event.sender_id is not None
+        bot = self.bot_id()
+        if bot is None:
+            return
+        try:
+            await BOT_content.store_raw(self.svc.db.pool, event)
+            await self._group_content(event, bot, event.text or "", None, event.msg_id, event.account_id,
+                                      event.media_type)
+        except Exception as exc:
+            log.exception("bot: content in the group %s", event.chat_id)
+            self.svc.error("bot.content.group", exc=exc, chat_id=event.chat_id, msg_id=event.msg_id)
+
+    async def _group_content(self, event: RawEvent, bot: int, text: str, data: str | None, msg_id: int,
+                             reader: int | None, media_type: str | None) -> None:
+        from autocash.bot.data import manager  # the flow of Content
+
+        assert event.chat_id is not None and event.sender_id is not None
+        if data is None and not (text.strip() and (text.split()[0].split("@")[0].lower() == "/start"
+                                                     or BOT_content.CANCEL.match(text.strip()))):
+            draft = await self.svc.db.pool.fetchval(
+                "SELECT 1 FROM bot_content_drafts WHERE tg_id = $1 AND chat_id = $2", event.sender_id, event.chat_id)
+            if not draft:
+                return  # the talk of the group: no step waits for it
+        msg = BotMessage(await users.load(self.svc.db.pool, event.sender_id), text, msg_id,
+                         event.date or datetime.now(UTC),
+                         self._sender(bot, event.chat_id, f"bot:group:{event.chat_id}:{msg_id}:{uuid.uuid4()}"),
+                         self.svc.db.pool, self.cfg(), bot, self.svc, data, media_type, None, group=event.chat_id,
+                         reader=reader)
+        await manager.group_handle(msg)
 
     # ---- a press of a button ---------------------------------------------------------------------------------------
     async def periodic(self) -> None:
@@ -148,6 +197,10 @@ class BotModule(Module):
         if event.chat_id is None or event.sender_id is None or not self.is_bot(event.account_id):
             return
         if event.chat_id < 0:  # a button of a task card in a task group (D-BOT-8)
+            if ((event.text or "").startswith("ct:")
+                    and self.svc.runtime().group_role(event.chat_id) == self.cfg().content.group_role):
+                self._spawn(self._group_press(event, content=True), "bot-content-press")
+                return
             if (event.text or "").startswith(BOT_tasks.PRESS):
                 task = asyncio.create_task(self._group_press(event), name="bot-task-press")
                 self._tasks.add(task)
@@ -172,8 +225,16 @@ class BotModule(Module):
                             .row("от", logcard.User(event.sender_id), logcard.Code(str(event.sender_id)))
                             .row("ошибка", repr(exc)[:300]), dedup_key=f"bot:err:{type(exc).__name__}")
 
-    async def _group_press(self, event: RawEvent) -> None:
+    async def _group_press(self, event: RawEvent, content: bool = False) -> None:
         assert event.chat_id is not None and event.sender_id is not None
+        if content:  # Content 3.0 in the group cbc (D-BOT-12)
+            try:
+                await self._group_content(event, event.account_id, "", event.text, event.msg_id,
+                                          self._reader(event.chat_id), None)
+            except Exception as exc:
+                log.exception("bot: a press of Content in %s", event.chat_id)
+                self.svc.error("bot.content.press", exc=exc, chat_id=event.chat_id, msg_id=event.msg_id)
+            return
         log.info("bot: press %r of %s in %s on message %s", event.text, event.sender_id, event.chat_id, event.msg_id)
         try:
             send = self._sender(event.account_id, event.chat_id, f"bot:press:{uuid.uuid4()}")

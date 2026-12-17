@@ -133,3 +133,17 @@ def test_formatting_and_the_forward_of_a_channel_post_are_kept_raw() -> None:
     assert hidden.forwarded and hidden.fwd_chat_id is None and hidden.entities is None
     with pytest.raises(TelegramError):
         entity_from_dict({"_": "Message", "id": 1})
+
+
+def test_inline_buttons_have_a_colour() -> None:
+    """D-BOT-11: `style` of an inline button - green (success), red (danger), blue (primary); none - the usual."""
+    from autocash.core.telegram.telethon_client import button_style, reply_markup_of
+
+    assert button_style("success").bg_success is True and button_style("danger").bg_danger is True
+    assert button_style("primary").bg_primary is True
+    assert button_style(None) is None and button_style("pink") is None
+    markup = reply_markup_of({"inline": [[{"text": "Взять", "data": "t:take:1", "style": "success"},
+                                          {"text": "Нет", "data": "t:refuse:1", "style": "danger"},
+                                          {"text": "Так", "data": "t:x:1"}]]})
+    first, second, third = markup.rows[0].buttons
+    assert first.style.bg_success is True and second.style.bg_danger is True and third.style is None

@@ -179,8 +179,8 @@ async def test_start_stub_for_roles_without_flow(router: Router, chat: Chat, db:
     assert await say(router, chat, DEV, data="m:operator") == []  # a press: nothing without a flow
     assert BOT_router.flow_of("user") is not None
     assert BOT_router.flow_of("support") is None  # an empty folder
-    await rm(db, MANAGER, "manager")  # a manager without the mark content: the stub (D-BOT-10)
-    assert texts(await say(router, chat, MANAGER, "/start")) == ["Вы - manager"]
+    await rm(db, MANAGER, "manager")  # a manager without the mark content: only «Мои заявки» (D-BOT-11)
+    assert texts(await say(router, chat, MANAGER, "/start")) == ["Меню менеджера"]
 
 
 # ---- the flow of casher (D-BOT-7, D-BOT-8) -------------------------------------------------------------------------

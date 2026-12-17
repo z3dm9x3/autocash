@@ -312,7 +312,7 @@ class App:
                              self._express if module.express_path or module.draft_path else None,
                              read_history=self._read_history, deliver_history=self._deliver_history,
                              download=self._download,
-                             chats=self._chats, resolve=self._resolve,
+                             chats=self._chats, resolve=self._resolve, rights=self._rights,
                              accounts=self._active_accounts, usernames=self._usernames,
                              read_messages=self._read_messages,
                              set_reaction_book=lambda book: setattr(self.outbox, "reaction_book", book),
@@ -409,6 +409,13 @@ class App:
         if acc is None:
             raise TelegramError("ACCOUNT_GONE", f"account {account_id} is not in the pool")
         return await acc.limiter.call(READ, "resolveUsername", partial(acc.client.resolve_username, username))
+
+    async def _rights(self, account_id: int, chat_id: int) -> dict[str, bool]:
+        """The rights of the account in a group or a channel, as a read (D-BOT-12)."""
+        acc = self.pool.accounts.get(account_id)
+        if acc is None:
+            raise TelegramError("ACCOUNT_GONE", f"account {account_id} is not in the pool")
+        return await acc.limiter.call(READ, "getParticipant", partial(acc.client.get_rights, chat_id))
 
     async def _read_history(self, account_id: int, chat_id: int, after_id: int, limit: int) -> list[RawEvent]:
         """One page of the history of a chat, forward in time, through the limiter of the account at the

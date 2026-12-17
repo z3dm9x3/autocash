@@ -2,6 +2,7 @@
 
 The cashiers of a kassa (`cashiers`, orders_match), the kassa by its name (`find_kassa`, ORS), the name of a media
 type of a card (`media_name`), the settlement of the people of the cards at the end of a scan (`settle_cards`), the
+sheet of the kassas out of turn (`refresh_sheet`, the bot), the
 board of /stat for every kassa (`ORS_board`, `stat_card`; the site autocash/web/kassa_site).
 Read: the views orders_v_* (knowledge/contracts.md). SQL: orders_take_card, orders_set_appeal_flag, orders_parse …
 """
@@ -9,8 +10,9 @@ Read: the views orders_v_* (knowledge/contracts.md). SQL: orders_take_card, orde
 from autocash.modules.orders.orders_live import media_name
 from autocash.modules.orders.orders_match import cashiers
 from autocash.modules.orders.orders_settle import settle_cards
+from autocash.modules.orders.orders_sheet import refresh as refresh_sheet
 from autocash.modules.orders.ORS import ORS_board
 from autocash.modules.orders.ORS.ORS_stat import find_kassa
 from autocash.modules.orders.ORS.ORS_text import card as stat_card
 
-__all__ = ["ORS_board", "cashiers", "find_kassa", "media_name", "settle_cards", "stat_card"]
+__all__ = ["ORS_board", "cashiers", "find_kassa", "media_name", "refresh_sheet", "settle_cards", "stat_card"]

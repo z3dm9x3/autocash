@@ -66,7 +66,7 @@ async def press(fake: FakeTelegram, msg_id: int, data: str, user: int = ADMIN) -
 
 
 async def informator_app(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any], tmp_path: Any,
-                         info_kind: str = "supergroup", more: tuple[int, ...] = ()) -> App:
+                         info_kind: Any = "supergroup", more: tuple[int, ...] = ()) -> App:
     env = tmp_path / "bot.env"
     env.write_text("BOT_TOKEN=1:x\n", encoding="utf-8")
     config["modules"] = {
