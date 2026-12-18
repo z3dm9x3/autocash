@@ -4,7 +4,7 @@
 
 ## Git
 - `dev` = живой Autocash (эта папка): `8c1656d` (cbc: /cbc del …). `tested` — `a4ac563` (живое 2026-12-15). `stable` — `059d563` (ТЗ-15, план).
-- Ветка `writer` — worktree писателя `..\autocash-writer` (локальная, не пушить).
+- Ветка `writer` — worktree Разработчика `..\autocash-writer` (локальная, не пушить).
 - Worktree `..\autocash-tz`, ветка `tz-work` — прежний конвейер ТЗ (не трогать без просьбы).
 - В этой папке параллельная сессия держит незакоммиченные правки (бот, orders_sheet, platform, kassa_site, новый модуль `web_site`, `orders/022_cassa_geo.sql`) — не коммитить и не откатывать, при слиянии — stash.
 

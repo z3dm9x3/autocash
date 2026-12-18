@@ -1,7 +1,7 @@
-# Autocash — правила создателя
+# Autocash — правила Архитектора
 
 Пул 1–10 аккаунтов Telegram → конвейер → модули → Outbox. Ответы — по-русски, коротко. Здесь только постоянное;
-состояние — `roles/state.md` (по требованию), модуль — `roles/modules/<ПРЕФИКС>.md`. Устаревшее удалять.
+роль и цикл с Разработчиком — `dev/architect.md`; состояние — `dev/state.md` (по требованию); модуль — `dev/prefix/modules/<ПРЕФИКС>.md`. Устаревшее удалять.
 
 ## Запреты
 - Telegram — только через Outbox живого Autocash и с одобрения пользователя на каждое действие.
@@ -38,13 +38,8 @@
 ## Где что искать
 `knowledge/`: `TZ.md`, `decisions.md` (только grep D-…), `contracts.md`, `roles.md`, `cases.md`, `deposits.md`, `withdrawals.md`, `cashiers.md`, `ops.md`. Свежее — «Не выпущено» в `CHANGELOG.md`. Фикстуры — `tests/fixtures/messages/`. `AGENTS.md`, `CONTEXT.md` — источники, не подключены.
 
-## Модули (`roles/modules/`)
+## Модули (`dev/prefix/modules/`)
 CORE ядро · RM роли · players PlayerID · orders заявки, кассы, `/stat` · SS скан · TS обращения · AS Autosup 1.0 · AW away · EW /endwork · QK, QK2 шаблоны · CB /cb · CBC Content · IF рассылки · IX карточки · WEB сайт · FC Focus · PDFR PDF · CR чеки · DRP Избранное · CK Cashcard · BOT бот.
 
-## Цикл с писателем
-Писатель (Sonnet): `C:\Users\user\remote-project\autocash-writer`, ветка `writer` (не пушить).
-1. Пользователь даёт задачу. 2. Новое — обсудить.
-3. Старое задание → `roles/tasks/<дата>-<имя>.md`; `git -C ..\autocash-writer merge --ff-only dev`; `..\autocash-writer\CLAUDE.md` = `@roles/writer/rules.md` + задание по `roles/writer/TEMPLATE.md`; сказать «писатель готов: /clear, затем выполняй».
-4. Писатель делает, пишет `REPORT.md`, проверяет `deploy\windows\check.ps1`.
-5. Прочитать REPORT.md и diff; полный прогон в фоне; коммит в `writer` (пути явно); здесь `git merge --ff-only writer` (чужие правки — stash с тегом и обратно); push `dev`, выкатка.
-6. Сказать «готово, можно /clear».
+## Роль
+Ты — Архитектор (создатель). Код пишет Разработчик (писатель) по заданию; перед постановкой задания прочитать `dev/architect.md`. На границе задачи сказать «готово, можно /clear».

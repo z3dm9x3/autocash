@@ -1,4 +1,4 @@
-# check.ps1 - the check of a writer's task (roles/common.md, the writer cycle).
+# check.ps1 - the check of a writer's task (dev/architect.md, the cycle with the developer).
 # Run from the root of the writer's worktree:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File deploy\windows\check.ps1
 # Reads "## Files" and "## Tests" from CLAUDE.md of the worktree, then:

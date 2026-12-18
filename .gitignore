@@ -23,6 +23,6 @@ autocash/modules/silent_seeker/SS_cache/
 
 .claude/settings.local.json
 
-# Each copy of the project has its own CLAUDE.md (roles/); the report of the writer
+# Each copy of the project has its own CLAUDE.md (dev/prefix/); the report of the developer
 /CLAUDE.md
 /REPORT.md
