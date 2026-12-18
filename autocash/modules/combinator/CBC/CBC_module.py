@@ -30,6 +30,7 @@ data live apart in the schema `cbc` (D-CBC-2). Its Outbox tasks have the lowest 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -110,6 +111,7 @@ OPEN = ("ask", "wait", "confirm", "queued")
 FINAL = ("done", "failed", "cancelled")
 PRIORITY = 10  # the lowest priority of the Outbox: every task of CBC (customer, 2026-11-26)
 DB_TTL_S = 180.0  # commands in cbcdb and the answers to them are deleted after this long (customer)
+CARD_WAIT_S = 120.0  # a send waits this long after its time for the card of its picture
 INTAKE_AFTER_S = 5.0  # a message sent to cbcdb waits this long for a /cbc addtext|addpic that takes it
 PERIODIC_S = 0.5
 CLEAN_EVERY_S = 3600.0
@@ -894,10 +896,10 @@ class CBContentModule(Module):
     async def _info(self, kind: str, row: dict[str, Any]) -> str:
         zone = ZoneInfo(self.cfg().timezone)
         # The @username from Role Manager when it runs (rm_users); without it the TGID alone.
-        name = await self.svc.db.pool.fetchval(
-            "SELECT CASE WHEN to_regclass('rm_v_users') IS NULL THEN NULL ELSE "
-            "(xpath('/row/u/text()', query_to_xml(format('SELECT username AS u FROM rm_v_users WHERE tg_id = %s', "
-            "$1::bigint), false, true, '')))[1]::text END", row["author"])
+        pool = self.svc.db.pool
+        name = None  # (an author RM does not know made the xpath of an empty document fail, 2026-12-18)
+        if await pool.fetchval("SELECT to_regclass('rm_v_users') IS NOT NULL"):
+            name = await pool.fetchval("SELECT username FROM rm_v_users WHERE tg_id = $1", row["author"])
         who = f"@{name} (TGID {row['author']})" if name else f"TGID {row['author']}"
         title = self.svc.chats().get(row.get("chat_id") or 0, ([], None))[1] or str(row.get("chat_id"))
         how = {"command": f"/cbc add{'text' if kind == 'text' else 'pic'} в «{title}»", CONTENT: "бот, Content",
@@ -1450,6 +1452,15 @@ class CBContentModule(Module):
             try:
                 await self._tick_one(run, cfg)
             except Refused as exc:  # one send of a mailing of Content fails, the schedule goes on
+                if time.time() < run["run_at"].timestamp() + CARD_WAIT_S:
+                    # Its time has not come: tried again at the next tick, the group cbc told once - not a failure
+                    # (2026-12-18: run 140 «failed» 24 days in 12 s, each date at once after the other).
+                    error = str(exc)
+                    local = run["run_at"].astimezone(ZoneInfo(cfg.timezone))
+                    await self._content_told(
+                        run, f"{PREFIX} ⚠️ Content #{run['id']} · {local:%d.%m %H:%M}: {error} — повторю до времени "
+                             f"отправки", "early:" + hashlib.md5(error.encode()).hexdigest()[:12])
+                    return
                 await self._done_send(run, False, str(exc), cfg)
             return
         await self._tick_one(run, cfg)
@@ -1591,6 +1602,10 @@ class CBContentModule(Module):
             if pic is None:
                 raise Refused(f"изображения №{run['pic_id']} нет")
             if pic["card_msg"] is None:
+                # The card of a new picture is made by `_cards` a moment later (2026-12-18: a mailing approved right
+                # after its picture failed for good): it is waited for until the time of the send has come.
+                if time.time() < run["run_at"].timestamp() + CARD_WAIT_S:
+                    return
                 raise Refused(f"изображение №{run['pic_id']} не сохранено в cbc db (бот должен состоять в группе)")
             media = (pic["card_chat"], pic["card_msg"])
         accounts, chats = self.svc.accounts(), self.svc.chats()
