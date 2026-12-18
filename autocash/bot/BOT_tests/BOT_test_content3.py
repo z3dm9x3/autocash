@@ -238,3 +238,46 @@ async def test_a_refused_send_before_its_time_is_not_failed(app_factory: AppFact
     assert (run["state"], run["failed"]) == ("queued", 0)
     assert await pool.fetchval("SELECT count(*) FROM cbc.sends WHERE run_id = $1", created.run_id) == 0
     assert await pool.fetchval("SELECT count(*) FROM outbound_tasks WHERE rule = 'cbc.content.told'") == 1
+
+
+async def test_a_post_not_delivered_goes_again_by_another_account(app_factory: AppFactory, fake: FakeTelegram,
+                                                                  config: dict[str, Any], tmp_path: Any) -> None:
+    """The post of a mailing to the bot of the kassa not delivered by one account of the pool goes again by another
+    one in cbcdb, then the command (2026-12-18: a send must not be lost to one account)."""
+    from autocash.bot.BOT_tests.BOT_test_content import KASSA
+    from autocash.core.telegram.api import TelegramError
+
+    second = 112
+    fake.client(second, "user")
+    publish.forget()
+    original = fake.add_chat
+
+    def add_chat(chat_id: int, *args: Any, **kwargs: Any) -> Any:
+        if chat_id in (KASSA, DB):
+            kwargs["members"] = (*kwargs.get("members", ()), second)
+        return original(chat_id, *args, **kwargs)
+
+    fake.add_chat = add_chat  # type: ignore[method-assign]
+    app = await content_app(app_factory, fake, config, tmp_path, accounts=(ACCOUNT, second, BOT))
+    pool = app.db.pool
+    tgt = await C.target(pool, "rucash_bot")
+    assert tgt is not None
+    photo = fake.post(GROUP, WRITER, "", media_type="photo").id_for(ACCOUNT)
+    created = await C.create(pool, author=WRITER, bot_id=ACCOUNT, tgt=tgt,
+                             composed=C.compose(tgt, "Текст", [], "https://t.me/x"),
+                             schedule=C.Schedule("daily", ("19:00",)), pic=(GROUP, photo, "photo"),
+                             now=datetime.now(UTC))
+    await wait_for(lambda: pool.fetchval("SELECT card_msg FROM cbc.pics WHERE id = $1", created.pic_id),
+                   what="the card of the picture", timeout=30)
+    first = ACCOUNT  # the first user account of the pool in cbcdb is chosen
+    other = second
+    fake.fail_next(first, TelegramError("USER_IS_BLOCKED"), method="send")
+    await pool.execute("UPDATE cbc.runs SET run_at = now() WHERE id = $1", created.run_id)
+    at = await pool.fetchval("SELECT run_at FROM cbc.runs WHERE id = $1", created.run_id)
+    await wait_for(lambda: pool.fetchval("SELECT 1 FROM cbc.sends WHERE run_id = $1", created.run_id),
+                   what="the send counted", timeout=60)
+    assert await pool.fetchval("SELECT ok FROM cbc.sends WHERE run_id = $1 AND at = $2", created.run_id, at)
+    rows = await pool.fetch("SELECT dedup_key, status, account_id FROM outbound_tasks WHERE dedup_key LIKE $1 "
+                            "ORDER BY id", f"cbc:{created.run_id}:%:step%")
+    assert [(r["status"], r["account_id"]) for r in rows] == [
+        ("not_delivered", first), ("delivered", other), ("delivered", other)]
