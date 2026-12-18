@@ -1,0 +1,15 @@
+# CBC — CB Content (`modules/combinator/CBC/`, модуль `cbc`)
+
+Рассылки боту: текст-шаблон (`nullink` → ссылка на пост канала) + картинка по расписанию, затем команда рассылки боту. Для операторов — `CBC_guide.md` и `/cbc info`.
+
+**Группы:** `cbc` (рабочая: команды, отчёты, предпросмотр «Отправляем?», D-CBC-16), `cbcdb` (база: карточка на каждый текст и картинку, супергруппа). Обе — `presence`, сообщения берёт express-хук CBC. Команды — персонал; от человека на аккаунте пула — тоже.
+**Команды:** `/cbc addtext|addpic|text list|pic list|deltext|delpic|list|del|help|info`, расписание `/cbc <дата> <время> N [P]`, регулярные `mon…sun|everyday`, `stN`; watcher `/cbc w <канал> <текст> … trg="слово"` (D-CBC-14).
+**Жизнь отправки:** ask (без картинки?) → wait (пост) → confirm → queued → done/failed/cancelled.
+**Конкурсы** (D-CBC-17): пост рукеш 5 → через 2 мин в рукеш 4 → боту `/mailing`.
+**Content из бота** (D-BOT-10/12): «⭐ Content» бота работает через `CBC_contract.py`; адреса — `cbc.content_targets`.
+
+**Данные:** схема `cbc`: `texts`, `texts_deleted`, `pics`, `pics_deleted`, `posts`, `inbox`, `runs`, `sends`, `times`, `told`, `contests`, `contest_posts`, `contest_skips`, `links`.
+**Контракт:** `CBC_contract.py` (в папке подмодуля): `targets`, `target`, `compose`, `create`, `cancel`, `content_runs`, `pics`, `texts`, `links`, `add_*`, `address_of`, `channel_ready` и др.; чужое — `rm_v_users`.
+
+**Решения:** D-CBC-1…17, D-BOT-10/12.
+**Подводные камни:** картинка шлётся по свежему file reference карточки в cbcdb (D-CBC-5) — карточки не удалять; правки постов не видны; все `nullink` — одна ссылка; `CBC_readme.md` 48 КБ — читать по разделу.
