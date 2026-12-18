@@ -169,6 +169,8 @@ Ticket System функцией `orders_set_appeal_flag(ключ, флаг)` (к�
 журнал `errors`, повтор через 10 мин, старые строки остаются. Бот берёт отсюда кассу и менеджера кассира (D-BOT-8).
 `sheet_id: ""` — не читается. В Telegram ничего не пишет.
 
+Кассиры таблицы без роли или с `user` / `user_vip` получают `casher_polygon` (`rm_auto_role`, D-ORDERS-27); `casher` и персонал не меняются; карточка в `logs`.
+
 Контакт кассы — столбец `cash_work_tg_account` (`orders_cassa_sheet.contact`, миграция 021; нет столбца — пусто). Вне очереди таблицу читает `orders_contract.refresh_sheet` (бот: кассира нет в таблице; не чаще раза в 2 мин; D-BOT-11).
 
 ## Кассы (D-ORDERS-20, `orders_cassa.py`, `014_cassa.sql`)
@@ -288,3 +290,5 @@ modules:
 ## Контракт (ТЗ-15, D-ARCH-4)
 
 Другие модули импортируют у этого модуля только `orders_contract.py`: `cashiers` (кассиры кассы), `find_kassa` (касса по имени, ORS), `media_name`, `settle_cards`. Представления `orders_v_*`; SQL `orders_take_card`, `orders_set_appeal_flag`, `orders_parse` и др. (`knowledge/contracts.md`).
+
+Гео кассы — из «Структуры» (`geo_of`): `orders_cassa_sheet.geo` и `orders_cassa.geo` (D-BOT-14); пустая или незнакомая — гео нет.

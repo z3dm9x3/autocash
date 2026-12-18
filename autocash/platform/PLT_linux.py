@@ -12,6 +12,7 @@ import contextlib
 import logging
 import os
 import socket
+import subprocess
 import sys
 from pathlib import Path
 from typing import IO, Any
@@ -74,6 +75,11 @@ class SystemdNotifier:
 
 def restart(root: Path) -> None:
     log.warning("/rac: the process ends, systemd (Restart=always) starts it again")
+
+
+def spawn_detached(command: list[str], cwd: Path, log_path: Path) -> None:
+    with log_path.open("ab") as out:
+        subprocess.Popen(command, cwd=cwd, start_new_session=True, stdin=subprocess.DEVNULL, stdout=out, stderr=out)
 
 
 def notifier() -> Any:

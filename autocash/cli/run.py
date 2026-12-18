@@ -54,6 +54,7 @@ from autocash.modules.role_manager.RM_module import RoleManagerModule
 from autocash.modules.silent_seeker.SS_module import SilentSeekerModule
 from autocash.modules.temp.TEMP_module import TempModule  # TEMP: delete with the module
 from autocash.modules.ticket_system.TS_module import TicketSystemModule
+from autocash.modules.web_site.WEB_module import WebSiteModule
 
 log = logging.getLogger("autocash")
 ROOT = Path(__file__).resolve().parents[2]
@@ -71,7 +72,7 @@ AVAILABLE: dict[str, type[Module]] = {"role_manager": RoleManagerModule,
                                       "endwork": EndworkModule, "autosup_1_0": Autosup10Module,
                                       "bot": BotModule, "drop": DropModule,
                                       "check_reader": CheckReaderModule, "informator": InformatorModule,
-                                      "temp": TempModule}  # TEMP: delete with the module
+                                      "temp": TempModule, "web_site": WebSiteModule}  # TEMP: delete with the module
 
 
 def build_modules(app_config_modules: dict[str, object]) -> list[Module]:

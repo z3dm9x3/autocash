@@ -96,3 +96,27 @@ async def test_refresh_reads_the_sheet_out_of_turn_not_often(app_factory: AppFac
     assert await app.db.pool.fetchval("SELECT count(*) FROM orders_cassa_sheet") == 3
     assert await orders_sheet.refresh(services, gap_s=0.0) is True
     assert await app.db.pool.fetchval("SELECT count(*) FROM orders_cassa_sheet") == 1
+
+
+async def test_the_cashiers_of_the_sheet_become_casher_polygon(app_factory: AppFactory, fake: FakeTelegram,
+                                                               config: dict[str, Any],
+                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    """D-ORDERS-27: from no role or `user` - casher_polygon; a casher and a manager stay."""
+    app = await orders_app(app_factory, fake, config)
+    pool = app.db.pool
+    await pool.execute("INSERT INTO rm_users (tg_id, role) VALUES (8939400914, 'casher'), (8259310634, 'user')")
+    await pool.execute("INSERT INTO rm_users (tg_id, role) VALUES (7000001, 'manager')")
+    csv = CSV + "Россия RUB,1,New,,,Vlad,Москва,7000001,\nРоссия RUB,2,Fresh,,,Vlad,Москва,7000002,\n"
+    monkeypatch.setattr(orders_sheet, "_fetch", lambda url, timeout_s: csv)
+    services = app.modules[[m.name for m in app.modules].index("orders")].services
+    assert services is not None
+    await orders_sheet.sync(services, "x", "Все кассы")
+    roles = dict(await pool.fetch("SELECT tg_id, role FROM rm_users WHERE tg_id = ANY($1::bigint[])",
+                                  [8939400914, 8259310634, 7000001, 7000002]))
+    assert roles == {8939400914: "casher", 8259310634: "casher_polygon", 7000001: "manager", 7000002: "casher_polygon"}
+
+
+def test_the_geo_by_the_structure() -> None:
+    cells = ["Россия RUB", "RU / Москва", "Кыргызстан KGS", "KG / Ош", "УЗБ", "TJ / Вахш", "МД", "", "Марс"]
+    assert [orders_sheet.geo_of(c) for c in cells] == [
+        "Россия", "Россия", "Кыргызстан", "Кыргызстан", "Узбекистан", "Таджикистан", "Молдова", None, None]

@@ -20,6 +20,9 @@ import urllib.request
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from autocash.core import logcard
+from autocash.core.directory import CASHER_POLYGON, USERS
+
 if TYPE_CHECKING:
     from autocash.modules.api import Services
 
@@ -59,6 +62,21 @@ def _columns(head: list[str]) -> dict[str, int]:
             found = place
         index[key] = found
     return index
+
+
+# The geo (orders_geo) by the start of «Структура»: «Россия RUB», «RU / Москва», «KG / Ош», «УЗБ» … (D-BOT-14).
+GEO = {"россия": "Россия", "ru": "Россия", "rub": "Россия", "кыргызстан": "Кыргызстан", "kg": "Кыргызстан",
+       "бишкек": "Кыргызстан", "узб": "Узбекистан", "узбекистан": "Узбекистан", "uz": "Узбекистан",
+       "азербайджан": "Азербайджан", "az": "Азербайджан", "таджикистан": "Таджикистан", "tj": "Таджикистан",
+       "тж": "Таджикистан", "казахстан": "Казахстан", "kz": "Казахстан", "туркменистан": "Туркменистан",
+       "tm": "Туркменистан",
+       "мд": "Молдова", "md": "Молдова", "молдова": "Молдова"}
+
+
+def geo_of(structure: str) -> str | None:
+    """The geo of a kassa; None - the cell is empty or the word is not known."""
+    words = structure.replace("/", " ").split()
+    return GEO.get(words[0].lower()) if words else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,18 +130,44 @@ async def sync(svc: Services, sheet_id: str, tab: str, timeout_s: float = 30.0) 
         await conn.execute("DELETE FROM orders_cassa_sheet")  # one tab is read: a renamed one goes too
         await conn.executemany(
             "INSERT INTO orders_cassa_sheet (row_no, tab, structure, epos, name, manager, city, cashier_tg, contact, "
-            "cassa_id) "
-            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, "
+            "geo, cassa_id) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, "
             "(SELECT cassa_id FROM orders_cassa_names WHERE key = orders_cassa_key($5)))",
-            [(r.row_no, tab, r.structure, r.epos, r.name, r.manager or None, r.city, r.cashier_tg, r.contact or None)
+            [(r.row_no, tab, r.structure, r.epos, r.name, r.manager or None, r.city, r.cashier_tg, r.contact or None,
+              geo_of(r.structure))
              for r in rows])
         changed: Any = await conn.execute(
             "UPDATE orders_cassa c SET manager = s.manager, updated_at = now() FROM ("
             "SELECT DISTINCT ON (cassa_id) cassa_id, manager FROM orders_cassa_sheet "
             "WHERE tab = $1 AND cassa_id IS NOT NULL AND manager IS NOT NULL ORDER BY cassa_id, row_no) s "
             "WHERE c.cassa_id = s.cassa_id AND c.manager IS DISTINCT FROM s.manager", tab)
+        await conn.execute(
+            "UPDATE orders_cassa c SET geo = s.geo, updated_at = now() FROM ("
+            "SELECT DISTINCT ON (cassa_id) cassa_id, geo FROM orders_cassa_sheet "
+            "WHERE cassa_id IS NOT NULL AND geo IS NOT NULL ORDER BY cassa_id, row_no) s "
+            "WHERE c.cassa_id = s.cassa_id AND c.geo IS DISTINCT FROM s.geo")
     log.info("orders: the sheet of the kassas: %d rows, managers changed: %s", len(rows), changed)
+    await _roles(svc, rows)
     return len(rows)
+
+
+async def _roles(svc: Services, rows: list[Row]) -> None:
+    """A cashier of the sheet is casher_polygon (customer 2026-12-17, D-ORDERS-27): only from no role or user /
+    user_vip - a casher and the personnel given by hand stay. One card in `logs` for the pass."""
+    ids = sorted({r.cashier_tg for r in rows if r.cashier_tg is not None})
+    given = []
+    async with svc.db.pool.acquire() as conn, conn.transaction():
+        for tg_id in ids:  # the function of Role Manager (TZ-14): it locks, writes the history
+            if await conn.fetchval("SELECT rm_auto_role($1, $2, 'sheet', $3::text[])", tg_id, CASHER_POLYGON,
+                                   sorted(USERS)) is not None:
+                given.append(tg_id)
+    if not given:
+        return
+    for tg_id in given:
+        svc.runtime().directory.set_user(tg_id, CASHER_POLYGON)
+    shown = ", ".join(str(t) for t in given[:10]) + (f" и ещё {len(given) - 10}" if len(given) > 10 else "")
+    svc.notify(logcard.card("orders", "Кассиры из таблицы касс: роль casher_polygon", logcard.SUCCESS)
+               .row("людей", str(len(given))).row("TGID", shown))
 
 
 _REFRESH_GAP_S = 120.0

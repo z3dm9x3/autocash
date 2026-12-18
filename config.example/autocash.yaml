@@ -108,6 +108,7 @@ queue:
 # `deposits` needs the kassa template rules (types deposit.*, method.*): the
 # template must be written from recorded kassa messages (tests/fixtures/messages/README.md).
 modules:
+  web_site: {}                         # WEB: /web on | off - the site of the kassas (web_site/WEB_readme.md)
   role_manager: {}                     # the first module: users, groups, roles, rights (RM_readme.md)
   players: {}                          # one person behind many TGIDs and MelIDs (players_readme.md)
   cashcard: {}                         # CK: cards of tickets for the kassa in sup / failcheck (cashcard/CK_readme.md)

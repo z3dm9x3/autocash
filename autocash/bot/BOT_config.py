@@ -127,6 +127,7 @@ class TaskKind(BaseModel):
     title: str  # the type of the request: the first line of the card, the board
     slot: bool = False  # the date (next `days` days) and the hour are chosen first; the card has them as its text
     ask_text: bool = True  # the cashier writes the text of the task
+    geo: str = ""  # only for the kassas of this geo (orders_geo), D-BOT-13; empty - for all
     board: str = "Вопрос"  # the name on the board and in «Мои заявки» (customer 2026-12-16: all other - «Вопрос»)
 
 
@@ -134,7 +135,7 @@ class TasksConfig(BaseModel):
     """The tasks of the cashiers to the task groups of the managers (D-BOT-8)."""
     kinds: list[TaskKind] = [
         TaskKind(code="polygon", button="Записаться на полигон", title="Запись на полигон", slot=True,
-                 ask_text=False, board="Полигон"),
+                 ask_text=False, board="Полигон", geo="Россия"),
         TaskKind(code="contest", button="Создать конкурс", title="Создать конкурс", board="Конкурс"),
         TaskKind(code="other", button="Другая задача", title="Другая задача"),
     ]
@@ -181,7 +182,7 @@ class TaskTexts(BaseModel):
     notify_done: list[str] = phrases.DONE
     notify_declined: str = "⛔ Задача «{kind}» отклонена."
     # the card of the task for the manager: the type (bold), then the lines; no line without its value
-    card_title: str = "📌 {kind}"
+    card_title: str = "📌 #{id} {kind}"
     card_kassa: str = "🏪 Касса: {v}"
     card_cashier: str = "👤 Кассир: {v}"
     card_contact: str = "📞 Контакт кассы: {v}"

@@ -16,6 +16,7 @@ from typing import Any
 from autocash.bot import BOT_tasks as tasks
 from autocash.bot.BOT_config import TaskKind
 from autocash.bot.BOT_router import BotMessage, is_start
+from autocash.modules.orders.orders_contract import refresh_sheet
 
 PRESS = "c:"
 
@@ -46,9 +47,21 @@ def _row(*buttons: tuple[str, str]) -> list[dict[str, str]]:
     return [{"text": text, "data": data} for text, data in buttons]
 
 
+async def kinds_of(msg: BotMessage) -> list[TaskKind]:
+    """The kinds this cashier has: a kind with a `geo` - only for a kassa of that geo (D-BOT-14). An admin / dev who
+    looks as casher (/bot role casher) has no kassa and sees all."""
+    kinds = msg.cfg.tasks.kinds
+    if msg.user.view_role is not None:
+        return list(kinds)
+    cassa = await tasks.cassa_of(msg.pool, msg.user.tg_id)
+    if cassa.name is None and await refresh_sheet(msg.services):  # not in the sheet as it was read last
+        cassa = await tasks.cassa_of(msg.pool, msg.user.tg_id)
+    return [k for k in kinds if not k.geo or k.geo in cassa.geos]
+
+
 async def menu(msg: BotMessage, edit: int | None = None) -> None:
     await msg.pool.execute("DELETE FROM bot_task_drafts WHERE tg_id = $1", msg.user.tg_id)
-    rows = [_row((k.button, f"{PRESS}k:{k.code}")) for k in msg.cfg.tasks.kinds]
+    rows = [_row((k.button, f"{PRESS}k:{k.code}")) for k in await kinds_of(msg)]
     await msg.send(msg.cfg.task_texts.menu, markup={"inline": rows}, edit=edit, rule="bot.casher.menu")
 
 
@@ -96,6 +109,9 @@ async def press(msg: BotMessage, data: str) -> None:
         return
     kind = msg.cfg.tasks.kind(parts[1]) if len(parts) > 1 else None
     if kind is None:
+        return
+    if kind.geo and kind not in await kinds_of(msg):
+        await menu(msg, edit=msg.msg_id)  # an old button, or not for his geo
         return
     if parts[0] == "k":
         if kind.slot:

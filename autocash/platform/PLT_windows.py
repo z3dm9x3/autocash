@@ -27,6 +27,12 @@ def restart(root: Path) -> None:
     log.warning("/rac: the watchdog starts Autocash after the exit")
 
 
+def spawn_detached(command: list[str], cwd: Path, log_path: Path) -> None:
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    with log_path.open("ab") as out:
+        subprocess.Popen(command, cwd=cwd, creationflags=flags, stdin=subprocess.DEVNULL, stdout=out, stderr=out)
+
+
 class _NoNotifier:
     """No service manager on Windows: every signal is a no-op (the watchdog task checks the process)."""
 

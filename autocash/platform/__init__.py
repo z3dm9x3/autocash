@@ -48,6 +48,11 @@ def restart(stop: asyncio.Event, who: str) -> None:
     stop.set()
 
 
+def spawn_detached(command: list[str], cwd: Path, log_path: Path) -> None:
+    """Starts a process that lives on its own (it survives the restarts of this one); its output goes to `log_path`."""
+    _impl.spawn_detached(command, cwd, log_path)
+
+
 def notifier() -> Any:
     return _impl.notifier()
 

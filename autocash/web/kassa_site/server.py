@@ -4,7 +4,8 @@
   * PostgreSQL of Autocash read only (`default_transaction_read_only`), through the contract of orders (D-ARCH-4);
   * the login: auth.py (5 wrong attempts from one address -> a ban of 3 minutes).
 
-Run (from the project root): python -m autocash.web.kassa_site.server [port]      (default 8080)
+Run: the command /web on of Autocash (module web_site); by hand, from the project root:
+    python -m autocash.web.kassa_site.server [port]      (default 8080)
 The DSN: $AUTOCASH_PG_DSN, else the line AUTOCASH_PG_DSN= of secrets/AutoCash Secrets/pg.env next to the project.
 """
 
@@ -191,15 +192,28 @@ async def read_only(con: asyncpg.Connection) -> None:
     await con.execute("SET default_transaction_read_only = on")
 
 
-async def main(port: int) -> None:
+async def until_removed(flag: Path, every_s: float = 1.0) -> None:
+    """Returns when the file `flag` is gone (/web off removes it)."""
+    while await asyncio.to_thread(flag.exists):
+        await asyncio.sleep(every_s)
+
+
+async def main(port: int, flag: Path | None = None) -> None:
     pool = await asyncpg.create_pool(dsn(), min_size=1, max_size=3, init=read_only, command_timeout=60)
     runner = web.AppRunner(make_app(load_guard(), BoardData(pool)), access_log=log)
     await runner.setup()
     await web.TCPSite(runner, "127.0.0.1", port).start()
     print(f"kassa_site: http://127.0.0.1:{port}  (Ctrl+C - stop)", flush=True)
-    await asyncio.Event().wait()
+    if flag is None:
+        await asyncio.Event().wait()
+    else:
+        await until_removed(flag)
+        print("kassa_site: stopped (/web off)", flush=True)
+    await runner.cleanup()
+    await pool.close()
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    asyncio.run(main(int(sys.argv[1]) if len(sys.argv) > 1 else 8080))
+    # server.py [port] [flag file: the site runs while it exists - that is how /web off stops it]
+    asyncio.run(main(int(sys.argv[1]) if len(sys.argv) > 1 else 8080, Path(sys.argv[2]) if len(sys.argv) > 2 else None))

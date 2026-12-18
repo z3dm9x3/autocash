@@ -57,11 +57,10 @@
 
 ## Запуск
 
+Командами Autocash `/web on` и `/web off` (модуль `web_site`, `WEB_readme.md`). Вручную, из корня проекта:
 ```
 python -m autocash.web.kassa_site.server            # http://127.0.0.1:8080
-.\deploy\windows\kassa-site-watch.ps1               # запустить, если не запущен
-.\deploy\windows\kassa-site-watch.ps1 -Install      # автозапуск: при входе и раз в 5 минут (задача «Kassa site»)
-tailscale funnel --bg 8080                          # публикация (уже включена; настройка переживает перезагрузку)
+tailscale funnel --bg 8080                          # публикация (уже включена, переживает перезагрузку)
 ```
 Журнал: `data\kassa_site.log`.
 

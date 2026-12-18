@@ -105,23 +105,40 @@ async def render(pool: Any, cfg: BotConfig, task_id: int) -> tuple[str, list[dic
     kind = cfg.tasks.kind(r["kind"])
     title = kind.title if kind is not None else r["kind"]
     t = cfg.task_texts
-    head = t.card_title.format(kind=title)
-    lines = [head, t.card_kassa.format(v=r["cassa_name"] or t.no_cassa),
-             t.card_cashier.format(v=_who(r["cashier_name"], int(r["cashier_tg"])))]
+    # The card is blocks with an empty line between them (customer 2026-12-17, D-BOT-15): the title, the kassa, the
+    # task, the time, the state. Every part: (line, the piece to mark, how).
+    head = t.card_title.format(kind=title, id=task_id)
+    kassa = r["cassa_name"] or t.no_cassa
+    cashier = _who(r["cashier_name"], int(r["cashier_tg"]))
+    who_lines = [(t.card_kassa.format(v=kassa), kassa, "Bold"),
+                 (t.card_cashier.format(v=cashier), "" if cashier.startswith("@") else cashier, "Code")]
     contact = contact_of(r["cassa_contact"])
     if contact is not None:
-        lines.append(t.card_contact.format(v=contact))
+        who_lines.append((t.card_contact.format(v=contact), "", ""))
+    blocks = [[(head, head, "Bold")], who_lines]
     if r["text"]:
-        lines.append((t.card_when if kind is not None and kind.slot else t.card_text).format(v=r["text"]))
+        if kind is not None and kind.slot:
+            blocks.append([(t.card_when.format(v=r["text"]), r["text"], "Bold")])
+        else:
+            line = t.card_text.format(v=r["text"])
+            blocks.append([(line, line, "Blockquote")])
     created = r["created_at"].astimezone(ZoneInfo(cfg.tasks.zone))
-    lines.append(t.card_created.format(v=f"{created:%d.%m %H:%M}"))
+    line = t.card_created.format(v=f"{created:%d.%m %H:%M}")
+    blocks.append([(line, line, "Italic")])
     status = r["status"]
     if status != "new" and r["manager_tg"] is not None:
         template = getattr(cfg.task_texts, MOVES_TEXT[status])
         who = r["manager_title"] or _who(r["manager_name"], int(r["manager_tg"]))  # a named manager - his name
-        lines += ["", template.format(who=who)]
-    text = "\n".join(lines)
-    entities = [{"_": "MessageEntityBold", "offset": 0, "length": units(head)}]
+        line = template.format(who=who)
+        blocks.append([(line, line, "Bold")])
+    text, entities = "", []
+    for n, block in enumerate(blocks):
+        for m, (line, piece, style) in enumerate(block):
+            text += ("\n\n" if m == 0 else "\n") if n or m else ""
+            if piece:
+                entities.append({"_": f"MessageEntity{style}", "offset": units(text + line[:line.rindex(piece)]),
+                                 "length": units(piece)})
+            text += line
     return text, entities, r
 
 
@@ -142,27 +159,30 @@ class Cassa:
     name: str | None
     manager: str | None
     contact: str | None = None
+    geos: frozenset[str] = frozenset()  # of all his kassas (D-BOT-14)
 
 
 async def cassa_of(pool: Any, tg_id: int) -> Cassa:
     """The kassa and the manager of a cashier: the Google sheet of the kassas by his TGID (orders_cassa_sheet,
     D-ORDERS-21; cashiers of Polygon too; two kassas - both names); not there - the kassa of the group of his latest
     requisite (orders) and its manager; none known - empty."""
-    rows = await pool.fetch("SELECT name, manager, cassa_id, contact FROM orders_v_cassa_sheet WHERE cashier_tg = $1 "
-                            "ORDER BY row_no", tg_id)
+    rows = await pool.fetch("SELECT name, manager, cassa_id, contact, geo FROM orders_v_cassa_sheet "
+                            "WHERE cashier_tg = $1 ORDER BY row_no", tg_id)
     if rows:
         names = list(dict.fromkeys(str(r["name"]) for r in rows))
         manager = next((str(r["manager"]).strip() for r in rows if (r["manager"] or "").strip()), None)
         cassa_id = next((int(r["cassa_id"]) for r in rows if r["cassa_id"] is not None), None)
         contact = next((str(r["contact"]).strip() for r in rows if (r["contact"] or "").strip()), None)
-        return Cassa(cassa_id, ", ".join(names), manager, contact)
+        geos = frozenset(str(r["geo"]) for r in rows if r["geo"])
+        return Cassa(cassa_id, ", ".join(names), manager, contact, geos)
     r = await pool.fetchrow(
-        "SELECT k.cassa_id, orders_cassa_main(k.cassa_id) AS name, c.manager FROM orders_v_requisites q "
+        "SELECT k.cassa_id, orders_cassa_main(k.cassa_id) AS name, c.manager, c.geo FROM orders_v_requisites q "
         "JOIN orders_v_kassas k ON k.chat_id = q.chat_id JOIN orders_v_cassa c ON c.cassa_id = k.cassa_id "
         "WHERE q.cashier_tg = $1 AND k.cassa_id IS NOT NULL ORDER BY q.issued_at DESC LIMIT 1", tg_id)
     if r is None:
         return Cassa(None, None, None)
-    return Cassa(int(r["cassa_id"]), r["name"], (r["manager"] or "").strip() or None)
+    return Cassa(int(r["cassa_id"]), r["name"], (r["manager"] or "").strip() or None,
+                 geos=frozenset({str(r["geo"])}))
 
 
 def task_groups(svc: Any, cfg: BotConfig, bot_id: int | None = None) -> dict[int, int]:
