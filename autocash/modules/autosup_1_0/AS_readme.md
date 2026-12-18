@@ -334,3 +334,11 @@ HOW2DOP-INSTR и HOW2WW-INSTR не меняются. В тестах (conftest, 
 `as1_v_case_types`, `as1_v_stages`, `as1_v_drive` (`018_as1_contracts.sql`) и пишут только функциями контракта `AS_contract.py` (ТЗ-15; внутри — `AS_api`):
 `open_bot` / `take_bot` / `close_bot`, `push_stack` / `set_stack` (кнопка «Назад» botsup), `debug_on` / `debug_off` /
 `debug_as`, `drive`. Сам AS 1.0 читает orders, players и RM через их `*_v_*`, обращения — через TS (`ts_v_*`, `ts_*`).
+
+**Шаблон игроку в ЛС** (реквесты orders, D-ORDERS-28), функции `AS_contract.py`:
+- `send_template(svc, tg_id, account_id, text, dedup_key, priority=6)` — текст в ЛС (игрок, аккаунт пула вида user)
+  через Outbox, один раз на ключ; задача ставится под замком этого диалога (D-AS-47), когда AS 1.0 запущен, — не
+  вклинивается в шаг обращения. Обращения не открывает и в него не пишет.
+- `template_state(pool, dedup_key)` — задача: `status`, `finished_at`, `delivered_msg_id`, `account_id`, `stage`.
+- `cancel_template(pool, dedup_key)` — отмена задачи, если её не отправляют прямо сейчас (как `/cancel`): поздно она
+  не уйдёт. True — отменена или уже закончилась без доставки.

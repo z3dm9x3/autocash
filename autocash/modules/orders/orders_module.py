@@ -32,6 +32,7 @@ from autocash.modules.orders import (
     orders_live,
     orders_paid,
     orders_reactions,
+    orders_requests,
     orders_sheet,
     orders_store,
 )
@@ -91,6 +92,11 @@ class OrdersConfig(BaseModel):
     sheet_id: str = ""  # the id of the sheet (config/autocash.yaml); "" - not read
     sheet_tab: str = "Все кассы"  # all the kassas
     sheet_every_min: float = 60.0
+    # Requests to players (D-ORDERS-28): the words, the templates, the waits.
+    requests: orders_requests.RequestsConfig = orders_requests.RequestsConfig()
+
+
+SWEEP_EVERY_S = 60.0  # the sheet, «новая касса», the paid withdrawals: once a minute, as before D-ORDERS-28
 
 
 class OrdersModule(Module):
@@ -105,12 +111,14 @@ class OrdersModule(Module):
     entities: ClassVar[list[EntityDecl]] = [EntityDecl("order", "orders_deposits, orders_withdrawals")]
     config_model: ClassVar[type[BaseModel] | None] = OrdersConfig
     timeout_s: ClassVar[float] = 30.0
-    periodic_s: ClassVar[float | None] = 60.0  # the sweep of the paid withdrawals (D-ORDERS-16)
+    # The watchdog of the requests to players (D-ORDERS-28); the sweeps of D-ORDERS-16/20/21 - every SWEEP_EVERY_S.
+    periodic_s: ClassVar[float | None] = 10.0
     reaction_path: ClassVar[bool] = True  # the reactions on the messages of the requests (D-ORDERS-23)
 
     def __init__(self) -> None:
         super().__init__()
         self._react_bg: set[asyncio.Task[None]] = set()
+        self._sweep_next = 0.0
 
     def reaction(self, event: RawEvent, received: float) -> None:
         task = asyncio.create_task(self._reaction(event))
@@ -122,6 +130,11 @@ class OrdersModule(Module):
             await orders_reactions.on_event(self.svc.db.pool, event)
         except Exception:
             log.exception("orders: the reactions of %s/%s", event.chat_id, event.msg_id)
+        try:
+            await orders_requests.on_reaction(self.svc, event, self.cfg().requests)  # 🕊 gone: closed (D-ORDERS-28)
+        except Exception as exc:
+            log.exception("orders: the requests of %s/%s", event.chat_id, event.msg_id)
+            self.svc.error("orders.requests", exc=exc, chat_id=event.chat_id, msg_id=event.msg_id)
 
     @property
     def svc(self) -> Services:
@@ -140,6 +153,16 @@ class OrdersModule(Module):
 
     async def periodic(self) -> None:
         cfg = self.cfg()
+        if cfg.requests.enabled:
+            try:
+                await orders_requests.tick(self.svc, cfg.requests)
+            except Exception as exc:  # the sweeps below go on
+                log.exception("orders: the requests to players")
+                self.svc.error("orders.requests", exc=exc)
+        now = time.monotonic()
+        if now < self._sweep_next:
+            return
+        self._sweep_next = now + SWEEP_EVERY_S
         await self._sheet(cfg)
         await orders_cassa.announce(self.svc, NAME)  # «новая касса» in logs (D-ORDERS-20)
         if cfg.paid_sweep:
@@ -160,17 +183,27 @@ class OrdersModule(Module):
 
     # ---- /dev ------------------------------------------------------------------------------------
     def wants(self, record: MessageRecord) -> bool:
-        """Of the untyped messages only a reply of a person in `logs` (an answer to a notice of a new bank)."""
+        """Of the untyped messages a reply of a person in `logs` (an answer to a notice of a new bank) and an answer in
+        a group with a request word (D-ORDERS-28)."""
         if record.msg_type != "unknown":
             return True
+        return self._logs_reply(record) or self._request(record)
+
+    def _logs_reply(self, record: MessageRecord) -> bool:
         logs = self.svc.runtime().config.service_chats.logs if self.services is not None else None
         return logs is not None and record.chat_id == logs and record.reply_to is not None
+
+    def _request(self, record: MessageRecord) -> bool:
+        return self.services is not None and orders_requests.wants(record, self.cfg().requests)
 
     async def handle(self, event: Event, ctx: Context) -> None:
         rec = event.record
         if event.msg_type == "unknown":
-            if self.wants(rec) and rec.origin == "external" and rec.event == "new":
-                await orders_banks.answer(self.svc, rec, self.cfg())
+            if self._logs_reply(rec):
+                if rec.origin == "external" and rec.event == "new":
+                    await orders_banks.answer(self.svc, rec, self.cfg())
+            elif self._request(rec):
+                await orders_requests.capture(self.svc, rec, ctx, self.cfg().requests)
             return
         if event.msg_type == orders_live.CARD:
             f = await orders_live.take_card(self.svc, rec, set(self.cfg().bots))
@@ -271,8 +304,14 @@ class OrdersModule(Module):
             tgs, mels = [int(t) for t in ids["tg"]], ids["mel"]
             title = f"игрока #{found.player_id} (TGID {len(tgs)}, MelID {len(mels)})"
         if what == "dep":
-            return _deposits_text(title, await orders_store.deposits(db, tgs, mels, limit), by)
-        return _withdrawals_text(title, await orders_store.withdrawals(db, tgs, mels, limit), by)
+            deps = await orders_store.deposits(db, tgs, mels, limit)
+            keys = [str(r["deposit_id"]) for r in deps.rows]
+            reqs = await orders_requests.of_orders(db, "dep", keys)
+            return _deposits_text(title, deps, by, [reqs.get(k, []) for k in keys])
+        wws = await orders_store.withdrawals(db, tgs, mels, limit)
+        keys = await orders_requests.ww_orders(db, wws.rows)
+        reqs = await orders_requests.of_orders(db, "ww", keys)
+        return _withdrawals_text(title, wws, by, [reqs.get(k, []) for k in keys])
 
 
 # ---- texts -----------------------------------------------------------------------------------------------
@@ -294,7 +333,12 @@ def _period(found: Found) -> str:
     return f"\nс {_when(found.first)} по {_when(found.last)} (МСК)"
 
 
-def _deposits_text(title: str, found: Found, by: str) -> str:
+def _requests(requests: list[list[Any]] | None, n: int) -> list[str]:
+    """The requests to the player of the n-th order (D-ORDERS-28)."""
+    return orders_requests.lines(requests[n], _when) if requests is not None and n < len(requests) else []
+
+
+def _deposits_text(title: str, found: Found, by: str, requests: list[list[Any]] | None = None) -> str:
     if not found.total:
         return f"Депозитов {title} нет."
     parts = []
@@ -304,7 +348,7 @@ def _deposits_text(title: str, found: Found, by: str) -> str:
             money = f" на {_money(s)} ₽" if status == "success" else ""
             parts.append(f"{DEPOSIT_MARK[status].split()[0]} {n}{money}")
     lines = [f"Депозиты {title}: {found.total} · " + " · ".join(parts) + _period(found)]
-    for r in found.rows:
+    for n, r in enumerate(found.rows):
         who = []
         if by != "mel":
             who.append(f"mel {r['mel_id'] or '—'}")
@@ -316,12 +360,13 @@ def _deposits_text(title: str, found: Found, by: str) -> str:
             mark += f" ({r['cancel_reason'][:40]})"
         lines.append(f"• {_when(r['created_at'])} #{r['deposit_id']} · {r['title'] or r['chat_id']} · "
                      f"{_money(amount)} · {mark} · " + ", ".join(who))
+        lines += _requests(requests, n)
     if found.total > len(found.rows):
         lines.append(f"… и ещё {found.total - len(found.rows)}")
     return "\n".join(lines)
 
 
-def _withdrawals_text(title: str, found: Found, by: str) -> str:
+def _withdrawals_text(title: str, found: Found, by: str, requests: list[list[Any]] | None = None) -> str:
     if not found.total:
         return f"Выводов {title} нет."
     ok = [found.by_status.get(s, (0, 0.0)) for s in ("success", "bare_ok")]
@@ -330,7 +375,7 @@ def _withdrawals_text(title: str, found: Found, by: str) -> str:
     head = f"Выводы {title}: {found.total} · ✅ {ok[0][0] + ok[1][0]} на {_money(ok[0][1] + ok[1][1])} ₽"
     head += (f" · ❌ {bad}" if bad else "") + (f" · ⏳ {none}" if none else "")
     lines = [head + _period(found)]
-    for r in found.rows:
+    for n, r in enumerate(found.rows):
         who = []
         if by != "mel":
             who.append(f"mel {r['mel_id'] or '—'}")
@@ -341,6 +386,7 @@ def _withdrawals_text(title: str, found: Found, by: str) -> str:
             mark += f" {r['result_text'][:50]}"
         lines.append(f"• {_when(r['created_at'])} · {r['title'] or r['chat_id']} · {_money(r['amount'])} · {mark} · "
                      + ", ".join(who))
+        lines += _requests(requests, n)
     if found.total > len(found.rows):
         lines.append(f"… и ещё {found.total - len(found.rows)}")
     return "\n".join(lines)

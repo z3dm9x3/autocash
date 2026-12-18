@@ -75,6 +75,11 @@
 - `CBC_contract`: `add_pic` (картинка рассылки становится пикчей CB Content, карточка в cbcdb делается CBC), `pic_card`.
 - `rm_v_groups`, `rm_v_users`, `players_v_nodes`, `players_v_links` — только чтение; Services: `chats()`, `accounts()`, `outbox`.
 - Контракт для бота — `IF_contract.py`: `store`, `players`, `text`, `Group`.
+- Разовая отправка одному игроку (реквесты orders, D-ORDERS-28) — `IF_contract.py`: `send_to_user(svc, key, tg_id,
+  text, priority=6)` — шаг за шагом (вызывать, пока не перестанет быть `pending`): текст один раз в группу `info`
+  (первый по номеру аккаунт-пользователь пула в ней, ключ `<key>:text`), затем ответом на него тем же аккаунтом
+  `/send_to_user <TGID>` (`<key>:cmd`); итог `pending` / `delivered` (команда ушла) / `failed: <почему>`. Рассылки,
+  `if_*` и отчёта нет. `cancel_send(pool, key)` — отмена ещё не ушедшего; True — команда уже не уйдёт.
 
 ## Обратная связь (AGENTS.md, правило 9)
 

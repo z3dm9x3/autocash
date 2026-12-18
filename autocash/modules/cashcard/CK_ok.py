@@ -43,6 +43,14 @@ async def _messages(pool: Any, chat: int, key: str) -> list[int]:
     return sorted({int(r["msg_id"]) for r in rows})
 
 
+async def _doves(pool: Any, chat: int, msgs: list[int]) -> set[tuple[int, int]]:
+    """(message, account) with the 🕊 of a sent request to a player (orders, D-ORDERS-28): a «take back every reaction»
+    of that account there would take the 🕊 too, so 👌 leaves it (it takes only 👀 and 💔)."""
+    rows = await pool.fetch("SELECT msg_id, seen_by FROM orders_v_requests WHERE chat_id = $1 "
+                            "AND msg_id = ANY($2::bigint[]) AND status = 'waiting'", chat, msgs)
+    return {(int(r["msg_id"]), int(r["seen_by"])) for r in rows}
+
+
 async def on_ok(mod: CashcardModule, ev: RawEvent) -> bool:
     """`ev` - a reaction event with the own reactions of the account. True: a 👌 of this account, handled."""
     if ev.chat_id is not None and ev.my_reactions is None and any(e == OK for e, _ in ev.emoji or ()):
@@ -62,10 +70,14 @@ async def on_ok(mod: CashcardModule, ev: RawEvent) -> bool:
     bare = not str(chat).startswith("-100")
     tasks: list[int] = []
     stamp = int(time.time())  # a 👌 put again later is a new one
-    for m in await _messages(pool, chat, key):
+    msgs = await _messages(pool, chat, key)
+    doves = await _doves(pool, chat, msgs)
+    for m in msgs:
         for acc in accounts:
             if acc == who and m == msg:
                 continue  # the 👌 itself: last
+            if (m, acc) in doves:
+                continue  # the 🕊 of a request to the player stays (D-ORDERS-28)
             # A basic group numbers its messages per account: only a number the account itself has.
             if bare and not await pool.fetchval(
                     "SELECT 1 FROM messages WHERE chat_id = $1 AND msg_id = $2 AND account_id = $3 LIMIT 1",
@@ -96,9 +108,11 @@ async def sweep(mod: CashcardModule) -> None:
         for m in msgs:
             mod.reaction(RawEvent(kind="reaction", account_id=who, msg_id=m, chat_id=chat, reactions=0,
                                   my_reactions=(), emoji=()), 0.0)
-        await mod._outbox(OutboundDraft(
-            chat_id=chat, text=CLEAR_REACTION, rule="ck.ok", kind="notify", action="react", target_msg_id=msg,
-            via_account=who, priority=PRIORITY, dedup_key=f"cashcard:ok:{chat}:{msg}:{who}:self:{stamp}"))
+        # The account of the 👌 that keeps the 🕊 of a request there gets no «take back every reaction» (D-ORDERS-28).
+        if (msg, who) not in await _doves(pool, chat, [msg]):
+            await mod._outbox(OutboundDraft(
+                chat_id=chat, text=CLEAR_REACTION, rule="ck.ok", kind="notify", action="react", target_msg_id=msg,
+                via_account=who, priority=PRIORITY, dedup_key=f"cashcard:ok:{chat}:{msg}:{who}:self:{stamp}"))
         done = int(await pool.fetchval("SELECT count(*) FROM outbound_tasks WHERE id = ANY($1::bigint[]) "
                                        "AND status = 'delivered'", tasks) or 0) if tasks else 0
         mod.svc.notify(as_card(
