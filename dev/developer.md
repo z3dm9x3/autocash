@@ -5,7 +5,7 @@
 | Должность | Разработчик — исполнитель заданий |
 | Модель | Sonnet |
 | Папка | `C:\Users\user\remote-project\autocash-writer` (git worktree, локальная ветка `writer`, на GitHub не пушится) |
-| Префикс | `CLAUDE.md` (вне git) = `@dev/prefix/writer.md` + задание по `dev/task-template.md`; без задания — «No task. Reply: no task» |
+| Префикс | `CLAUDE.md` (вне git) = `@dev/prefix/writer.md`, `@dev/prefix/code.md` + задание по `dev/task-template.md`; без задания — «No task. Reply: no task» |
 | Запуск | пользователь: /clear, затем «выполняй» |
 
 ## Обязанности

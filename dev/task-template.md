@@ -1,4 +1,5 @@
 @dev/prefix/writer.md
+@dev/prefix/code.md
 
 # Task: <short-name> (<YYYY-MM-DD>)
 
@@ -18,11 +19,8 @@
 - <Anything else specific.>
 
 ## Module rules
-- Writes to Telegram only via `ctx.send` / `ctx.reply` (in `handle`) or `services.outbox`.
-- Other modules' data: read `<owner>_v_*`, write owner's functions, import only `<PREFIX>_contract.py`.
-- In `handle`: a write whose result is read goes in one `async with ctx.tx()`; otherwise `ctx.execute`.
-- Messages/texts in Russian as given; do not invent message formats (fixtures: `tests/fixtures/messages/`).
-- <Module-specific rules from dev/prefix/modules/<PREFIX>.md.>
+(General code rules are in dev/prefix/code.md. Here only what is specific to this module.)
+- <Tables, contracts, pitfalls from dev/prefix/modules/<PREFIX>.md.>
 
 ## Tests
 - autocash/modules/<name>/<PREFIX>_tests/<PREFIX>_test_<topic>.py

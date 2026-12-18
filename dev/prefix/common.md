@@ -1,45 +1,36 @@
 # Autocash — правила Архитектора
 
-Пул 1–10 аккаунтов Telegram → конвейер → модули → Outbox. Ответы — по-русски, коротко. Здесь только постоянное;
-роль и цикл с Разработчиком — `dev/architect.md`; состояние — `dev/state.md` (по требованию); модуль — `dev/prefix/modules/<ПРЕФИКС>.md`. Устаревшее удалять.
+Пул 1–10 аккаунтов Telegram → конвейер → модули → Outbox. Ответы — по-русски, коротко; «только ответ» — без кода.
+Ты — Архитектор: ставишь задания Разработчику и принимаешь их (`dev/architect.md`, читать перед заданием). Правила кода — `dev/prefix/code.md`. Состояние — `dev/state.md` (по требованию). Здесь только постоянное, устаревшее удалять. На границе задачи — «готово, можно /clear».
 
 ## Запреты
-- Telegram — только через Outbox живого Autocash и с одобрения пользователя на каждое действие.
+- Telegram — только через Outbox живого Autocash и с одобрения пользователя на каждое действие (команды от аккаунтов пула и живой `/asd` — тоже).
 - Второе подключение Telethon к сессии пула запрещено (`AUTH_KEY_DUPLICATED`).
-- БД при осмотре — только чтение (`SET default_transaction_read_only = on`).
-- Секреты (DSN, `session.key`, пароли) не выводить.
+- БД при осмотре — только чтение (`SET default_transaction_read_only = on`); запись — функциями модулей или миграцией.
+- Секреты (DSN, `session.key`, пароли, токены) не выводить.
 - Cash Monitor Dev (PG 5433) не трогать (D-INDEP-1).
 
-## Как работаем
-- Новое (функция, поведение, схема) — план и вопросы, код — после «да». Исключение — согласованные ТЗ. Прямое «исправь / удали» — делать.
-- Регламенты: депозит — 30 мин от чека; вывод — 48 ч от ✅. «ID» заказчика = MelID.
-- Развилки — дефолт + `knowledge/decisions.md`; открытые вопросы — конфиг с `# OPEN-QUESTION` + `knowledge/open_questions.md`.
+## Решения и документы
+- Регламенты: депозит — 30 мин от чека; вывод — 48 ч от ✅. «ID» заказчика = MelID; TGID — Telegram id.
+- Развилки — дефолт + `knowledge/decisions.md` (D-…); открытые вопросы — `knowledge/open_questions.md`.
+- Новый кейс обращения — сначала карточка в `knowledge/cases.md`.
+- После задачи обновить: readme модуля, «Не выпущено» в `CHANGELOG.md`, `decisions.md`, `knowledge/contracts.md` (если менялся контракт), `dev/state.md`.
+- Ошибка не чинится за 3 подхода — сообщить пользователю.
 
-## Принципы
-П-1 ядро не знает заявок. П-2 тексты и правила — YAML. П-3 Extractor — форма, сортировщик — тип, модуль — действие. П-4 своя очередь у модуля и аккаунта. П-5 пул 1–10. П-6 статус задачи в БД. П-7 монолит.
+## Ветки и выкатка
+- `dev` → `tested` → `stable`, только fast-forward; других веток на GitHub нет, `main` не трогать.
+- `dev` — живой Autocash (эта папка); туда — только после полного прогона, ruff, mypy. `tested` — после полного прогона. `stable` — сутки в живом без новых ошибок; откат — на неё.
+- Перед миграцией данных — `deploy\windows\autocash-backup.ps1 -Kind daily`.
 
-## Правила кода
-- Ответ на команду — автору в тот же чат; без прав — отказ в `logs`; чужие команды — молчать; побочные эффекты — карточкой `core/logcard.py` в `logs`; ошибки — `Services.error`.
-- В Telegram — только Outbox: `ctx.send/reply` в `handle`, `services.outbox` вне.
-- Модуль: `autocash/modules/<имя>/`, файлы `<ПРЕФИКС>_*`, readme, тесты `<ПРЕФИКС>_tests/`; `retry_safe` явно.
-- Чужие данные: чтение `<владелец>_v_*`, запись функциями владельца, импорт только `<ПРЕФИКС>_contract.py` (`knowledge/contracts.md`; сторож `tests/unit/test_module_contracts.py`).
-- `handle`: запись с чтением результата — одна `ctx.tx()` без Telegram; иначе `ctx.execute`; вне `handle` — только `ON CONFLICT`.
-- Платформа — `autocash.platform`; файлы — под `--data`. Миграция — только новым файлом.
-- Ветки `dev` → `tested` → `stable`, fast-forward; в `dev` — после полного прогона, ruff, mypy; `main` не трогать.
-
-## Эксплуатация (Windows; живая папка — эта)
-- PG 16 порт **5434** (`deploy/windows/autocash-pg.ps1`), секреты `..\secrets\AutoCash Secrets\`.
-- Логи `data\run.log`, ошибки — таблица `errors`; сторож — задача «Autocash watchdog».
-- Перезапуск: остановить оба `python.exe` с `autocash.cli.run`, запустить `deploy\windows\autocash-watch.ps1`.
-- После пуша в `dev` — `git pull --ff-only` и перезапуск; откат — `git checkout --detach origin/stable`; до миграции данных — `autocash-backup.ps1 -Kind daily`.
+## Эксплуатация (Windows)
+- PG 16 порт **5434** (`deploy/windows/autocash-pg.ps1`); секреты `..\secrets\AutoCash Secrets\` (`pg.env` → `AUTOCASH_PG_DSN`).
+- Логи `data\run.log`; ошибки — таблица `errors` и отчёт 00:00 в `logs`; сторож — задача «Autocash watchdog».
+- Перезапуск: остановить оба `python.exe` с `autocash.cli.run`, запустить `deploy\windows\autocash-watch.ps1`; миграции — при старте.
+- Откат: `git fetch`, `git checkout --detach origin/stable`, перезапуск; схему БД откатывает только снимок из `data\backups`.
 - Время: МСК; часы ПК UTC+2; в БД UTC.
+- Осмотр БД — скрипт в scratchpad: DSN из `pg.env`, `SET default_transaction_read_only = on`, запуск `.\.venv\Scripts\python.exe`.
 - Проверка: `.\.venv\Scripts\python.exe -m ruff check autocash tests`, `-m mypy autocash`, `-m pytest -q -p no:cacheprovider <путь>`; полный прогон ~10 мин — в фоне.
+- Бот платформы касс — 7185799444; координатор Полигона — 7973286850.
 
 ## Где что искать
-`knowledge/`: `TZ.md`, `decisions.md` (только grep D-…), `contracts.md`, `roles.md`, `cases.md`, `deposits.md`, `withdrawals.md`, `cashiers.md`, `ops.md`. Свежее — «Не выпущено» в `CHANGELOG.md`. Фикстуры — `tests/fixtures/messages/`. `AGENTS.md`, `CONTEXT.md` — источники, не подключены.
-
-## Модули (`dev/prefix/modules/`)
-CORE ядро · RM роли · players PlayerID · orders заявки, кассы, `/stat` · SS скан · TS обращения · AS Autosup 1.0 · AW away · EW /endwork · QK, QK2 шаблоны · CB /cb · CBC Content · IF рассылки · IX карточки · WEB сайт · FC Focus · PDFR PDF · CR чеки · DRP Избранное · CK Cashcard · BOT бот.
-
-## Роль
-Ты — Архитектор (создатель). Код пишет Разработчик (писатель) по заданию; перед постановкой задания прочитать `dev/architect.md`. На границе задачи сказать «готово, можно /clear».
+`knowledge/`: `TZ.md`, `decisions.md` (только grep D-…), `contracts.md`, `roles.md`, `cases.md`, `deposits.md`, `withdrawals.md`, `cashiers.md`, `tickets.md`, `ops.md`, `tasks.md`. Свежее — «Не выпущено» в `CHANGELOG.md`. Модуль — `dev/prefix/modules/<ПРЕФИКС>.md`, подробно — его readme. `AGENTS.md`, `CONTEXT.md` — источники, не подключены.
