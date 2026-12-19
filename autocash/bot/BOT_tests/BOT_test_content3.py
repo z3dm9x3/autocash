@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -281,3 +282,23 @@ async def test_a_post_not_delivered_goes_again_by_another_account(app_factory: A
                             "ORDER BY id", f"cbc:{created.run_id}:%:step%")
     assert [(r["status"], r["account_id"]) for r in rows] == [
         ("not_delivered", first), ("delivered", other), ("delivered", other)]
+
+
+async def test_a_source_added_in_the_group_keeps_its_formatting(app_factory: AppFactory, fake: FakeTelegram,
+                                                                config: dict[str, Any], tmp_path: Any) -> None:
+    """«➕ Добавить источник» in the group cbc: the text is kept with its entities, not as the markdown of the
+    pipeline (2026-12-19: «**БОЕВОЙ ПРОПУСК**» went to the bot of the kassa with the stars)."""
+    publish.forget()
+    app = await content_app(app_factory, fake, config, tmp_path)
+    pool = app.db.pool
+    fake.post(GROUP, WRITER, "/start")
+    menu = await group_answer(fake, TEXTS.menu, 0)
+    press(fake, menu, "s")
+    await wait_for(lambda: pool.fetchval("SELECT step = 'source' FROM bot_content_drafts WHERE tg_id = $1", WRITER),
+                   what="the source step")
+    bold = [{"_": "MessageEntityBold", "offset": 0, "length": 5}]
+    fake.post(GROUP, WRITER, "Бонус и Участвовать", entities=bold)
+    await wait_for(lambda: pool.fetchval("SELECT 1 FROM cbc.texts WHERE how = 'content'"), what="the text")
+    row = await pool.fetchrow("SELECT plain, entities, chat_id FROM cbc.texts WHERE how = 'content'")
+    assert row["plain"] == "Бонус и Участвовать" and row["chat_id"] == GROUP
+    assert {"_": "MessageEntityBold", "offset": 0, "length": 5} in json.loads(row["entities"])
