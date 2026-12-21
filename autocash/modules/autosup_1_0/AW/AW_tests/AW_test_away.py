@@ -11,6 +11,7 @@ import pytest
 from autocash.core.app import App
 from autocash.core.pool import hours
 from autocash.modules.autosup_1_0.AS_module import Autosup10Module
+from autocash.modules.autosup_1_0.AW import AW_templates
 from autocash.modules.autosup_1_0.AW.AW_module import AwayModule, AWConfig
 from autocash.modules.orders.orders_module import OrdersModule
 from autocash.modules.players.players_module import PlayersModule
@@ -53,7 +54,8 @@ def sent_to(fake: FakeTelegram, user: int) -> list[str]:
 def cfg(config: dict[str, Any], tmp_path: Path) -> dict[str, Any]:
     # Autosup is off on the account (no switch, default off); the account does not work today.
     config["modules"] = {"role_manager": {}, "players": {},
-                         "away": {"config": {"away_text": "Сейчас нерабочее время"}}}
+                         "away": {"config": {"away_text": "Сейчас нерабочее время",
+                                             "templates_file": str(tmp_path / "away.json")}}}
     config.setdefault("pool", {})["accounts_dir"] = accounts_dir(tmp_path / "closed", {ACCOUNT: closed_today()})
     return config
 
@@ -85,3 +87,32 @@ async def test_no_away_reply_in_the_debug_mode_of_autosup_1_0(app_factory: AppFa
     await app.idle()
     assert "Сейчас нерабочее время" not in sent_to(fake, NEW)
     assert await app.db.pool.fetchval("SELECT count(*) FROM as1_away") == 0
+
+
+async def test_the_own_template_of_the_account_and_off(app_factory: AppFactory, fake: FakeTelegram,
+                                                       cfg: dict[str, Any], tmp_path: Path) -> None:
+    """D-AW-3: the file of the templates (the site) wins over the config; own - its text, off - no reply."""
+    path = tmp_path / "away.json"
+    AW_templates.save(path, AW_templates.Templates("Общий", {ACCOUNT: {"mode": "own", "text": "Свой текст"}}))
+    app = await as_app(app_factory, fake, cfg)
+    fake.post(NEW, NEW, "Здравствуйте")
+    await wait_for(lambda: sent_to(fake, NEW) == ["Свой текст"], what="the own template")
+    await app.db.pool.execute("DELETE FROM as1_away")
+    AW_templates.save(path, AW_templates.Templates("Общий", {ACCOUNT: {"mode": "own", "on": False,
+                                                                       "text": "Свой текст"}}))
+    fake.post(NEW, NEW, "ау")
+    await app.idle()
+    assert sent_to(fake, NEW) == ["Свой текст"]  # off: nothing more
+
+
+def test_the_templates_file() -> None:
+    t = AW_templates.parse({"common": " Общий ", "accounts": {"1": {"mode": "own", "text": ""},
+                                                             "2": {"mode": "own", "text": "Два"},
+                                                             "3": {"mode": "off"}, "5": {"on": False}}})
+    assert (t.text_for(1), t.text_for(2), t.text_for(3), t.text_for(4)) == ("Общий", "Два", None, "Общий")
+    assert t.text_for(5) is None and t.mode(3) == "common" and not t.on(3)
+    assert AW_templates.seed("Текст", [5]).text_for(5) is None
+    for bad in ({"common": ""}, {"common": "x", "accounts": {"a": {}}},
+                {"common": "x", "accounts": {"1": {"mode": "?"}}}, {"common": "x" * (AW_templates.MAX_TEXT + 1)}):
+        with pytest.raises(AW_templates.TemplateError):
+            AW_templates.parse(bad)

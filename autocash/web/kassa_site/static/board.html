@@ -1,16 +1,28 @@
 <!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Кассы</title><link rel="stylesheet" href="/style.css"></head>
-<body>
-<header>
+<body class="shell">
+<aside class="side">
+  <nav class="nav1">
+    <button type="button" class="nav1-item active" data-page="rucash">RUCASH</button>
+    <button type="button" class="nav1-item" data-page="accounts">Accounts</button>
+    <div class="nav1-free" aria-hidden="true"></div>
+    <form method="post" action="/logout" class="nav1-foot"><button type="submit" class="link">Выйти</button></form>
+  </nav>
+  <nav class="nav2">
+    <div class="nav2-group" id="nav2-rucash">
+      <button type="button" class="nav2-item tab active" data-tab="deposits"><span class="nav2-title">Депозиты</span></button>
+      <button type="button" class="nav2-item tab" data-tab="withdrawals"><span class="nav2-title">Выводы</span></button>
+    </div>
+    <div class="nav2-group" id="acc-list" hidden></div>
+  </nav>
+</aside>
+
+<div class="page" id="page-rucash">
+<header class="topbar">
   <div class="left">
-    <form method="post" action="/logout"><button type="submit" class="link">Выйти</button></form>
     <button type="button" id="rec" class="rec" title="Обновление отчётов"><span class="dot"></span><span id="rec-label">REC</span></button>
   </div>
-  <nav class="tabs">
-    <button type="button" class="tab active" data-tab="deposits">Депозиты</button>
-    <button type="button" class="tab" data-tab="withdrawals">Выводы</button>
-  </nav>
   <div class="right">
     <div class="period">
       <button type="button" id="period" class="period-btn"></button>
@@ -30,6 +42,14 @@
 <main id="on" class="grid"></main>
 <h2 class="group-title" id="off-title">Выключены</h2>
 <main id="off" class="grid off"></main>
+</div>
+
+<div class="page" id="page-accounts" hidden>
+  <div id="acc-panel"><p class="muted pad">Загрузка…</p></div>
+</div>
+<dialog id="modal" class="modal"></dialog>
+<div id="toast" class="toast" hidden></div>
 <script src="/odometer.js"></script>
 <script src="/app.js"></script>
+<script src="/accounts.js"></script>
 </body></html>

@@ -35,7 +35,8 @@ async def bot_app(app_factory: AppFactory, fake: FakeTelegram, config: dict[str,
     env = tmp_path / "bot.env"
     env.write_text("BOT_TOKEN=1:x\nOWNER_ID=1\n", encoding="utf-8")
     config["modules"] = {"role_manager": {}, "players": {}, "autosup_1_0": {"config": {"accounts": []}},
-                         "away": {"config": {"accounts_dir": str(tmp_path)}},
+                         "away": {"config": {"accounts_dir": str(tmp_path),
+                                             "templates_file": str(tmp_path / "away.json")}},
                          "bot": {"config": {"env_file": str(env), "testers": testers or [],
                                                  # the operators always work: the texts do not depend on the hour
                                                  "botsup": {"operator_hours": "00:00-24:00"}}}}

@@ -22,10 +22,12 @@ from typing import Any, ClassVar
 
 from pydantic import BaseModel
 
+from autocash import platform
 from autocash.core import logcard
 from autocash.core.outbox.OBX_internal import FAILED_PROTOCOL
 from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.core.pool import hours as AS_accounts
+from autocash.core.pool import switches as pool_switches
 from autocash.modules.api import Context, Event, Module, Services
 from autocash.modules.autosup_1_0 import AS_api, AS_debug, AS_directory, AS_drive, AS_locks, AS_receipt
 from autocash.modules.autosup_1_0.AS_engine import Engine
@@ -88,6 +90,7 @@ class Autosup10Module(Module):
     commands: ClassVar[list[str]] = list(AS_debug.COMMANDS)  # /asd - the debug mode, in private dialogs (D-AS-30)
 
     def __init__(self) -> None:
+        self._switches: pool_switches.Switches | None = None
         self.directory = AS_directory.Directory()
         self.engine = Engine(self)
         self.debug = AS_debug.Debug(self)
@@ -106,6 +109,13 @@ class Autosup10Module(Module):
     def cfg(self) -> AS10Config:
         mod = self.svc.runtime().config.modules.get(NAME)
         return AS10Config.model_validate(mod.config if mod is not None else {})
+
+    def on(self, account_id: int) -> bool:
+        """Autosup leads the players of the account: its switch on the site (tab Accounts, D-POOL-SW-1), else
+        `accounts` of the config."""
+        if self._switches is None:
+            self._switches = pool_switches.Switches(platform.data_dir() / pool_switches.FILE)
+        return self._switches.get(account_id, "autosup", account_id in self.cfg().accounts)
 
     async def start(self) -> None:
         await self.reload()
@@ -307,7 +317,7 @@ class Autosup10Module(Module):
                 await self.debug.command(rec, ctx, own=own)
                 await self.debug.flush()
             return
-        if own and rec.account_id in self.cfg().accounts and (rec.text or "").strip() in self.cfg().start_texts:
+        if own and self.on(rec.account_id) and (rec.text or "").strip() in self.cfg().start_texts:
             at = datetime.fromtimestamp(rec.msg_date, UTC)
             await self.operator_start(rec.chat_id, rec.account_id, rec.msg_id, at)
             return
@@ -318,7 +328,7 @@ class Autosup10Module(Module):
         if debug:
             if rec.sender_role in BOT_ROLES:
                 return
-        elif rec.account_id not in self.cfg().accounts or not self.person(rec.chat_id, rec.sender_role):
+        elif not self.on(rec.account_id) or not self.person(rec.chat_id, rec.sender_role):
             return
         pool = self.svc.db.pool
         row = await pool.fetchrow("SELECT media_type, file_name FROM messages WHERE chat_id = $1 AND msg_id = $2 "

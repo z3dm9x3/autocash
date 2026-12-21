@@ -12,8 +12,11 @@ from typing import Any
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
+from autocash.core.pool import switches
+from autocash.modules.autosup_1_0.AW import AW_templates
 from autocash.modules.orders.orders_contract import ORS_board
 from autocash.web.kassa_site import auth, data, server
+from autocash.web.kassa_site.accounts import AccountsData
 
 PASSWORD = "correct-horse-battery"
 
@@ -141,3 +144,103 @@ def test_odometer_and_the_hold_of_the_balance() -> None:
     result = subprocess.run(["node", str(Path(__file__).with_name("test_odometer.js"))], capture_output=True,
                             text=True, encoding="utf-8", timeout=120, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+class FakePool:
+    async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+        added = datetime(2026, 11, 24, 12, 0, tzinfo=UTC)
+        return [{"account_id": 8201927395, "name": "acc_8201927395 Dmitry RUCASH", "kind": "user", "state": "active",
+                 "added_at": added, "role": "dev", "username": None},
+                {"account_id": 8052249908, "name": "acc_8052249908 Alex Support", "kind": "user", "state": "active",
+                 "added_at": added, "role": "admin", "username": "mbkasssa_support"},
+                {"account_id": 8826131190, "name": "bot_8826131190 Cash_Sup_bot", "kind": "bot", "state": "active",
+                 "added_at": added, "role": "user", "username": None}]
+
+
+@pytest.fixture
+async def acc_client(tmp_path: Path) -> Any:
+    """The tab Accounts on a project of its own: config with the away of before, no files of the site yet."""
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "autocash.yaml").write_text(
+        "modules:\n  away:\n    config:\n      away_text: Старый текст\n      skip_accounts: [8052249908]\n"
+        "  autosup_1_0:\n    config:\n      accounts: [8201927395]\n", "utf-8")
+    folder = tmp_path / "accounts" / "acc_8201927395 Dmitry RUCASH"
+    folder.mkdir(parents=True)
+    (folder / "account.yaml").write_text('work_hours: "11:00-17:00"\nwork_days: [пн, вт, ср, чт, пт]\n', "utf-8")
+    server.FAIL_DELAY_S = 0.0
+    salt = secrets.token_bytes(16)
+    guard = auth.Guard("dmitry", salt, auth.hash_password(PASSWORD, salt), clock=Clock())
+    accounts_data = AccountsData(FakePool(), tmp_path / "data", tmp_path)
+    async with TestClient(TestServer(server.make_app(guard, FakeData(), accounts_data))) as c:
+        c.data = accounts_data  # type: ignore[attr-defined]
+        yield c
+
+
+async def test_accounts_closed_without_a_login(acc_client: Any) -> None:
+    assert (await acc_client.get("/api/accounts")).status == 401
+    assert (await acc_client.get("/accounts.js")).status == 401
+    assert (await acc_client.post("/api/account", json={"common": "x"})).status == 401
+
+
+async def test_the_accounts_and_their_parameters(acc_client: Any) -> None:
+    await login(acc_client, PASSWORD)
+    page = await (await acc_client.get("/")).text()
+    assert "RUCASH" in page and "Accounts" in page and "/accounts.js" in page and 'data-tab="withdrawals"' in page
+    body = await (await acc_client.get("/api/accounts")).json()
+    got = [(a["title"], a["username"], a["role"], a["away"]["on"], a["autosup"], a["outbox"]) for a in body["accounts"]]
+    assert got == [("Дмитрий Rucash", None, "dev", True, True, True),
+                   ("Alex", "mbkasssa_support", "admin", False, False, True),
+                   ("@cash_sup_bot", "cash_sup_bot", "user", True, False, True)]
+    dmitry = body["accounts"][0]
+    assert body["common"] == "Старый текст" and dmitry["added"] == "24.11.2026 15:00"
+    assert dmitry["hours"]["source"] == "file" and dmitry["hours"]["days"] == [0, 1, 2, 3, 4]
+    post = acc_client.post
+    assert (await post("/api/account", json={"account": "8201927395", "away": {"mode": "own"}})).status == 200
+    assert (await post("/api/account", json={"account": "8201927395", "away": {"text": "Свой"}})).status == 200
+    assert (await post("/api/account", json={"account": "8052249908", "away": {"on": True}})).status == 200
+    assert (await post("/api/account", json={"common": "Новый общий"})).status == 200
+    saved = AW_templates.load(acc_client.data.path)
+    assert saved is not None and saved.common == "Новый общий"
+    assert (saved.text_for(8201927395), saved.text_for(8052249908)) == ("Свой", "Новый общий")
+    assert (await post("/api/account", json={"account": "8201927395", "autosup": False})).status == 200
+    assert (await post("/api/account", json={"account": "8201927395", "outbox": False})).status == 200
+    r = await post("/api/account", json={"account": "8201927395", "hours": {"start": "10:00", "end": "24:00",
+                                                                          "days": [5, 6]}})
+    dmitry = (await r.json())["accounts"][0]
+    assert (dmitry["autosup"], dmitry["outbox"]) == (False, False)
+    assert dmitry["hours"]["source"] == "site" and dmitry["hours"]["days"] == [5, 6]
+    assert dmitry["hours"]["end"] == "24:00"
+    sw = switches.Switches(acc_client.data.switches_path)
+    assert not sw.may_write(8201927395) and sw.may_write(8052249908)
+    r = await post("/api/account", json={"account": "8201927395", "hours": None})
+    assert (await r.json())["accounts"][0]["hours"]["source"] == "file"
+
+
+async def test_a_wrong_change_of_an_account(acc_client: Any) -> None:
+    await login(acc_client, PASSWORD)
+    post = acc_client.post
+    assert (await post("/api/account", data="common=x")).status == 415  # a form of another site
+    assert (await post("/api/account", json={"common": ""})).status == 400
+    assert (await post("/api/account", json={"account": "1", "away": {"mode": "maybe"}})).status == 400
+    assert (await post("/api/account", json={"common": "x" * 5000})).status == 400
+    assert (await post("/api/account", json={"account": "1", "outbox": "no"})).status == 400
+    assert (await post("/api/account", json={"account": "1", "hours": {"start": "18:00", "end": "10:00",
+                                                                       "days": [0]}})).status == 400
+    assert (await post("/api/account", json={"account": "1", "hours": {"start": "10:00", "end": "18:00",
+                                                                       "days": []}})).status == 400
+    assert not acc_client.data.path.exists() and not acc_client.data.switches_path.exists()
+
+
+def test_sessions_live_15_days_and_survive_a_restart(tmp_path: Path) -> None:
+    clock = Clock()
+    salt = secrets.token_bytes(16)
+    digest = auth.hash_password(PASSWORD, salt)
+    file = tmp_path / auth.SESSIONS_FILE
+    guard = auth.Guard("dmitry", salt, digest, clock=clock, sessions_file=file)
+    token = guard.check("1.2.3.4", "dmitry", PASSWORD)
+    assert token is not None and token not in file.read_text("utf-8")  # only the hash is kept
+    again = auth.Guard("dmitry", salt, digest, clock=clock, sessions_file=file)  # the site restarted
+    clock.now += 14 * 24 * 3600
+    assert again.valid(token)
+    clock.now += 2 * 24 * 3600
+    assert not again.valid(token)

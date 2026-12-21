@@ -14,6 +14,7 @@ const MONTHS = ["Январь", "Февраль", "Март", "Апрель", "�
   "Ноябрь", "Декабрь"];
 
 const state = {
+  page: "rucash",  // the sidebar: rucash | accounts (accounts.js)
   tab: "deposits",
   level: Number(localStorage.getItem("ks-level") ?? DEFAULT_LEVEL),
   from: null, to: null,  // Date (local midnight)
@@ -137,6 +138,20 @@ for (const tab of document.querySelectorAll(".tab")) {
   };
 }
 
+// ---- the sidebar: the pages (RUCASH - this board, Accounts - accounts.js) ----------------------------------
+function showPage(name) {
+  state.page = name;
+  for (const b of document.querySelectorAll(".nav1-item")) b.classList.toggle("active", b.dataset.page === name);
+  $("page-rucash").hidden = name !== "rucash";
+  $("page-accounts").hidden = name !== "accounts";
+  $("nav2-rucash").hidden = name !== "rucash";  // the second level of the sidebar: the tabs of the page
+  $("acc-list").hidden = name !== "accounts";
+  if (name === "rucash") { if (location.hash) history.replaceState(null, "", location.pathname); refresh(); }
+  else if (window.Accounts) window.Accounts.show();
+}
+
+for (const b of document.querySelectorAll(".nav1-item")) b.onclick = () => showPage(b.dataset.page);
+
 // ---- the cards -------------------------------------------------------------------------------------------
 const cards = new Map();  // kassa -> element
 
@@ -229,7 +244,7 @@ function render(rows) {
 }
 
 async function refresh() {
-  if (state.busy) return;
+  if (state.busy || state.page !== "rucash") return;
   state.busy = true;
   try {
     const q = new URLSearchParams({tab: state.tab});
@@ -257,4 +272,4 @@ async function refresh() {
 $("period").textContent = "…";
 showLevel();
 schedule();
-refresh();
+window.addEventListener("load", () => showPage(location.hash.startsWith("#accounts") ? "accounts" : "rucash"));

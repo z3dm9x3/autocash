@@ -9,7 +9,7 @@
 
 ## Живое
 - Пул: Dmitry (8201927395, user) — основной; Alex Support (8052249908) — тестовый игрок AS 1.0 (away для него выключен); бот поддержки — аккаунт вида bot.
-- Включены: role_manager, players, orders, silent_seeker, ticket_system, autosup_1_0 (`accounts: [Dmitry]` с 2026-12-08), away, endwork, bot, quickkast, combinator, cbc, focus, cashcard, index, drop, informator, check_reader, web_site, temp.
+- Включены: role_manager, players, orders, silent_seeker, ticket_system, autosup_1_0 (`accounts: []` с 2026-12-21 — выключен на всех, только `/asd`; переключатели аккаунтов — `data/account_switches.json`, away — `data/away_templates.json`, сайт → Accounts, D-AW-3, D-POOL-SW-1), away, endwork, bot, quickkast, combinator, cbc, focus, cashcard, index, drop, informator, check_reader, web_site, temp.
 - `temp` (`modules/temp`) — временный модуль, удалить.
 - Скан SS #1 завершён 2026-12-01 (189 групп); ночная проверка границ — ежедневно.
 

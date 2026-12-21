@@ -17,11 +17,13 @@ from typing import Any, ClassVar
 
 from pydantic import BaseModel
 
+from autocash import platform
 from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.core.pool import hours as AS_accounts
 from autocash.core.pool.hours import Schedule, ScheduleError
 from autocash.core.pool.pool import ACCOUNT_ADDED
 from autocash.modules.api import Context, Event, Module, Services
+from autocash.modules.autosup_1_0.AW import AW_templates
 from autocash.modules.role_manager.RM_contract import SERVICE_USERS
 
 log = logging.getLogger(__name__)
@@ -40,6 +42,9 @@ class AWConfig(BaseModel):
     accounts_dir: str | None = None
     # Accounts that never send the away reply (a test account brought into the pool, D-AW-2, 2026-12-08).
     skip_accounts: list[int] = []
+    # The templates: the common one and one of every account (AW_templates.py, D-AW-3).
+    # None - <data>/away_templates.json. No file: away_text is the common template, skip_accounts are off.
+    templates_file: str | None = None
 
 
 class AwayModule(Module):
@@ -52,6 +57,8 @@ class AwayModule(Module):
     def __init__(self) -> None:
         self.schedules: dict[int, Schedule] = {}
         self._debug_table = False  # as1_debug of Autosup 1.0 exists
+        self._reader: AW_templates.Reader | None = None
+        self._broken = ""  # the last error of the file of the templates, told once
 
     @property
     def svc(self) -> Services:
@@ -78,7 +85,30 @@ class AwayModule(Module):
             return
         self.schedules[account_id] = schedule
 
+    def templates_path(self) -> Path:
+        own = self.cfg().templates_file
+        return Path(own) if own else platform.data_dir() / AW_templates.FILE
+
+    def templates(self) -> AW_templates.Templates:
+        """The file of the templates (the site edits it); no file or a broken one - the config of the module."""
+        path = self.templates_path()
+        if self._reader is None or self._reader.path != path:
+            self._reader = AW_templates.Reader(path)
+        try:
+            found = self._reader.get()
+        except (AW_templates.TemplateError, OSError) as exc:
+            if str(exc) != self._broken:
+                self._broken = str(exc)
+                log.warning("AW: the templates are not read, the config is used: %s", exc)
+            found = None
+        if found is not None:
+            return found
+        cfg = self.cfg()
+        return AW_templates.seed(cfg.away_text, cfg.skip_accounts)
+
     def schedule(self, account_id: int) -> Schedule:
+        """Read on every reply: the site (tab Accounts) changes account.yaml while Autocash runs (D-POOL-SW-1)."""
+        self._read(account_id)
         return self.schedules.get(account_id, AS_accounts.DEFAULT)
 
     async def on_protocol(self, protocol: str, subject: int, data: dict[str, Any]) -> None:
@@ -109,8 +139,9 @@ class AwayModule(Module):
                 or rec.source == "backfill" or event.msg_type in DEBUG_COMMANDS
                 or not self.person(tg_id, rec.sender_role)):
             return
-        if rec.account_id in self.cfg().skip_accounts:
-            return
+        text = self.templates().text_for(rec.account_id)
+        if text is None:
+            return  # away is off on this account (the site, tab Accounts; or skip_accounts)
         if self.svc.accounts().get(rec.account_id) == "bot":
             return  # a bot of the pool answers by its own menu (D-BOT-2)
         schedule = self.schedule(rec.account_id)
@@ -130,7 +161,7 @@ class AwayModule(Module):
         if create is None:
             raise RuntimeError("the Outbox is not available to the module")
         # The key of the Autosup away of before (autosup:away:…): no second reply in a period that began before.
-        await create(OutboundDraft(chat_id=tg_id, text=self.cfg().away_text, rule="away", kind="client_reply",
+        await create(OutboundDraft(chat_id=tg_id, text=text, rule="away", kind="client_reply",
                                    via_account=rec.account_id,
                                    dedup_key=f"autosup:away:{tg_id}:{rec.account_id}:{int(since.timestamp())}"),
                      NAME)
