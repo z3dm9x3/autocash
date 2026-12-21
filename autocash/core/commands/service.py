@@ -124,6 +124,10 @@ class SystemCommands(Module):
         text = await self.status() if name == "status" else self.accounts()
         await self.app.outbox.direct_send(chat_id, render.clip(text + "\n(аварийный канал: PostgreSQL недоступен)"))
 
+    def restart_later(self, who: str) -> None:
+        """/rac from elsewhere (the site of the kassas through the module web_site): the same restart."""
+        self._spawn(self._restart(who))
+
     async def _restart(self, who: str) -> None:
         await asyncio.sleep(RAC_DELAY_S)
         if self.app.request_restart is None:

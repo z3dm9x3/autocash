@@ -148,13 +148,24 @@ def test_odometer_and_the_hold_of_the_balance() -> None:
 
 class FakePool:
     async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+        if "rm_v_roles" in sql:
+            return [{"code": c, "title": c.capitalize()} for c in ("user", "support", "manager", "admin", "dev")]
+        if "rm_v_managers" in sql:
+            return [{"code": "bogdan", "name": "Богдан"}, {"code": "danil", "name": "Данил"}]
         added = datetime(2026, 11, 24, 12, 0, tzinfo=UTC)
         return [{"account_id": 8201927395, "name": "acc_8201927395 Dmitry RUCASH", "kind": "user", "state": "active",
-                 "added_at": added, "role": "dev", "username": None},
+                 "added_at": added, "role": "dev", "username": None, "manager_code": None, "content": False},
                 {"account_id": 8052249908, "name": "acc_8052249908 Alex Support", "kind": "user", "state": "active",
-                 "added_at": added, "role": "admin", "username": "mbkasssa_support"},
+                 "added_at": added, "role": "admin", "username": "mbkasssa_support", "manager_code": None,
+                 "content": False},
                 {"account_id": 8826131190, "name": "bot_8826131190 Cash_Sup_bot", "kind": "bot", "state": "active",
-                 "added_at": added, "role": "user", "username": None}]
+                 "added_at": added, "role": "user", "username": None, "manager_code": None, "content": False}]
+
+
+class FakeSupport:
+    async def report(self) -> dict[str, Any]:
+        return {"title": "Итоги дня", "command": "/endwork", "at": "21.12.2026 16:00",
+                "lines": ["Обращений всего: 3 (+1)", "Ночных: 0 (+0)"]}
 
 
 @pytest.fixture
@@ -171,7 +182,7 @@ async def acc_client(tmp_path: Path) -> Any:
     salt = secrets.token_bytes(16)
     guard = auth.Guard("dmitry", salt, auth.hash_password(PASSWORD, salt), clock=Clock())
     accounts_data = AccountsData(FakePool(), tmp_path / "data", tmp_path)
-    async with TestClient(TestServer(server.make_app(guard, FakeData(), accounts_data))) as c:
+    async with TestClient(TestServer(server.make_app(guard, FakeData(), accounts_data, FakeSupport()))) as c:
         c.data = accounts_data  # type: ignore[attr-defined]
         yield c
 
@@ -180,6 +191,10 @@ async def test_accounts_closed_without_a_login(acc_client: Any) -> None:
     assert (await acc_client.get("/api/accounts")).status == 401
     assert (await acc_client.get("/accounts.js")).status == 401
     assert (await acc_client.post("/api/account", json={"common": "x"})).status == 401
+    assert (await acc_client.get("/api/sync")).status == 401
+    assert (await acc_client.post("/api/restart", json={})).status == 401
+    assert (await acc_client.get("/api/support")).status == 401
+    assert not acc_client.data.restart_path.exists()
     assert 'action="/login"' in await (await acc_client.get("/autocash/web/accounts")).text()  # the login first
 
 
@@ -248,3 +263,42 @@ def test_sessions_live_15_days_and_survive_a_restart(tmp_path: Path) -> None:
     assert again.valid(token)
     clock.now += 2 * 24 * 3600
     assert not again.valid(token)
+
+
+async def test_a_role_waits_for_a_restart_and_the_sync_mark(acc_client: Any) -> None:
+    await login(acc_client, PASSWORD)
+    post = acc_client.post
+    body = await (await acc_client.get("/api/accounts")).json()
+    manager = next(r for r in body["roles"] if r["code"] == "manager")
+    assert [s["code"] for s in manager["subs"]] == ["content", "basic", "bogdan", "danil"]
+    assert next(r for r in body["roles"] if r["code"] == "admin")["subs"] is None
+    assert body["sync"] == {"synced": True, "pending": 0, "restarting": False}
+    r = await post("/api/account", json={"account": "8052249908", "role": {"role": "manager", "sub": "danil"}})
+    alex = (await r.json())["accounts"][1]
+    assert alex["role"] == "admin" and alex["role_pending"] == {"role": "manager", "sub": "danil"}
+    assert (await (await acc_client.get("/api/sync")).json())["synced"] is False
+    assert (await post("/api/account", json={"account": "8052249908", "role": {"role": "manager"}})).status == 400
+    assert (await post("/api/account", json={"account": "8052249908", "role": {"role": "boss"}})).status == 400
+    assert (await post("/api/account", json={"account": "8826131190", "role": {"role": "admin"}})).status == 400
+    r = await post("/api/account", json={"account": "8052249908", "role": {"role": "admin", "sub": "x"}})
+    assert (await r.json())["accounts"][1]["role_pending"] is None  # the role it has: no wait, the sub ignored
+    assert (await (await acc_client.get("/api/sync")).json())["synced"] is True
+    assert (await post("/api/restart", data="{}")).status == 415
+    r = await post("/api/restart", json={})
+    assert r.status == 200 and (await r.json())["restarting"] is True
+    assert acc_client.data.restart_path.read_text("utf-8").startswith("сайт касс")
+
+
+async def test_the_tab_support(acc_client: Any) -> None:
+    await login(acc_client, PASSWORD)
+    page = await (await acc_client.get("/autocash/web/support")).text()
+    assert 'data-page="support"' in page and 'id="sync"' in page and 'id="dialog"' in page
+    body = await (await acc_client.get("/api/support")).json()
+    assert body["command"] == "/endwork" and body["lines"][0].startswith("Обращений всего")
+
+
+def test_the_index_of_small_deposits() -> None:
+    small = data.small_checks(ORS_board.Part(ok=3, amts=[500.0, 1000.0, 5000.0]))
+    many = data.small_checks(ORS_board.Part(ok=6, amts=[1000.0] * 6))
+    big = data.small_checks(ORS_board.Part(ok=1, amts=[300.0]))
+    assert small == 3.2 and many == 6.0 and big == 3.33  # more small deposits win over one smaller

@@ -4,13 +4,14 @@
 <body class="shell">
 <header class="globalbar">
   <nav class="crumbs" id="crumbs" aria-label="Адрес"></nav>
-  <input type="search" class="search" id="search" placeholder="Поиск" disabled title="Поиск — скоро">
+  <input type="search" class="search" id="search" placeholder="Поиск" disabled title="Поиск — скоро" aria-label="Поиск">
   <div class="global-actions">
     <div class="themes">
       <button type="button" class="gbtn" id="themes">Темы</button>
       <div class="themes-menu" id="themes-menu" hidden></div>
     </div>
     <button type="button" class="gbtn icon" id="settings" disabled title="Настройки — скоро" aria-label="Настройки">⚙</button>
+    <button type="button" class="sync" id="sync" title="Состояние Autocash">…</button>
     <form method="post" action="/logout" class="logout"><button type="submit" class="gbtn">Выйти</button></form>
   </div>
 </header>
@@ -18,6 +19,7 @@
   <nav class="nav1">
     <button type="button" class="nav1-item active" data-page="rucash">RUCASH</button>
     <button type="button" class="nav1-item" data-page="accounts">Accounts</button>
+    <button type="button" class="nav1-item" data-page="support">Support</button>
     <div class="nav1-free" aria-hidden="true"></div>
   </nav>
   <nav class="nav2">
@@ -26,6 +28,9 @@
       <button type="button" class="nav2-item tab" data-tab="withdrawals"><span class="nav2-title">Выводы</span></button>
     </div>
     <div class="nav2-group" id="acc-list" hidden></div>
+    <div class="nav2-group" id="nav2-support" hidden>
+      <button type="button" class="nav2-item active"><span class="nav2-title">Итоги дня</span><span class="nav2-sub">/endwork</span></button>
+    </div>
   </nav>
 </aside>
 
@@ -33,6 +38,7 @@
 <header class="topbar">
   <div class="left">
     <button type="button" id="rec" class="rec" title="Обновление отчётов"><span class="dot"></span><span id="rec-label">REC</span></button>
+    <div class="seg sort" id="sort" role="group" aria-label="Сортировка касс"></div>
   </div>
   <div class="right">
     <div class="period">
@@ -58,7 +64,24 @@
 <div class="page" id="page-accounts" hidden>
   <div id="acc-panel"><p class="muted pad">Загрузка…</p></div>
 </div>
+<div class="page" id="page-support" hidden>
+  <header class="topbar localbar">
+    <div class="left"><h2 class="local-title">Итоги дня</h2><span class="muted" id="support-at"></span></div>
+    <div class="right"><button type="button" class="gbtn" id="support-refresh">Обновить</button></div>
+  </header>
+  <p id="support-error" class="error banner" hidden></p>
+  <main class="grid support-grid" id="support"></main>
+</div>
 <div id="toast" class="toast" hidden></div>
+<div class="dialog-back" id="dialog" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-text">
+    <p id="dialog-text">Перезагрузить Autocash?</p>
+    <div class="dialog-actions">
+      <button type="button" class="primary" id="dialog-yes">Да</button>
+      <button type="button" class="ghost" id="dialog-no">Отмена</button>
+    </div>
+  </div>
+</div>
 <script src="/odometer.js"></script>
 <script src="/app.js"></script>
 <script src="/accounts.js"></script>

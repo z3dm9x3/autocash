@@ -14,12 +14,14 @@ const MONTHS = ["Январь", "Февраль", "Март", "Апрель", "�
   "Ноябрь", "Декабрь"];
 
 const state = {
-  page: "rucash",  // the sidebar: rucash | accounts (accounts.js)
+  page: "rucash",  // the sidebar: rucash | accounts (accounts.js) | support
   tab: "deposits",
   level: Number(localStorage.getItem("ks-level") ?? DEFAULT_LEVEL),
   from: null, to: null,  // Date (local midnight)
   timer: null, busy: false,
   pick: null, view: null,  // the calendar: the first date picked, the month shown
+  sort: localStorage.getItem("ks-sort") || "activity",  // the order of the kassas (deposits)
+  rows: [],
 };
 if (!(state.level >= 0 && state.level < LEVELS.length)) state.level = DEFAULT_LEVEL;
 
@@ -128,9 +130,45 @@ $("rec").onclick = () => {
   if (LEVELS[state.level].ms) refresh();
 };
 
+// ---- the order of the kassas (customer, 2026-12-21) ------------------------------------------------------
+// activity: on above, off below (as before); the rest - one grid, on and off mixed: by the turnover, by the successful
+// deposits, by «мелкочек» (the index of small deposits: 1000 / the sum of every successful one - the smaller the
+// check the higher, the more of them the higher still). Withdrawals have no numbers yet: only activity.
+const SORTS = [["turnover", "Оборот"], ["activity", "Активность"], ["ok", "Успешные"], ["small", "Мелкочек"]];
+if (!SORTS.some(([k]) => k === state.sort)) state.sort = "activity";
+
+function drawSort() {
+  const box = $("sort");
+  box.hidden = state.tab !== "deposits";
+  box.replaceChildren(...SORTS.map(([key, label]) => {
+    const b = Object.assign(document.createElement("button"), {type: "button", textContent: label,
+      className: key === state.sort ? "on" : ""});
+    b.onclick = () => {
+      if (key === state.sort) return;
+      state.sort = key;
+      localStorage.setItem("ks-sort", key);
+      drawSort();
+      render(state.rows);
+    };
+    return b;
+  }));
+}
+
+function sorted(rows) {
+  const name = (r) => String(r.kassa).toLowerCase();
+  const by = {
+    turnover: (a, b) => b.turnover - a.turnover,
+    ok: (a, b) => b.ok - a.ok || b.turnover - a.turnover,
+    small: (a, b) => b.small - a.small || b.ok - a.ok,
+    activity: (a, b) => (b.on - a.on) || b.turnover - a.turnover,
+  }[state.tab === "deposits" ? state.sort : "activity"];
+  return [...rows].sort((a, b) => by(a, b) || name(a).localeCompare(name(b)));
+}
+
 // ---- the address: real paths /autocash/web/<page>/<…> (customer, 2026-12-21) -------------------------------
 // /autocash/web/rucash/deposits | /autocash/web/rucash/withdrawals | /autocash/web/accounts[/<TGID>]
 const BASE = ["autocash", "web"];
+const SHOWN = {autocash: "Autocash"};  // the word in the head bar
 const TABS = ["deposits", "withdrawals"];
 
 function parsePath() {
@@ -140,12 +178,14 @@ function parsePath() {
   if (parts[0] === BASE[0] && parts[1] === BASE[1]) {
     if (parts[2] === "accounts") return {page: "accounts", account: /^\d+$/.test(parts[3] || "") ? parts[3] : null};
     if (parts[2] === "rucash") return {page: "rucash", tab: TABS.includes(parts[3]) ? parts[3] : "deposits"};
+    if (parts[2] === "support") return {page: "support"};
   }
   return {page: "rucash", tab: "deposits"};
 }
 
 function pathOf(route) {
   if (route.page === "accounts") return `/${BASE.join("/")}/accounts` + (route.account ? `/${route.account}` : "");
+  if (route.page === "support") return `/${BASE.join("/")}/support`;
   return `/${BASE.join("/")}/rucash/${route.tab || state.tab}`;
 }
 
@@ -155,12 +195,13 @@ function crumbs(route) {
   const words = [...BASE, route.page];
   if (route.page === "rucash") words.push(route.tab || state.tab);
   if (route.page === "accounts" && route.account) words.push(route.account);
-  const targets = [null, null, route.page === "rucash" ? {page: "rucash", tab: "deposits"} : {page: "accounts"},
+  const targets = [null, null, route.page === "rucash" ? {page: "rucash", tab: "deposits"} : {page: route.page},
     route];
   box.replaceChildren();
   words.forEach((word, i) => {
     box.append(Object.assign(document.createElement("span"), {className: "crumb-sep", textContent: "/"}));
-    const b = Object.assign(document.createElement("button"), {type: "button", className: "crumb", textContent: word});
+    const b = Object.assign(document.createElement("button"), {type: "button", className: "crumb",
+      textContent: i === 0 ? SHOWN[word] || word : word});
     if (i === words.length - 1) b.classList.add("here");
     const to = targets[i];
     b.onclick = () => { if (to) go(to); };
@@ -179,6 +220,8 @@ function show(route) {
   for (const b of document.querySelectorAll(".nav1-item")) b.classList.toggle("active", b.dataset.page === route.page);
   $("page-rucash").hidden = route.page !== "rucash";
   $("page-accounts").hidden = route.page !== "accounts";
+  $("page-support").hidden = route.page !== "support";
+  $("nav2-support").hidden = route.page !== "support";
   $("nav2-rucash").hidden = route.page !== "rucash";  // the second level of the sidebar: the tabs of the page
   $("acc-list").hidden = route.page !== "accounts";
   crumbs(route);
@@ -186,8 +229,11 @@ function show(route) {
     const changed = route.tab !== state.tab;
     state.tab = route.tab;
     for (const t of document.querySelectorAll(".tab")) t.classList.toggle("active", t.dataset.tab === state.tab);
-    if (changed) document.querySelectorAll(".card").forEach((c) => c.remove());
+    if (changed) { document.querySelectorAll("#page-rucash .card").forEach((c) => c.remove()); state.rows = []; }
+    drawSort();
     refresh();
+  } else if (route.page === "support") {
+    loadSupport();
   } else if (window.Accounts) {
     window.Accounts.show(route.account);
   }
@@ -196,7 +242,7 @@ function show(route) {
 for (const tab of document.querySelectorAll(".tab")) tab.onclick = () => go({page: "rucash", tab: tab.dataset.tab});
 for (const b of document.querySelectorAll(".nav1-item")) {
   b.onclick = () => go(b.dataset.page === "accounts" ? {page: "accounts", account: window.Accounts?.current() || null}
-    : {page: "rucash", tab: state.tab});
+    : b.dataset.page === "support" ? {page: "support"} : {page: "rucash", tab: state.tab});
 }
 window.addEventListener("popstate", () => show(parsePath()));
 window.App = {go, crumbs};
@@ -239,10 +285,14 @@ function card(row) {
   const name = document.createElement("span");
   name.textContent = row.kassa;
   h.append(name);
+  el.classList.toggle("off", !row.on);
   if (state.tab === "deposits") {
     const turn = document.createElement("span");
     turn.className = "turn";
-    turn.textContent = money(row.turnover);
+    turn.textContent = state.sort === "ok" ? `${row.ok} усп.` : state.sort === "small"
+      ? `индекс ${row.small.toLocaleString("ru-RU")}` : money(row.turnover);
+    turn.title = {ok: "Успешных депозитов", small: "Мелкочек: сумма 1000 / чек по успешным депозитам"}[state.sort]
+      || "Оборот, ₽";
     h.append(turn);
   }
   const body = [h];
@@ -292,13 +342,16 @@ function showBalance(b) {
 }
 
 function render(rows) {
+  state.rows = rows;
+  rows = sorted(rows);
   // FLIP: remember where every card was, put the cards in their new places, then glide them there.
   const before = new Map();
   for (const [kassa, el] of cards) if (el.isConnected) before.set(kassa, el.getBoundingClientRect());
-  const on = rows.filter((r) => r.on), off = rows.filter((r) => !r.on);
+  const grouped = state.tab !== "deposits" || state.sort === "activity";
+  const on = grouped ? rows.filter((r) => r.on) : rows, off = grouped ? rows.filter((r) => !r.on) : [];
   $("on").replaceChildren(...on.map(card));
   $("off").replaceChildren(...off.map(card));
-  $("on-title").hidden = !on.length;
+  $("on-title").hidden = !grouped || !on.length;
   $("off-title").hidden = !off.length;
   for (const row of rows) {
     const el = cards.get(row.kassa), was = before.get(row.kassa);
@@ -340,6 +393,123 @@ async function refresh() {
     state.busy = false;
   }
 }
+
+// ---- the tab Support: the report of /endwork now -----------------------------------------------------------
+const SUPPORT_EVERY_MS = 30000;
+let supportTimer = null;
+
+async function loadSupport() {
+  clearTimeout(supportTimer);
+  if (state.page !== "support") return;
+  try {
+    const res = await fetch("/api/support", {credentials: "same-origin", cache: "no-store"});
+    if (res.status === 401) { location.reload(); return; }
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Ошибка");
+    $("support-error").hidden = true;
+    $("support-at").textContent = `на ${data.at} МСК`;
+    const box = document.createElement("article");
+    box.className = "card on wide";
+    const h = document.createElement("h3");
+    h.append(Object.assign(document.createElement("span"), {textContent: data.title}),
+      Object.assign(document.createElement("span"), {className: "cmd", textContent: data.command}));
+    box.append(h);
+    for (const line of data.lines) {
+      const i = line.indexOf(":");
+      const r = document.createElement("div");
+      r.className = "row";
+      if (i < 0) r.textContent = line;
+      else r.append(Object.assign(document.createElement("span"), {className: "k", textContent: line.slice(0, i)}),
+        Object.assign(document.createElement("span"), {className: "v", textContent: line.slice(i + 1).trim()}));
+      box.append(r);
+    }
+    $("support").replaceChildren(box);
+  } catch (e) {
+    $("support-error").textContent = e.message === "Failed to fetch" ? "Нет связи с сервером" : e.message;
+    $("support-error").hidden = false;
+  }
+  supportTimer = setTimeout(loadSupport, SUPPORT_EVERY_MS);
+}
+$("support-refresh").onclick = loadSupport;
+
+// ---- the mark of the sync: the changes of Accounts that wait for a restart of Autocash -----------------------
+// Green «Синхронизировано»: a double click asks «Перезагрузить Autocash?»; red «Не синхронизировано» (a role waits):
+// a click restarts at once, like /rac. The restart is a request the module web_site takes within seconds.
+const SYNC_EVERY_MS = 5000;
+const RESTART_WAIT_MS = 180000;  // «Перезапуск…» at most this long
+const sync = {data: null, restarting: 0, timer: null};
+
+function drawSync() {
+  const b = $("sync");
+  const d = sync.data;
+  const restarting = sync.restarting && Date.now() - sync.restarting < RESTART_WAIT_MS;
+  let cls = "sync", text = "…", title = "Нет связи с сервером";
+  if (restarting || (d && d.restarting)) {
+    cls += " wait"; text = "Перезапуск…"; title = "Autocash перезапускается";
+  } else if (d && d.synced) {
+    cls += " good"; text = "Синхронизировано"; title = "Изменения применены. Двойной клик — перезагрузить Autocash";
+  } else if (d) {
+    cls += " bad"; text = "Не синхронизировано";
+    title = `Ждут перезапуска Autocash: ${d.pending}. Клик — перезапустить`;
+  }
+  b.className = cls;
+  b.textContent = text;
+  b.title = title;
+}
+
+async function loadSync() {
+  clearTimeout(sync.timer);
+  try {
+    const res = await fetch("/api/sync", {credentials: "same-origin", cache: "no-store"});
+    if (res.status === 401) { location.reload(); return; }
+    if (res.ok) sync.data = await res.json();
+    if (sync.restarting && sync.data && sync.data.synced && !sync.data.restarting
+      && Date.now() - sync.restarting > 15000) sync.restarting = 0;  // taken and applied
+  } catch (e) {
+    sync.data = null;
+  }
+  drawSync();
+  sync.timer = setTimeout(loadSync, SYNC_EVERY_MS);
+}
+
+async function restartAutocash() {
+  try {
+    const res = await fetch("/api/restart", {method: "POST", credentials: "same-origin", cache: "no-store",
+      headers: {"Content-Type": "application/json"}, body: "{}"});
+    if (res.status === 401) { location.reload(); return; }
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Ошибка");
+    sync.data = data;
+    sync.restarting = Date.now();
+  } catch (e) {
+    alert(`Не перезапустился: ${e.message}`);
+  }
+  drawSync();
+}
+
+function ask(text, yes) {
+  const back = $("dialog");
+  $("dialog-text").textContent = text;
+  back.hidden = false;
+  $("dialog-yes").focus();
+  const close = () => { back.hidden = true; document.removeEventListener("keydown", key); };
+  const key = (e) => { if (e.key === "Escape") close(); };
+  document.addEventListener("keydown", key);
+  $("dialog-yes").onclick = () => { close(); yes(); };
+  $("dialog-no").onclick = close;
+  back.onclick = (e) => { if (e.target === back) close(); };
+}
+
+$("sync").onclick = () => {
+  if (sync.data && !sync.data.synced && !sync.restarting && !sync.data.restarting) restartAutocash();
+};
+$("sync").ondblclick = () => {
+  if (sync.data && sync.data.synced && !sync.restarting && !sync.data.restarting) {
+    ask("Перезагрузить Autocash?", restartAutocash);
+  }
+};
+window.App.sync = loadSync;
+loadSync();
 
 $("period").textContent = "…";
 showLevel();

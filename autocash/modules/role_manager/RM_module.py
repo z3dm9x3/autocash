@@ -19,6 +19,7 @@ from typing import ClassVar, cast
 
 from pydantic import BaseModel
 
+from autocash import platform
 from autocash.core import logcard
 from autocash.core.alerts import as_card
 from autocash.core.commands.render import clip
@@ -33,6 +34,7 @@ from autocash.modules.api import Context, Event, Module, Services
 from autocash.modules.orders import orders_contract
 from autocash.modules.role_manager import RM_active as active
 from autocash.modules.role_manager import RM_managers as managers
+from autocash.modules.role_manager import RM_site as site
 from autocash.modules.role_manager import RM_store as store
 from autocash.modules.role_manager.RM_ids import RMIdError, bare, resolve
 
@@ -162,6 +164,47 @@ class RoleManagerModule(Module):
             if added:
                 log.info("RM: users added at start: %s", added)
         await self.reload()
+        await self.apply_site()
+
+    async def apply_site(self) -> None:
+        """The roles picked on the site of the kassas (RM_site, D-RM-33): applied at the start, the file emptied."""
+        path = platform.data_dir() / site.FILE
+        try:
+            wanted = site.load(path)
+        except (site.PendingError, OSError) as exc:
+            self.svc.error("rm.site_roles", exc=exc)
+            return
+        if not wanted:
+            return
+        pool = self.svc.db.pool
+        directory = self.rt().directory
+        known = await managers.manager_codes(pool)
+        for tg_id, want in wanted.items():
+            role, sub = want["role"], want["sub"]
+            if role not in directory.roles_of("user"):
+                self.svc.error("rm.site_roles", error=f"{tg_id}: роли {role!r} нет")
+                continue
+            code = None
+            if sub not in (None, site.BASIC, site.CONTENT):
+                code = managers.manager_code(known, sub)
+            row = await pool.fetchrow("SELECT role, manager_code, content FROM rm_users WHERE tg_id = $1", tg_id)
+            if row is None:
+                await store.add_users(pool, {tg_id: USER}, source="site")
+                row = {"role": USER, "manager_code": None, "content": False}
+            before = f"{row['role']}" + (f" ({site.level(row['role'], row['manager_code'], row['content'])})"
+                                         if row["role"] == MANAGER else "")
+            if row["role"] != role:
+                await store.set_user_role(pool, tg_id, role, 0)
+                directory.set_user(tg_id, role)
+            content = sub == site.CONTENT if role == MANAGER else bool(row["content"])
+            await pool.execute("UPDATE rm_users SET manager_code = $2, content = $3, updated_at = now() "
+                               "WHERE tg_id = $1", tg_id, code if role == MANAGER else None, content)
+            after = role + (f" ({sub or site.BASIC})" if role == MANAGER else "")
+            if after != before:
+                self.svc.notify(logcard.card("RM", "Роль пользователя изменена", logcard.SUCCESS)
+                                .row("кто", logcard.User(tg_id)).row("роль", f"{before} → {after}")
+                                .row("автор", "сайт касс"))
+        site.save(path, {})
 
     async def reload(self) -> None:
         await self._sync_managers()

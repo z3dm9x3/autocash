@@ -198,6 +198,8 @@ class Services:
     # The reaction book of the Outbox (D-OBX-17): a module that knows the reactions on its messages (orders) sets it;
     # an object with `of(chat, msg)` and `done(chat, msg, account, own, counts)` (autocash.core.outbox.OBX_outbox).
     set_reaction_book: Callable[[Any], None] = lambda book: None
+    # Restart Autocash like /rac (who: the author for the card of the next start): the site of the kassas (D-WEB-3).
+    restart: Callable[[str], None] = lambda who: None
 
 
 TraceResolver = Callable[[str], Awaitable[list[str]]]

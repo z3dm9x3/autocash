@@ -6,13 +6,17 @@
     - Autosup Away (the common template, the mode of the account common / own, its switch): the file of AW
       (`AW_templates`, `<data>/away_templates.json`); no file yet - `modules.away.config` of config/autocash.yaml;
     - Autosup, Outbox (the right to write), the working hours: `<data>/account_switches.json` (core/pool/switches.py);
-      not set - Autosup from `modules.autosup_1_0.config.accounts`, Outbox on, the hours from account.yaml.
+      not set - Autosup from `modules.autosup_1_0.config.accounts`, Outbox on, the hours from account.yaml;
+  * the role of an account: the site reads the database only, so a role picked waits in `<data>/site_roles.json`
+    (RM_site, D-RM-33) - Autocash «не синхронизирован» until it is restarted (`<data>/rac.request`, the module web_site
+    takes it like /rac); Role Manager applies the file at its start.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 from datetime import datetime
 from pathlib import Path
@@ -23,15 +27,20 @@ import yaml
 
 from autocash.core.pool import hours, switches
 from autocash.modules.autosup_1_0.AW import AW_templates
+from autocash.modules.role_manager import RM_contract as rm
+from autocash.modules.web_site.WEB_module import RESTART_REQUEST
 
 log = logging.getLogger("kassa_site")
 # The names on the site (customer, 2026-12-21); others - the name of the folder, a bot - @<its name>.
 TITLES = {8201927395: "Дмитрий Rucash", 8052249908: "Alex"}
 DAYS = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
 ACCOUNTS_SQL = (
-    "SELECT a.account_id, a.name, a.kind, a.state, a.added_at, u.role, coalesce(u.username, t.username) AS username "
+    "SELECT a.account_id, a.name, a.kind, a.state, a.added_at, u.role, u.manager_code, coalesce(u.content, false) "
+    "AS content, coalesce(u.username, t.username) AS username "
     "FROM accounts a LEFT JOIN rm_v_users u ON u.tg_id = a.account_id LEFT JOIN tg_users t ON t.user_id = a.account_id "
     "WHERE a.state <> 'removed' ORDER BY a.added_at, a.account_id")
+ROLES_SQL = "SELECT code, title FROM rm_v_roles WHERE scope = 'user' ORDER BY sort, code"
+MANAGERS_SQL = "SELECT code, name FROM rm_v_managers ORDER BY code"
 MSK = ZoneInfo("Europe/Moscow")
 
 
@@ -61,6 +70,8 @@ class AccountsData:
         self.pool = pool
         self.path = data_dir / AW_templates.FILE  # the templates of away
         self.switches_path = data_dir / switches.FILE  # Autosup, Outbox, the hours
+        self.roles_path = data_dir / rm.SITE_ROLES_FILE  # the roles waiting for a restart
+        self.restart_path = data_dir / RESTART_REQUEST
         self.root = root  # the project: config/autocash.yaml, accounts/
         self.lock = asyncio.Lock()
 
@@ -103,9 +114,43 @@ class AccountsData:
         return (self.templates(), switches.load(self.switches_path),
                 [int(a) for a in self._module("autosup_1_0").get("accounts") or []])
 
+    def pending(self) -> dict[int, dict[str, Any]]:
+        try:
+            return rm.load_site_roles(self.roles_path)
+        except rm.PendingError as exc:
+            log.warning("site roles: %s", exc)
+            return {}
+
+    def sync(self) -> dict[str, Any]:
+        """«Синхронизировано»: nothing waits for a restart of Autocash; «перезапуск»: the request is not taken yet."""
+        pending = self.pending()
+        return {"synced": not pending, "pending": len(pending), "restarting": self.restart_path.exists()}
+
+    def restart(self, who: str) -> None:
+        self.restart_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.restart_path.with_name(self.restart_path.name + ".tmp")
+        tmp.write_text(who, "utf-8")
+        os.replace(tmp, self.restart_path)
+        log.info("accounts: restart of Autocash asked (%s)", who)
+
+    async def roles(self) -> list[dict[str, Any]]:
+        """The roles of users, manager with its second level: content, basic, the named managers."""
+        managers = [{"code": str(r["code"]), "title": str(r["name"] or r["code"])}
+                    for r in await self.pool.fetch(MANAGERS_SQL)]
+        out = []
+        for r in await self.pool.fetch(ROLES_SQL):
+            code = str(r["code"])
+            subs = None
+            if code == "manager":
+                subs = [{"code": rm.CONTENT, "title": "content"}, {"code": rm.BASIC, "title": "basic"},
+                        *({"code": m["code"], "title": m["code"], "hint": m["title"]} for m in managers)]
+            out.append({"code": code, "title": str(r["title"] or code), "subs": subs})
+        return out
+
     async def view(self) -> dict[str, Any]:
         rows = await self.pool.fetch(ACCOUNTS_SQL)
         templates, sw, as_on = await asyncio.to_thread(self._read)
+        pending = await asyncio.to_thread(self.pending)
         accounts = []
         for r in rows:
             account_id, kind = int(r["account_id"]), str(r["kind"])
@@ -115,6 +160,8 @@ class AccountsData:
             accounts.append({
                 "id": str(account_id), "title": title(account_id, str(r["name"]), kind), "kind": kind,
                 "state": str(r["state"]), "username": username, "role": r.get("role"),
+                "role_sub": rm.level(r.get("role"), r.get("manager_code"), bool(r.get("content"))),
+                "role_pending": pending.get(account_id),
                 "added": added.astimezone(MSK).strftime("%d.%m.%Y %H:%M") if added is not None else None,
                 "hours": await asyncio.to_thread(self._hours, account_id),
                 "away": {"mode": templates.mode(account_id), "on": templates.on(account_id),
@@ -122,17 +169,61 @@ class AccountsData:
                 "autosup": bool(own.get("autosup", account_id in as_on)),
                 "outbox": bool(own.get("outbox", True))})
         return {"common": templates.common, "accounts": accounts, "max": AW_templates.MAX_TEXT,
-                "days": DAYS}
+                "days": DAYS, "roles": await self.roles(), "sync": await asyncio.to_thread(self.sync)}
 
     async def change(self, body: dict[str, Any]) -> None:
         """One change: {"common": text} or {"account": TGID, and one of "away": {mode?, on?, text?}, "autosup": bool,
         "outbox": bool, "hours": {"start", "end", "days": [0..6]} | null}. ChangeError: a wrong value."""
         async with self.lock:
+            if "role" in body:
+                what = await self._role(body)
+                log.info("accounts: %s", what)
+                return
             try:
                 what = await asyncio.to_thread(self._change, body)
             except (AW_templates.TemplateError, switches.SwitchError, hours.ScheduleError) as exc:
                 raise ChangeError(str(exc)) from None
         log.info("accounts: %s", what)
+
+    async def _role(self, body: dict[str, Any]) -> str:
+        """{"account", "role": {"role", "sub"}}: the role waits in site_roles.json for a restart; the role the account
+        has already - the wait is taken off."""
+        try:
+            account_id = int(body.get("account"))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            raise ChangeError("нужен аккаунт") from None
+        want = body["role"]
+        if not isinstance(want, dict) or not isinstance(want.get("role"), str):
+            raise ChangeError("role: role, sub")
+        roles = {r["code"]: r for r in await self.roles()}
+        role, sub = want["role"].lower(), want.get("sub")
+        if role not in roles:
+            raise ChangeError(f"Роли {role!r} нет")
+        subs = roles[role]["subs"]
+        if subs is None:
+            sub = None
+        elif sub not in {s["code"] for s in subs}:
+            raise ChangeError("Выберите подуровень роли")
+        row = next((r for r in await self.pool.fetch(ACCOUNTS_SQL) if int(r["account_id"]) == account_id), None)
+        if row is None:
+            raise ChangeError("Аккаунта нет")
+        if str(row["kind"]) == "bot":
+            raise ChangeError("Роль бота не меняется")
+        now = (row.get("role"), rm.level(row.get("role"), row.get("manager_code"), bool(row.get("content"))))
+
+        def write() -> None:
+            pending = self.pending()
+            if (role, sub) == now:
+                pending.pop(account_id, None)
+            else:
+                pending[account_id] = {"role": role, "sub": sub}
+            try:
+                rm.save_site_roles(self.roles_path, pending)
+            except rm.PendingError as exc:
+                raise ChangeError(str(exc)) from None
+
+        await asyncio.to_thread(write)
+        return f"role {account_id}: {role}" + (f" ({sub})" if sub else "") + " — ждёт перезапуска"
 
     def _change(self, body: dict[str, Any]) -> str:
         if "common" in body:

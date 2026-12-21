@@ -13,9 +13,20 @@
   const $ = (id) => document.getElementById(id);
   const STATES = {active: "в пуле", paused: "пауза", restricted: "ограничен", disconnected: "не подключён",
     lost: "потерян"};
-  const PARAMS = ["away", "autosup", "outbox", "hours"];
+  // The lines: by the name, a submodule right under its module (customer, 2026-12-21).
+  const PARAMS = [{key: "autosup", name: "Autosup"}, {key: "away", name: "Away", parent: "autosup"},
+    {key: "outbox", name: "Outbox"}, {key: "hours", name: "Рабочее время"}];
+  const ORDER = (() => {
+    const cmp = (a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);  // Latin before Cyrillic
+    const out = [];
+    for (const top of PARAMS.filter((x) => !x.parent).sort(cmp)) {
+      out.push(top);
+      out.push(...PARAMS.filter((x) => x.parent === top.key).sort(cmp));
+    }
+    return out;
+  })();
   const TYPE_PAUSE_MS = 700;  // a text is saved this long after the last key
-  const acc = {data: null, current: null, param: "away", pending: null};
+  const acc = {data: null, current: null, param: ORDER[0].key, pending: null};
 
   async function call(url, body) {
     const res = await fetch(url, body === undefined ? {credentials: "same-origin", cache: "no-store"} : {
@@ -42,6 +53,7 @@
     try {
       acc.data = await call("/api/account", body);
       if (keepView) { list(); rows(); } else draw();
+      if (window.App.sync) window.App.sync();
       status(`${done || "Сохранено"} · ${new Date().toLocaleTimeString("ru-RU")}`, false);
       return true;
     } catch (e) {
@@ -81,7 +93,7 @@
     $("acc-list").replaceChildren(...acc.data.accounts.map((a) => {
       const b = el("button", {type: "button", className: "nav2-item" + (a.id === acc.current ? " active" : "")},
         el("span", {className: "nav2-title", textContent: a.title}),
-        el("span", {className: "nav2-sub", textContent: a.kind === "bot" ? "бот" : (a.role || "аккаунт")}));
+        el("span", {className: "nav2-sub", textContent: a.kind === "bot" ? "бот" : (roleText(a.role, a.role_sub) || "аккаунт")}));
       b.onclick = () => window.App.go({page: "accounts", account: a.id});
       return b;
     }));
@@ -119,7 +131,7 @@
   function chip(label, value, onclick, cls) {
     const b = el("button", {type: "button", className: "chip " + (cls || ""), disabled: !value},
       el("span", {className: "chip-k", textContent: label}), el("span", {className: "chip-v", textContent: value || "—"}));
-    if (value) b.onclick = onclick;
+    if (value && onclick) b.onclick = onclick;
     return b;
   }
 
@@ -154,7 +166,7 @@
     const bot = a.kind === "bot";
     const away = a.away;
     return {
-      away: ["Autosup Away", "ответ вне рабочего времени",
+      away: ["Away", "подмодуль Autosup",
         bot ? "бот отвечает меню" : !away.on ? "выключен" : "",  // on: the switch «Общий / Свой» says it
         away.on && !bot ? "" : "dim", awayControls(a)],
       autosup: ["Autosup", "ведёт диалоги игроков", bot ? "бот — своё меню" : a.autosup ? "включён" : "выключен",
@@ -172,9 +184,10 @@
     const box = $("params");
     if (!a || !box) return;
     const d = describe(a);
-    box.replaceChildren(...PARAMS.map((key) => {
+    box.replaceChildren(...ORDER.map(({key, parent}) => {
       const [name, hint, value, cls, controls] = d[key];
-      const row = el("div", {className: "param" + (key === acc.param ? " selected" : ""), tabIndex: 0},
+      const row = el("div", {className: "param" + (parent ? " sub" : "") + (key === acc.param ? " selected" : ""),
+        tabIndex: 0},
         el("div", {className: "param-name"}, el("span", {textContent: name}), el("span", {className: "param-hint", textContent: hint})),
         el("div", {className: "param-value"}, el("span", {className: cls, textContent: value})),
         el("div", {className: "param-controls"}, ...controls));
@@ -269,6 +282,69 @@
       body, el("div", {id: "view-status", className: "view-status", textContent: "Изменения применяются сразу"}));
   }
 
+  // ---- the role: a list of the roles, manager with its second level to the right -------------------------------
+  // The site reads the database only: the role picked waits for a restart of Autocash (the mark «Не синхронизировано»
+  // of the head bar), Role Manager sets it at the start.
+  function roleText(role, sub) {
+    return role ? role + (sub ? ` · ${sub}` : "") : null;
+  }
+
+  function closeMenu() {
+    document.querySelectorAll(".role-menu").forEach((m) => m.remove());
+  }
+  document.addEventListener("click", closeMenu);
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenu(); });
+
+  function roleMenu(a, anchor) {
+    closeMenu();
+    const want = a.role_pending || {role: a.role, sub: a.role_sub};
+    const pick = (role, sub) => {
+      closeMenu();
+      change({account: a.id, role: {role, sub}}, (role === a.role && (sub || null) === (a.role_sub || null))
+        ? "Роль: как в базе" : "Роль ждёт перезапуска Autocash");
+    };
+    const menu = el("div", {className: "role-menu"});
+    menu.addEventListener("click", (e) => e.stopPropagation());
+    const subs = el("div", {className: "menu-col sub"});
+    const main = el("div", {className: "menu-col"});
+    const showSubs = (r) => {
+      subs.replaceChildren(...(r.subs || []).map((s) => {
+        const b = el("button", {type: "button", className: "menu-item" + (want.role === r.code && want.sub === s.code ? " on" : ""),
+          title: s.hint || ""}, el("span", {textContent: s.title}), s.hint ? el("span", {className: "menu-hint", textContent: s.hint}) : null);
+        b.onclick = () => pick(r.code, s.code);
+        return b;
+      }));
+      subs.hidden = !r.subs;
+    };
+    for (const r of acc.data.roles) {
+      const b = el("button", {type: "button", className: "menu-item" + (want.role === r.code ? " on" : "") + (r.subs ? " has-sub" : "")},
+        el("span", {textContent: r.code}), r.subs ? el("span", {className: "menu-hint", textContent: "›"}) : null);
+      b.onmouseenter = () => { showSubs(r); main.querySelectorAll(".menu-item").forEach((x) => x.classList.toggle("open", x === b)); };
+      b.onclick = () => (r.subs ? showSubs(r) : pick(r.code, null));
+      main.append(b);
+    }
+    subs.hidden = true;
+    const current = acc.data.roles.find((r) => r.code === want.role && r.subs);
+    if (current) showSubs(current);
+    menu.append(main, subs);
+    const box = anchor.getBoundingClientRect();
+    menu.style.left = `${box.left}px`;
+    menu.style.top = `${box.bottom + 4}px`;
+    document.body.append(menu);
+  }
+
+  function roleChip(a) {
+    const pending = a.role_pending;
+    const value = pending ? `${roleText(pending.role, pending.sub)} ⟳` : roleText(a.role, a.role_sub);
+    const b = chip("role", value || (a.kind === "bot" ? null : "—"), null, pending ? "pending" : "");
+    b.title = pending ? `Сейчас: ${roleText(a.role, a.role_sub) || "—"}. Новая роль применится после перезапуска Autocash`
+      : "Сменить роль";
+    if (a.kind === "bot") { b.disabled = true; return b; }
+    b.disabled = false;
+    b.onclick = (e) => { e.stopPropagation(); roleMenu(a, b); };
+    return b;
+  }
+
   // ---- the page ----------------------------------------------------------------------------------------------
   function headBar(a) {
     const user = a.username ? `@${a.username}` : null;
@@ -279,7 +355,7 @@
       el("div", {className: "chips"},
         chip("TGID", a.id, () => copy(a.id, "TGID"), "mono"),
         chip("username", user, () => window.open(`https://t.me/${encodeURIComponent(a.username)}`, "_blank", "noopener")),
-        chip("role", a.role, () => copy(a.role, "Роль")),
+        roleChip(a),
         chip("добавлен", a.added, () => copy(a.added, "Дата"))));
   }
 

@@ -3,8 +3,10 @@
   * aiohttp, listens on 127.0.0.1 only; published by `tailscale funnel --bg 8080` (customer, 2026-12-15);
   * PostgreSQL of Autocash read only (`default_transaction_read_only`), through the contract of orders (D-ARCH-4);
   * the login: auth.py (5 wrong attempts from one address -> a ban of 3 minutes);
-  * the tab Accounts (accounts.py): the accounts of the pool and their away templates - the only thing the site writes
-    (files under the data folder, not the database; D-AW-3, D-POOL-SW-1, customer 2026-12-21).
+  * the tab Accounts (accounts.py): the accounts of the pool and their parameters - the only thing the site writes
+    (files under the data folder, not the database; D-AW-3, D-POOL-SW-1, D-RM-33, customer 2026-12-21); the request
+    of a restart of Autocash (`rac.request`, taken by the module web_site like /rac, D-WEB-3);
+  * the tab Support (support.py): the report of /endwork now.
 
 Run: the command /web on of Autocash (module web_site); by hand, from the project root:
     python -m autocash.web.kassa_site.server [port]      (default 8080)
@@ -29,6 +31,7 @@ from autocash.modules.autosup_1_0.AW import AW_templates
 from autocash.web.kassa_site.accounts import AccountsData, ChangeError
 from autocash.web.kassa_site.auth import ROOT, SESSION_SECONDS, SESSIONS_FILE, Guard, load_guard
 from autocash.web.kassa_site.data import MSK, BoardData
+from autocash.web.kassa_site.support import SupportData
 
 log = logging.getLogger("kassa_site")
 STATIC = Path(__file__).resolve().parent / "static"
@@ -39,6 +42,7 @@ MAX_DAYS = 400  # the longest period of one request
 GUARD: web.AppKey[Guard] = web.AppKey("guard", Guard)
 DATA: web.AppKey[Any] = web.AppKey("data", object)
 ACCOUNTS: web.AppKey[Any] = web.AppKey("accounts", object)
+SUPPORT: web.AppKey[Any] = web.AppKey("support", object)
 
 SECURITY_HEADERS = {
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; "
@@ -202,11 +206,43 @@ async def change_account(request: web.Request) -> web.Response:
     return await accounts(request)
 
 
-def make_app(guard: Guard, data: Any, accounts_data: Any = None) -> web.Application:
+async def sync(request: web.Request) -> web.Response:
+    """The mark of the head bar: «Синхронизировано» / «Не синхронизировано» (roles wait for a restart)."""
+    if not signed_in(request):
+        return web.json_response({"error": "login"}, status=401)
+    return web.json_response(await asyncio.to_thread(request.app[ACCOUNTS].sync))
+
+
+async def restart(request: web.Request) -> web.Response:
+    """Restart Autocash like /rac: a request file the module web_site takes (D-WEB-3). JSON only, like a change."""
+    if not signed_in(request):
+        return web.json_response({"error": "login"}, status=401)
+    if request.content_type != "application/json":
+        return web.json_response({"error": "JSON"}, status=415)
+    try:
+        await asyncio.to_thread(request.app[ACCOUNTS].restart, f"сайт касс ({who(request)})")
+    except OSError as exc:
+        log.warning("restart: %s", type(exc).__name__)
+        return web.json_response({"error": "Не записалось, повторите"}, status=503)
+    return web.json_response(await asyncio.to_thread(request.app[ACCOUNTS].sync))
+
+
+async def support(request: web.Request) -> web.Response:
+    if not signed_in(request):
+        return web.json_response({"error": "login"}, status=401)
+    try:
+        return web.json_response(await request.app[SUPPORT].report())
+    except (asyncpg.PostgresError, OSError) as exc:
+        log.warning("support: %s", type(exc).__name__)
+        return web.json_response({"error": "База недоступна, повторю позже"}, status=503)
+
+
+def make_app(guard: Guard, data: Any, accounts_data: Any = None, support_data: Any = None) -> web.Application:
     app = web.Application(middlewares=[headers], client_max_size=MAX_BODY)
     app[GUARD] = guard
     app[DATA] = data
     app[ACCOUNTS] = accounts_data
+    app[SUPPORT] = support_data
     app.router.add_get("/", index)
     app.router.add_get("/autocash/web", index)  # the pages have real addresses: /autocash/web/rucash/deposits, …
     app.router.add_get("/autocash/web/{tail:.*}", index)
@@ -220,6 +256,9 @@ def make_app(guard: Guard, data: Any, accounts_data: Any = None) -> web.Applicat
     app.router.add_get("/api/board", board)
     app.router.add_get("/api/accounts", accounts)
     app.router.add_post("/api/account", change_account)
+    app.router.add_get("/api/sync", sync)
+    app.router.add_post("/api/restart", restart)
+    app.router.add_get("/api/support", support)
     return app
 
 
@@ -249,7 +288,8 @@ async def main(port: int, flag: Path | None = None) -> None:
     data_dir = flag.parent if flag is not None else ROOT / "data"  # the folder --data of Autocash
     accounts_data = AccountsData(pool, data_dir, ROOT)
     guard = load_guard(sessions_file=data_dir / SESSIONS_FILE)  # the logins survive a restart (15 days)
-    runner = web.AppRunner(make_app(guard, BoardData(pool), accounts_data), access_log=log)
+    runner = web.AppRunner(make_app(guard, BoardData(pool), accounts_data, SupportData(pool, accounts_data)),
+                           access_log=log)
     await runner.setup()
     await web.TCPSite(runner, "127.0.0.1", port).start()
     print(f"kassa_site: http://127.0.0.1:{port}  (Ctrl+C - stop)", flush=True)

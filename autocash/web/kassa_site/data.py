@@ -19,12 +19,20 @@ from autocash.modules.orders.orders_contract import ORS_board, stat_card
 MSK = ZoneInfo("Europe/Moscow")
 TODAY_TTL_S = 1.0  # today is read again at most this often
 PAST_KEEP = 16  # periods of past days kept in memory
+SMALL_UNIT = 1000.0  # the index «мелкочек»: a deposit of this sum counts 1
 # The withdrawals that are done: the check of the code is a tick, with or without the text (the same two results the
 # Autosup 1.0 takes for a paid withdrawal). Read through the views of the owner (D-ARCH-1); the day is the MSK one.
 WITHDRAWN_SQL = (
     "SELECT coalesce(sum(w.amount), 0)::float8, count(*) FROM orders_v_withdrawals w "
     "JOIN orders_v_kassas k ON k.chat_id = w.chat_id WHERE k.kassa IS NOT NULL "
     "AND w.result IN ('success', 'bare_ok') AND w.message_date >= $1 AND w.message_date < $2")
+
+
+def small_checks(part: ORS_board.Part) -> float:
+    """The index «мелкочек» (customer, 2026-12-21): who takes the most of the small deposits is higher - every
+    successful deposit adds 1000 / its sum (a deposit of 500 ₽ - 2, of 5000 ₽ - 0.2): the smaller the check the better,
+    the more of them the better still."""
+    return round(sum(SMALL_UNIT / a for a in part.amts if a > 0), 2)
 
 
 def moment(day: date) -> datetime:
@@ -128,8 +136,8 @@ class BoardData:
         for kassa in sorted(set(kassas) | set(parts), key=str.lower):
             part = parts.get(kassa, ORS_board.Part())
             text = stat_card(kassa, start, end, ORS_board.stats_of(part, appeals), None)
-            rows.append({"kassa": kassa, "on": kassa in on, "turnover": part.turnover,
-                         "lines": text.splitlines()[1:]})
+            rows.append({"kassa": kassa, "on": kassa in on, "turnover": part.turnover, "ok": part.ok,
+                         "small": small_checks(part), "lines": text.splitlines()[1:]})
         rows.sort(key=lambda r: (not r["on"], -float(r["turnover"]), str(r["kassa"]).lower()))
         return {"rows": rows, "balance": balance}
 
@@ -142,6 +150,7 @@ class BoardData:
             parts, _ = await self._deposit_parts(start, end, today)
             balance = await self._balance(parts, start, end, today)
             kassas, on = await self._active("withdrawals")
-        rows: list[dict[str, Any]] = [{"kassa": k, "on": k in on, "turnover": 0.0, "lines": []} for k in kassas]
+        rows: list[dict[str, Any]] = [{"kassa": k, "on": k in on, "turnover": 0.0, "ok": 0, "small": 0.0, "lines": []}
+                                      for k in kassas]
         rows.sort(key=lambda r: (not r["on"], str(r["kassa"]).lower()))
         return {"rows": rows, "balance": balance}
