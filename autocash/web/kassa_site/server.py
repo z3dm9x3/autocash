@@ -208,6 +208,8 @@ def make_app(guard: Guard, data: Any, accounts_data: Any = None) -> web.Applicat
     app[DATA] = data
     app[ACCOUNTS] = accounts_data
     app.router.add_get("/", index)
+    app.router.add_get("/autocash/web", index)  # the pages have real addresses: /autocash/web/rucash/deposits, …
+    app.router.add_get("/autocash/web/{tail:.*}", index)
     app.router.add_get("/style.css", style)
     app.router.add_get("/fraktur.woff2", font)
     app.router.add_get("/app.js", script_of("app.js"))

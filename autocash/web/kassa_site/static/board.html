@@ -2,12 +2,23 @@
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Кассы</title><link rel="stylesheet" href="/style.css"></head>
 <body class="shell">
+<header class="globalbar">
+  <nav class="crumbs" id="crumbs" aria-label="Адрес"></nav>
+  <input type="search" class="search" id="search" placeholder="Поиск" disabled title="Поиск — скоро">
+  <div class="global-actions">
+    <div class="themes">
+      <button type="button" class="gbtn" id="themes">Темы</button>
+      <div class="themes-menu" id="themes-menu" hidden></div>
+    </div>
+    <button type="button" class="gbtn icon" id="settings" disabled title="Настройки — скоро" aria-label="Настройки">⚙</button>
+    <form method="post" action="/logout" class="logout"><button type="submit" class="gbtn">Выйти</button></form>
+  </div>
+</header>
 <aside class="side">
   <nav class="nav1">
     <button type="button" class="nav1-item active" data-page="rucash">RUCASH</button>
     <button type="button" class="nav1-item" data-page="accounts">Accounts</button>
     <div class="nav1-free" aria-hidden="true"></div>
-    <form method="post" action="/logout" class="nav1-foot"><button type="submit" class="link">Выйти</button></form>
   </nav>
   <nav class="nav2">
     <div class="nav2-group" id="nav2-rucash">
@@ -47,7 +58,6 @@
 <div class="page" id="page-accounts" hidden>
   <div id="acc-panel"><p class="muted pad">Загрузка…</p></div>
 </div>
-<dialog id="modal" class="modal"></dialog>
 <div id="toast" class="toast" hidden></div>
 <script src="/odometer.js"></script>
 <script src="/app.js"></script>

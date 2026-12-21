@@ -128,29 +128,101 @@ $("rec").onclick = () => {
   if (LEVELS[state.level].ms) refresh();
 };
 
-// ---- the tabs --------------------------------------------------------------------------------------------
-for (const tab of document.querySelectorAll(".tab")) {
-  tab.onclick = () => {
-    state.tab = tab.dataset.tab;
-    for (const t of document.querySelectorAll(".tab")) t.classList.toggle("active", t === tab);
-    document.querySelectorAll(".card").forEach((c) => c.remove());
+// ---- the address: real paths /autocash/web/<page>/<…> (customer, 2026-12-21) -------------------------------
+// /autocash/web/rucash/deposits | /autocash/web/rucash/withdrawals | /autocash/web/accounts[/<TGID>]
+const BASE = ["autocash", "web"];
+const TABS = ["deposits", "withdrawals"];
+
+function parsePath() {
+  const old = location.hash.match(/^#accounts(?:\/(\d+))?/);  // the links of before (#accounts/<TGID>)
+  if (old) return {page: "accounts", account: old[1] || null};
+  const parts = location.pathname.split("/").filter(Boolean);
+  if (parts[0] === BASE[0] && parts[1] === BASE[1]) {
+    if (parts[2] === "accounts") return {page: "accounts", account: /^\d+$/.test(parts[3] || "") ? parts[3] : null};
+    if (parts[2] === "rucash") return {page: "rucash", tab: TABS.includes(parts[3]) ? parts[3] : "deposits"};
+  }
+  return {page: "rucash", tab: "deposits"};
+}
+
+function pathOf(route) {
+  if (route.page === "accounts") return `/${BASE.join("/")}/accounts` + (route.account ? `/${route.account}` : "");
+  return `/${BASE.join("/")}/rucash/${route.tab || state.tab}`;
+}
+
+// The address in the common head bar: every word a link to its page; autocash and web lead nowhere yet.
+function crumbs(route) {
+  const box = $("crumbs");
+  const words = [...BASE, route.page];
+  if (route.page === "rucash") words.push(route.tab || state.tab);
+  if (route.page === "accounts" && route.account) words.push(route.account);
+  const targets = [null, null, route.page === "rucash" ? {page: "rucash", tab: "deposits"} : {page: "accounts"},
+    route];
+  box.replaceChildren();
+  words.forEach((word, i) => {
+    box.append(Object.assign(document.createElement("span"), {className: "crumb-sep", textContent: "/"}));
+    const b = Object.assign(document.createElement("button"), {type: "button", className: "crumb", textContent: word});
+    if (i === words.length - 1) b.classList.add("here");
+    const to = targets[i];
+    b.onclick = () => { if (to) go(to); };
+    box.append(b);
+  });
+}
+
+function go(route, replace = false) {
+  const path = pathOf(route);
+  if (path !== location.pathname || location.hash) history[replace ? "replaceState" : "pushState"](null, "", path);
+  show(route);
+}
+
+function show(route) {
+  state.page = route.page;
+  for (const b of document.querySelectorAll(".nav1-item")) b.classList.toggle("active", b.dataset.page === route.page);
+  $("page-rucash").hidden = route.page !== "rucash";
+  $("page-accounts").hidden = route.page !== "accounts";
+  $("nav2-rucash").hidden = route.page !== "rucash";  // the second level of the sidebar: the tabs of the page
+  $("acc-list").hidden = route.page !== "accounts";
+  crumbs(route);
+  if (route.page === "rucash") {
+    const changed = route.tab !== state.tab;
+    state.tab = route.tab;
+    for (const t of document.querySelectorAll(".tab")) t.classList.toggle("active", t.dataset.tab === state.tab);
+    if (changed) document.querySelectorAll(".card").forEach((c) => c.remove());
     refresh();
-  };
+  } else if (window.Accounts) {
+    window.Accounts.show(route.account);
+  }
 }
 
-// ---- the sidebar: the pages (RUCASH - this board, Accounts - accounts.js) ----------------------------------
-function showPage(name) {
-  state.page = name;
-  for (const b of document.querySelectorAll(".nav1-item")) b.classList.toggle("active", b.dataset.page === name);
-  $("page-rucash").hidden = name !== "rucash";
-  $("page-accounts").hidden = name !== "accounts";
-  $("nav2-rucash").hidden = name !== "rucash";  // the second level of the sidebar: the tabs of the page
-  $("acc-list").hidden = name !== "accounts";
-  if (name === "rucash") { if (location.hash) history.replaceState(null, "", location.pathname); refresh(); }
-  else if (window.Accounts) window.Accounts.show();
+for (const tab of document.querySelectorAll(".tab")) tab.onclick = () => go({page: "rucash", tab: tab.dataset.tab});
+for (const b of document.querySelectorAll(".nav1-item")) {
+  b.onclick = () => go(b.dataset.page === "accounts" ? {page: "accounts", account: window.Accounts?.current() || null}
+    : {page: "rucash", tab: state.tab});
+}
+window.addEventListener("popstate", () => show(parsePath()));
+window.App = {go, crumbs};
+
+// ---- the themes ------------------------------------------------------------------------------------------
+const THEMES = [["dark", "Тёмная"], ["light", "Светлая"], ["night", "Ночная"]];
+
+function setTheme(name) {
+  document.documentElement.dataset.theme = name;
+  localStorage.setItem("ks-theme", name);
+  for (const b of document.querySelectorAll("#themes-menu button")) b.classList.toggle("on", b.dataset.theme === name);
 }
 
-for (const b of document.querySelectorAll(".nav1-item")) b.onclick = () => showPage(b.dataset.page);
+(() => {
+  const menu = $("themes-menu");
+  for (const [name, label] of THEMES) {
+    const b = Object.assign(document.createElement("button"), {type: "button", textContent: label});
+    b.dataset.theme = name;
+    b.onclick = () => { setTheme(name); menu.hidden = true; };
+    menu.append(b);
+  }
+  $("themes").onclick = (e) => { e.stopPropagation(); menu.hidden = !menu.hidden; };
+  menu.onclick = (e) => e.stopPropagation();
+  document.addEventListener("click", () => { menu.hidden = true; });
+  setTheme(localStorage.getItem("ks-theme") || "dark");
+})();
 
 // ---- the cards -------------------------------------------------------------------------------------------
 const cards = new Map();  // kassa -> element
@@ -272,4 +344,4 @@ async function refresh() {
 $("period").textContent = "…";
 showLevel();
 schedule();
-window.addEventListener("load", () => showPage(location.hash.startsWith("#accounts") ? "accounts" : "rucash"));
+window.addEventListener("load", () => go(parsePath(), true));

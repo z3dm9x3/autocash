@@ -1,8 +1,8 @@
 "use strict";
 // The tab Accounts (README.md, D-AW-3, D-POOL-SW-1): the accounts in the second level of the sidebar; the page of an
-// account - a pinned head bar (TGID, username, role, date added: a click copies, the username opens Telegram) and
-// the parameters in lines: Autosup Away (common / own + a switch; a double click - the templates), Autosup,
-// Outbox (the right to write), the working hours (a double click - edit).
+// account - its own head bar (TGID, username, role, date added: a click copies, the username opens Telegram), the
+// parameters in lines (Autosup Away, Autosup, Outbox, the working hours) and, to the right, the view of the parameter
+// clicked: everything there applies on the fly (the texts - a moment after the typing stops).
 
 (() => {
   const el = (tag, props = {}, ...kids) => {
@@ -13,7 +13,9 @@
   const $ = (id) => document.getElementById(id);
   const STATES = {active: "в пуле", paused: "пауза", restricted: "ограничен", disconnected: "не подключён",
     lost: "потерян"};
-  const acc = {data: null, current: null};
+  const PARAMS = ["away", "autosup", "outbox", "hours"];
+  const TYPE_PAUSE_MS = 700;  // a text is saved this long after the last key
+  const acc = {data: null, current: null, param: "away", pending: null};
 
   async function call(url, body) {
     const res = await fetch(url, body === undefined ? {credentials: "same-origin", cache: "no-store"} : {
@@ -35,46 +37,63 @@
     toastTimer = setTimeout(() => { t.hidden = true; }, 2200);
   }
 
-  async function change(body, done) {
+  // A change goes at once. `keepView`: the view on the right stays as it is (a text being typed keeps its caret).
+  async function change(body, done, keepView) {
     try {
       acc.data = await call("/api/account", body);
-      draw();
-      toast(done || "Сохранено");
+      if (keepView) { list(); rows(); } else draw();
+      status(`${done || "Сохранено"} · ${new Date().toLocaleTimeString("ru-RU")}`, false);
       return true;
     } catch (e) {
       toast(e.message, true);
-      draw();
+      status(e.message, true);
+      if (!keepView) draw();
       return false;
     }
   }
 
-  const current = () => acc.data.accounts.find((a) => a.id === acc.current);
+  function status(text, bad) {
+    const s = $("view-status");
+    if (!s) { if (!bad) toast(text); return; }
+    s.textContent = text;
+    s.className = "view-status" + (bad ? " bad" : "");
+  }
+
+  // A text saved after a pause in the typing; switching away saves it at once.
+  function later(body, done) {
+    flush();
+    acc.pending = {body, done, timer: setTimeout(flush, TYPE_PAUSE_MS)};
+    status("Печатаете…", false);
+  }
+
+  function flush() {
+    const p = acc.pending;
+    if (!p) return;
+    acc.pending = null;
+    clearTimeout(p.timer);
+    change(p.body, p.done, true);
+  }
+
+  const current = () => (acc.data ? acc.data.accounts.find((a) => a.id === acc.current) : null);
 
   // ---- the second level of the sidebar -----------------------------------------------------------------------
   function list() {
-    const nav = $("acc-list");
-    nav.replaceChildren(...acc.data.accounts.map((a) => {
+    $("acc-list").replaceChildren(...acc.data.accounts.map((a) => {
       const b = el("button", {type: "button", className: "nav2-item" + (a.id === acc.current ? " active" : "")},
         el("span", {className: "nav2-title", textContent: a.title}),
         el("span", {className: "nav2-sub", textContent: a.kind === "bot" ? "бот" : (a.role || "аккаунт")}));
-      b.onclick = () => open(a.id);
+      b.onclick = () => window.App.go({page: "accounts", account: a.id});
       return b;
     }));
   }
 
-  function open(id) {
-    acc.current = id;
-    history.replaceState(null, "", `#accounts/${id}`);
-    draw();
-  }
-
-  // ---- the pieces of a line ----------------------------------------------------------------------------------
+  // ---- the pieces --------------------------------------------------------------------------------------------
   function toggle(on, disabled, onchange) {
     const input = el("input", {type: "checkbox", checked: on, disabled});
     input.onchange = () => onchange(input.checked, input);
     const sw = el("label", {className: "switch" + (disabled ? " disabled" : ""), title: on ? "Включено" : "Выключено"},
       input, el("span", {className: "slider"}));
-    sw.addEventListener("dblclick", (e) => e.stopPropagation());  // the switch is not the line
+    sw.addEventListener("click", (e) => e.stopPropagation());  // the switch works by itself, it is not the line
     return sw;
   }
 
@@ -82,32 +101,10 @@
     const box = el("div", {className: "seg" + (disabled ? " disabled" : "")});
     for (const [key, label] of options) {
       const b = el("button", {type: "button", className: key === value ? "on" : "", textContent: label, disabled});
-      b.onclick = () => { if (key !== value) onpick(key); };
+      b.onclick = (e) => { e.stopPropagation(); if (key !== value) onpick(key); };
       box.append(b);
     }
-    box.addEventListener("dblclick", (e) => e.stopPropagation());
     return box;
-  }
-
-  function line(name, hint, value, controls, ondouble) {
-    const row = el("div", {className: "param" + (ondouble ? " editable" : "")},
-      el("div", {className: "param-name"}, el("span", {textContent: name}),
-        hint ? el("span", {className: "param-hint", textContent: hint}) : null),
-      el("div", {className: "param-value"}, value),
-      el("div", {className: "param-controls"}, ...controls));
-    if (ondouble) {
-      row.title = "Двойной клик — редактировать";
-      row.addEventListener("dblclick", ondouble);
-    }
-    return row;
-  }
-
-  // ---- the head bar ------------------------------------------------------------------------------------------
-  function chip(label, value, onclick, cls) {
-    const b = el("button", {type: "button", className: "chip " + (cls || ""), disabled: !value},
-      el("span", {className: "chip-k", textContent: label}), el("span", {className: "chip-v", textContent: value || "—"}));
-    if (value) b.onclick = onclick;
-    return b;
   }
 
   async function copy(text, what) {
@@ -119,9 +116,163 @@
     }
   }
 
+  function chip(label, value, onclick, cls) {
+    const b = el("button", {type: "button", className: "chip " + (cls || ""), disabled: !value},
+      el("span", {className: "chip-k", textContent: label}), el("span", {className: "chip-v", textContent: value || "—"}));
+    if (value) b.onclick = onclick;
+    return b;
+  }
+
+  // ---- the parameters ----------------------------------------------------------------------------------------
+  // name, hint, value text (+ its class), quick controls in the line - per parameter of the account `a`.
+  function awayControls(a) {
+    const bot = a.kind === "bot";
+    return [
+      segmented([["common", "Общий"], ["own", "Свой"]], a.away.mode, bot,
+        (mode) => change({account: a.id, away: {mode}}, mode === "own" ? "Away: свой шаблон" : "Away: общий шаблон")),
+      toggle(a.away.on && !bot, bot, (on) => change({account: a.id, away: {on}}, on ? "Away включён" : "Away выключен")),
+    ];
+  }
+
+  function autosupControl(a) {
+    const bot = a.kind === "bot";
+    return toggle(a.autosup && !bot, bot, (on, input) => {
+      if (on && !confirm(`Включить Autosup на «${a.title}»? Он начнёт отвечать игрокам.`)) { input.checked = false; return; }
+      change({account: a.id, autosup: on}, on ? "Autosup включён" : "Autosup выключен");
+    });
+  }
+
+  function outboxControl(a) {
+    return toggle(a.outbox, false, (on, input) => {
+      if (!on && !confirm(`Запретить «${a.title}» писать? Outbox ничего не отправит через этот аккаунт, ` +
+        "задачи для его личек будут ждать.")) { input.checked = true; return; }
+      change({account: a.id, outbox: on}, on ? "Outbox: пишет" : "Outbox: не пишет");
+    });
+  }
+
+  function describe(a) {
+    const bot = a.kind === "bot";
+    const away = a.away;
+    return {
+      away: ["Autosup Away", "ответ вне рабочего времени",
+        bot ? "бот отвечает меню" : !away.on ? "выключен" : "",  // on: the switch «Общий / Свой» says it
+        away.on && !bot ? "" : "dim", awayControls(a)],
+      autosup: ["Autosup", "ведёт диалоги игроков", bot ? "бот — своё меню" : a.autosup ? "включён" : "выключен",
+        a.autosup && !bot ? "" : "dim", [autosupControl(a)]],
+      outbox: ["Outbox", "право писать сообщения", a.outbox ? "пишет" : "не пишет", a.outbox ? "" : "bad",
+        [outboxControl(a)]],
+      hours: ["Рабочее время",
+        {site: "задано на сайте", file: "account.yaml", default: "по умолчанию", broken: "ошибка"}[a.hours.source],
+        a.hours.text, "", []],
+    };
+  }
+
+  function rows() {
+    const a = current();
+    const box = $("params");
+    if (!a || !box) return;
+    const d = describe(a);
+    box.replaceChildren(...PARAMS.map((key) => {
+      const [name, hint, value, cls, controls] = d[key];
+      const row = el("div", {className: "param" + (key === acc.param ? " selected" : ""), tabIndex: 0},
+        el("div", {className: "param-name"}, el("span", {textContent: name}), el("span", {className: "param-hint", textContent: hint})),
+        el("div", {className: "param-value"}, el("span", {className: cls, textContent: value})),
+        el("div", {className: "param-controls"}, ...controls));
+      const pick = () => { if (acc.param !== key) { flush(); acc.param = key; rows(); view(); } };
+      row.addEventListener("click", pick);
+      row.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(); } });
+      return row;
+    }));
+  }
+
+  // ---- the view on the right ---------------------------------------------------------------------------------
+  function counted(value, max, onchange) {
+    const area = el("textarea", {className: "acc-text", value, rows: 8, maxLength: max + 200});
+    const c = el("span", {className: "acc-count"});
+    const upd = () => { c.textContent = `${area.value.length} / ${max}`; c.classList.toggle("over", area.value.length > max); };
+    area.addEventListener("input", () => { upd(); onchange(area.value); });
+    upd();
+    return el("div", {className: "field"}, area, c);
+  }
+
+  function viewAway(a, box) {
+    if (a.kind === "bot") {
+      box.append(el("p", {className: "muted", textContent: "Бот отвечает игрокам своим меню, away он не отправляет."}));
+      return;
+    }
+    const max = acc.data.max;
+    const users = acc.data.accounts.filter((x) => x.kind !== "bot" && x.away.on && x.away.mode === "common").map((x) => x.title);
+    box.append(
+      el("p", {className: "muted", textContent: "Ответ игроку в нерабочее время аккаунта — один раз за нерабочий период."}),
+      el("div", {className: "view-controls"}, ...awayControls(a)),
+      el("h4", {textContent: "Свой шаблон" + (a.away.mode === "own" ? " — отправляется" : "")}),
+      counted(a.away.text, max, (text) => later({account: a.id, away: {text}}, "Свой шаблон сохранён")),
+      el("p", {className: "hint", textContent: "Пустой свой шаблон — отправляется общий."}),
+      el("h4", {textContent: "Общий шаблон" + (a.away.mode === "common" ? " — отправляется" : "")}),
+      counted(acc.data.common, max, (text) => later({common: text}, "Общий шаблон сохранён")),
+      el("p", {className: "hint", textContent: "Общий для всех аккаунтов в режиме «Общий»" + (users.length ? `: ${users.join(", ")}.` : ".")}));
+  }
+
+  function viewAutosup(a, box) {
+    box.append(
+      el("p", {className: "muted", textContent: a.kind === "bot" ? "Бот ведёт игроков своим меню, Autosup на нём не работает."
+        : "Autosup 1.0 ведёт диалоги игроков в личке аккаунта. Выключен — отвечает только away (вне рабочего времени)."}),
+      el("div", {className: "view-controls"}, autosupControl(a), el("span", {textContent: a.autosup && a.kind !== "bot" ? "включён" : "выключен"})),
+      el("p", {className: "hint", textContent: "Отладка /asd работает при любом положении."}));
+  }
+
+  function viewOutbox(a, box) {
+    box.append(
+      el("p", {className: "muted", textContent: "Право аккаунта писать сообщения. Выключено — Outbox ничего не отправляет через " +
+        "этот аккаунт: задачи для его личек ждут и уходят после включения (проверка раз в 30 с), в группах пишут другие аккаунты пула."}),
+      el("div", {className: "view-controls"}, outboxControl(a), el("span", {textContent: a.outbox ? "пишет" : "не пишет"})),
+      el("p", {className: "hint", textContent: "Чтение и удаление сообщений не затрагиваются."}));
+  }
+
+  function viewHours(a, box) {
+    const h = a.hours;
+    const start = el("input", {type: "time", value: h.start, step: 300});
+    const end = el("input", {type: "time", value: h.end === "24:00" ? "23:59" : h.end, step: 300});
+    const days = acc.data.days.map((name, i) => {
+      const input = el("input", {type: "checkbox", checked: h.days.includes(i)});
+      return [input, el("label", {className: "day"}, input, el("span", {textContent: name}))];
+    });
+    const save = () => {
+      const picked = days.map(([input], i) => (input.checked ? i : -1)).filter((i) => i >= 0);
+      if (!start.value || !end.value) return;
+      change({account: a.id, hours: {start: start.value, end: end.value === "23:59" ? "24:00" : end.value, days: picked}},
+        "Рабочее время сохранено");
+    };
+    start.onchange = save;
+    end.onchange = save;
+    for (const [input] of days) input.onchange = save;
+    const reset = el("button", {type: "button", className: "ghost", textContent: "Вернуть account.yaml", disabled: h.source !== "site"});
+    reset.onclick = () => change({account: a.id, hours: null}, "Рабочее время из account.yaml");
+    box.append(
+      el("p", {className: "muted", textContent: `Сейчас: ${h.text}. Вне этого времени аккаунт отвечает away.`}),
+      el("div", {className: "hours-row"}, el("label", {className: "field"}, el("span", {textContent: "С (МСК)"}), start),
+        el("label", {className: "field"}, el("span", {textContent: "До (МСК)"}), end)),
+      el("div", {className: "days"}, ...days.map(([, label]) => label)),
+      el("p", {className: "hint", textContent: "Время на сайте важнее account.yaml. 23:59 — до конца суток."}),
+      reset);
+  }
+
+  function view() {
+    const a = current();
+    const box = $("view");
+    if (!a || !box) return;
+    const [name, hint] = describe(a)[acc.param];
+    const body = el("div", {className: "view-body"});
+    ({away: viewAway, autosup: viewAutosup, outbox: viewOutbox, hours: viewHours})[acc.param](a, body);
+    box.replaceChildren(
+      el("div", {className: "view-head"}, el("h3", {textContent: name}), el("span", {className: "param-hint", textContent: hint})),
+      body, el("div", {id: "view-status", className: "view-status", textContent: "Изменения применяются сразу"}));
+  }
+
+  // ---- the page ----------------------------------------------------------------------------------------------
   function headBar(a) {
     const user = a.username ? `@${a.username}` : null;
-    return el("header", {className: "acc-head"},
+    return el("header", {className: "acc-head localbar"},
       el("div", {className: "acc-title"}, el("h2", {textContent: a.title}),
         el("span", {className: "badge " + (a.state === "active" ? "good" : "warn"), textContent: STATES[a.state] || a.state}),
         el("span", {className: "badge", textContent: a.kind === "bot" ? "бот" : "аккаунт"})),
@@ -132,124 +283,36 @@
         chip("добавлен", a.added, () => copy(a.added, "Дата"))));
   }
 
-  // ---- the page of an account --------------------------------------------------------------------------------
   function draw() {
     if (!acc.data) return;
-    if (!current()) acc.current = acc.data.accounts.length ? acc.data.accounts[0].id : null;
     list();
-    const box = $("acc-panel");
     const a = current();
-    if (!a) { box.replaceChildren(el("p", {className: "muted pad", textContent: "Аккаунтов нет"})); return; }
-    const bot = a.kind === "bot";
-    const away = a.away;
-    const awayValue = bot ? "бот отвечает меню, away не шлёт"
-      : !away.on ? "выключен" : away.mode === "own" ? "свой шаблон" : "общий шаблон";
-    const rows = el("section", {className: "params"},
-      line("Autosup Away", "ответ вне рабочего времени", el("span", {className: away.on && !bot ? "" : "dim", textContent: awayValue}), [
-        segmented([["common", "Общий"], ["own", "Свой"]], away.mode, bot,
-          (mode) => change({account: a.id, away: {mode}}, mode === "own" ? "Away: свой шаблон" : "Away: общий шаблон")),
-        toggle(away.on && !bot, bot, (on) => change({account: a.id, away: {on}}, on ? "Away включён" : "Away выключен")),
-      ], bot ? null : () => templates(a)),
-      line("Autosup", "ведёт диалоги игроков", el("span", {className: a.autosup ? "" : "dim", textContent: bot ? "бот — своё меню" : a.autosup ? "включён" : "выключен"}), [
-        toggle(a.autosup && !bot, bot, (on, input) => {
-          if (on && !confirm(`Включить Autosup на «${a.title}»? Он начнёт отвечать игрокам.`)) { input.checked = false; return; }
-          change({account: a.id, autosup: on}, on ? "Autosup включён" : "Autosup выключен");
-        }),
-      ]),
-      line("Outbox", "право писать сообщения", el("span", {className: a.outbox ? "" : "bad", textContent: a.outbox ? "пишет" : "не пишет"}), [
-        toggle(a.outbox, false, (on, input) => {
-          if (!on && !confirm(`Запретить «${a.title}» писать? Outbox ничего не отправит через этот аккаунт, ` +
-            "задачи для его личек будут ждать.")) { input.checked = true; return; }
-          change({account: a.id, outbox: on}, on ? "Outbox: пишет" : "Outbox: не пишет");
-        }),
-      ]),
-      line("Рабочее время", {site: "задано на сайте", file: "account.yaml", default: "по умолчанию", broken: "ошибка"}[a.hours.source],
-        el("span", {textContent: a.hours.text}), [], () => hoursDialog(a)));
-    box.replaceChildren(headBar(a), rows,
-      el("p", {className: "muted pad", textContent: "Двойной клик по строке — редактирование. Переключатели действуют сразу, без перезапуска."}));
+    const panel = $("acc-panel");
+    if (!a) { panel.replaceChildren(el("p", {className: "muted pad", textContent: "Аккаунтов нет"})); return; }
+    panel.replaceChildren(headBar(a),
+      el("div", {className: "acc-body"}, el("section", {className: "params", id: "params"}),
+        el("aside", {className: "view", id: "view"})));
+    rows();
+    view();
   }
 
-  // ---- the dialogs -------------------------------------------------------------------------------------------
-  function dialog(title, body, onsave) {
-    const d = $("modal");
-    const status = el("span", {className: "modal-status"});
-    const save = el("button", {type: "button", className: "primary", textContent: "Сохранить"});
-    const close = el("button", {type: "button", className: "ghost", textContent: "Закрыть"});
-    close.onclick = () => d.close();
-    save.onclick = async () => {
-      save.disabled = true;
-      status.textContent = "Сохраняю…";
-      const ok = await onsave();
-      save.disabled = false;
-      status.textContent = "";
-      if (ok) d.close();
-    };
-    d.replaceChildren(el("h3", {textContent: title}), body, el("div", {className: "modal-actions"}, status, close, save));
-    d.showModal();
-  }
-
-  function counted(value, max) {
-    const area = el("textarea", {className: "acc-text", value, rows: 8, maxLength: max + 200});
-    const c = el("span", {className: "acc-count"});
-    const upd = () => { c.textContent = `${area.value.length} / ${max}`; c.classList.toggle("over", area.value.length > max); };
-    area.addEventListener("input", upd);
-    upd();
-    return [area, c];
-  }
-
-  function templates(a) {
-    const max = acc.data.max;
-    const ownStart = a.away.text || acc.data.common;  // no own text yet: start from the common one
-    const [own, ownCount] = counted(ownStart, max);
-    const [common, commonCount] = counted(acc.data.common, max);
-    const users = acc.data.accounts.filter((x) => x.kind !== "bot" && x.away.on && x.away.mode === "common").map((x) => x.title);
-    const body = el("div", {className: "modal-body"},
-      el("label", {className: "field"}, el("span", {textContent: `Свой шаблон «${a.title}»`}), own, ownCount),
-      el("label", {className: "field"},
-        el("span", {textContent: "Общий шаблон — для всех аккаунтов в режиме «Общий»" + (users.length ? ` (${users.join(", ")})` : "")}),
-        common, commonCount));
-    dialog("Шаблоны Autosup Away", body, async () => {
-      if (common.value !== acc.data.common && !(await change({common: common.value}, "Общий шаблон сохранён"))) return false;
-      if (own.value !== ownStart) return change({account: a.id, away: {text: own.value}}, "Шаблоны сохранены");
-      return true;
-    });
-  }
-
-  function hoursDialog(a) {
-    const h = a.hours;
-    const start = el("input", {type: "time", value: h.start, step: 300});
-    const end = el("input", {type: "time", value: h.end === "24:00" ? "23:59" : h.end, step: 300});
-    const days = acc.data.days.map((name, i) => {
-      const box = el("input", {type: "checkbox", checked: h.days.includes(i)});
-      return [box, el("label", {className: "day"}, box, el("span", {textContent: name}))];
-    });
-    const reset = el("button", {type: "button", className: "ghost", textContent: "Вернуть account.yaml",
-      disabled: h.source !== "site"});
-    reset.onclick = async () => { if (await change({account: a.id, hours: null}, "Рабочее время из account.yaml")) $("modal").close(); };
-    const body = el("div", {className: "modal-body"},
-      el("div", {className: "hours-row"}, el("label", {className: "field"}, el("span", {textContent: "С (МСК)"}), start),
-        el("label", {className: "field"}, el("span", {textContent: "До (МСК)"}), end)),
-      el("div", {className: "days"}, ...days.map(([, label]) => label)),
-      el("p", {className: "muted", textContent: "Вне этого времени аккаунт отвечает away. Время на сайте важнее account.yaml."}),
-      reset);
-    dialog(`Рабочее время «${a.title}»`, body, () => {
-      const endValue = end.value === "23:59" ? "24:00" : end.value;
-      const picked = days.map(([box], i) => (box.checked ? i : -1)).filter((i) => i >= 0);
-      return change({account: a.id, hours: {start: start.value, end: endValue, days: picked}}, "Рабочее время сохранено");
-    });
-  }
-
-  async function show() {
-    const m = location.hash.match(/^#accounts\/(\d+)/);
-    if (m) acc.current = m[1];
+  async function show(id) {
+    flush();
+    if (id) acc.current = id;
     try {
       acc.data = await call("/api/accounts");
-      draw();
-      if (acc.current) history.replaceState(null, "", `#accounts/${acc.current}`);
     } catch (e) {
       $("acc-panel").replaceChildren(el("p", {className: "error pad", textContent: e.message}));
+      return;
     }
+    if (!current()) acc.current = acc.data.accounts.length ? acc.data.accounts[0].id : null;
+    if (acc.current && acc.current !== id) {  // the address names the account shown
+      history.replaceState(null, "", `/autocash/web/accounts/${acc.current}`);
+      window.App.crumbs({page: "accounts", account: acc.current});
+    }
+    draw();
   }
 
-  window.Accounts = {show};
+  window.addEventListener("beforeunload", flush);
+  window.Accounts = {show, current: () => acc.current};
 })();

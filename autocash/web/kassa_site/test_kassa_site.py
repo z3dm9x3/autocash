@@ -180,12 +180,16 @@ async def test_accounts_closed_without_a_login(acc_client: Any) -> None:
     assert (await acc_client.get("/api/accounts")).status == 401
     assert (await acc_client.get("/accounts.js")).status == 401
     assert (await acc_client.post("/api/account", json={"common": "x"})).status == 401
+    assert 'action="/login"' in await (await acc_client.get("/autocash/web/accounts")).text()  # the login first
 
 
 async def test_the_accounts_and_their_parameters(acc_client: Any) -> None:
     await login(acc_client, PASSWORD)
     page = await (await acc_client.get("/")).text()
     assert "RUCASH" in page and "Accounts" in page and "/accounts.js" in page and 'data-tab="withdrawals"' in page
+    assert 'id="crumbs"' in page and 'id="search"' in page and 'action="/logout"' in page
+    for path in ("/autocash/web/rucash/withdrawals", "/autocash/web/accounts/8201927395"):
+        assert 'id="crumbs"' in await (await acc_client.get(path)).text()
     body = await (await acc_client.get("/api/accounts")).json()
     got = [(a["title"], a["username"], a["role"], a["away"]["on"], a["autosup"], a["outbox"]) for a in body["accounts"]]
     assert got == [("Дмитрий Rucash", None, "dev", True, True, True),
