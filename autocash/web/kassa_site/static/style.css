@@ -101,3 +101,19 @@ input { padding: 10px 12px; border-radius: 8px; border: 1px solid #2f3b4d; backg
 .odo .sgn { display: inline-block; }
 .odo .wheel.fast .strip { filter: blur(1.6px); }
 .balance-hold { color: #eab308; font-size: 13px; margin-top: 4px; }
+
+/* the counter of the day and the tab of the switches (D-WEB-3) */
+.counter { margin-top: 6px; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+.counter b { color: var(--text); }
+.switches { padding: 16px 20px; overflow-x: auto; }
+.switches table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--line);
+  border-radius: 12px; overflow: hidden; }
+.switches th, .switches td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); font-size: 14px; }
+.switches th { color: var(--muted); font-weight: 500; font-size: 13px; }
+.switches td.on { color: #4ade80; }
+.switches td.off { color: var(--dim); }
+.switches td.mono { font-family: ui-monospace, monospace; font-size: 13px; }
+.switches .toggle { padding: 5px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg);
+  color: var(--text); }
+.switches .toggle:disabled { opacity: .4; cursor: default; }
+.switches .hint { color: var(--dim); font-size: 13px; }

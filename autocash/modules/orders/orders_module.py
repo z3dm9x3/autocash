@@ -46,6 +46,9 @@ NAME = "orders"
 COMMAND = "dev"
 ORDERS_COMMAND = "orders"  # /orders banklist (D-ORDERS-13)
 STAT_COMMANDS = ["ors", "stat"]  # the statistics of a kassa (ORS, D-ORDERS-18): both names give the same card
+RQ_COMMAND = orders_requests.SWITCH  # /rq on | off | (state): the requests to players (D-ORDERS-29)
+RQ_ROLES = frozenset({"admin", "dev"})
+RQ_TITLE = "Реквесты игрокам"
 ORDERS_HELP = "Команды:\n/orders banklist — банки, которые указывали игроки в выводах (без алиасов)"
 MSK = ZoneInfo("Europe/Moscow")  # business time of the project
 
@@ -103,10 +106,10 @@ class OrdersModule(Module):
     name: ClassVar[str] = NAME
     migrations: ClassVar[Path | None] = Path(__file__).parent / "orders_migrations"
     subscriptions: ClassVar[list[str]] = [f"command.{COMMAND}", f"command.{ORDERS_COMMAND}",
-                                          *(f"command.{c}" for c in STAT_COMMANDS), orders_live.CARD,
-                                          orders_live.REQUISITE, "unknown"]
-    commands: ClassVar[list[str]] = [COMMAND, ORDERS_COMMAND, *STAT_COMMANDS]
-    commands_logs_chat: ClassVar[list[str]] = [COMMAND, ORDERS_COMMAND, *STAT_COMMANDS]
+                                          *(f"command.{c}" for c in STAT_COMMANDS), f"command.{RQ_COMMAND}",
+                                          orders_live.CARD, orders_live.REQUISITE, "unknown"]
+    commands: ClassVar[list[str]] = [COMMAND, ORDERS_COMMAND, *STAT_COMMANDS, RQ_COMMAND]
+    commands_logs_chat: ClassVar[list[str]] = [COMMAND, ORDERS_COMMAND, *STAT_COMMANDS, RQ_COMMAND]
     logs_chat_replies: ClassVar[bool] = True  # an answer to «обнаружен новый банк» (D-ORDERS-13)
     entities: ClassVar[list[EntityDecl]] = [EntityDecl("order", "orders_deposits, orders_withdrawals")]
     config_model: ClassVar[type[BaseModel] | None] = OrdersConfig
@@ -150,10 +153,12 @@ class OrdersModule(Module):
                                            "to_regclass('rm_v_users') IS NULL"):
             raise RuntimeError("orders needs the modules role_manager and players in `modules` of the configuration")
         self.svc.set_reaction_book(orders_reactions.ReactionBook(self.svc.db.pool))  # D-OBX-17
+        # /rq: a new large feature ships off (D-ORDERS-29, D-CORE-1)
+        await self.svc.switches.register(RQ_COMMAND, title=RQ_TITLE, default=False, module=orders_requests.MODULE)
 
     async def periodic(self) -> None:
         cfg = self.cfg()
-        if cfg.requests.enabled:
+        if cfg.requests.enabled and self.svc.switches.is_on(RQ_COMMAND):  # off: the watchdog sends nothing
             try:
                 await orders_requests.tick(self.svc, cfg.requests)
             except Exception as exc:  # the sweeps below go on
@@ -194,7 +199,8 @@ class OrdersModule(Module):
         return logs is not None and record.chat_id == logs and record.reply_to is not None
 
     def _request(self, record: MessageRecord) -> bool:
-        return self.services is not None and orders_requests.wants(record, self.cfg().requests)
+        return (self.services is not None and self.services.switches.is_on(RQ_COMMAND)
+                and orders_requests.wants(record, self.cfg().requests))
 
     async def handle(self, event: Event, ctx: Context) -> None:
         rec = event.record
@@ -203,7 +209,8 @@ class OrdersModule(Module):
                 if rec.origin == "external" and rec.event == "new":
                     await orders_banks.answer(self.svc, rec, self.cfg())
             elif self._request(rec):
-                await orders_requests.capture(self.svc, rec, ctx, self.cfg().requests)
+                cfg = self.cfg()
+                await orders_requests.capture(self.svc, rec, ctx, cfg.requests, set(cfg.bots))
             return
         if event.msg_type == orders_live.CARD:
             f = await orders_live.take_card(self.svc, rec, set(self.cfg().bots))
@@ -213,6 +220,10 @@ class OrdersModule(Module):
         if event.msg_type == orders_live.REQUISITE:
             cfg = self.cfg()
             await orders_live.take_requisite(self.svc, rec, set(cfg.bots), tuple(cfg.integration_heads))
+            return
+        if event.msg_type == f"command.{RQ_COMMAND}":
+            if rec.origin != "system" and rec.source == "live":
+                await self._rq(rec, ctx)
             return
         known = (f"command.{COMMAND}", f"command.{ORDERS_COMMAND}", *(f"command.{c}" for c in STAT_COMMANDS))
         if event.msg_type not in known or rec.origin == "system":
@@ -259,6 +270,24 @@ class OrdersModule(Module):
                 chat_id=rec.chat_id, text="", rule=f"command.{COMMAND}.delete", kind="command_reply",
                 action="delete", target_msg_id=rec.msg_id, not_before_s=cfg.delete_after_s,
                 prefer_account=rec.account_id))
+
+    async def _rq(self, rec: MessageRecord, ctx: Context) -> None:
+        """/rq on | off | (state): the switch of the requests to players, admin and dev (D-ORDERS-29)."""
+        rt = self.svc.runtime()
+        if rt.directory.user_role(rec.sender_id) not in RQ_ROLES:
+            deny(self.svc.notify, rt, rec.sender_id, rec.chat_id, RQ_COMMAND)  # the chat gets nothing (D-RM-8)
+            ctx.finish(Status.CANCELLED, Reason.ACCESS_DENIED)
+            return
+        args = [str(a).lower() for a in rec.fields.get("args") or []]
+        word = args[0] if args else ""
+        if word in ("on", "off"):
+            changed = await self.svc.switches.set(RQ_COMMAND, word == "on", rec.sender_id)  # the card: the registry's
+            text = rq_state(self.svc, "" if changed else "уже ")
+        elif word == "":
+            text = rq_state(self.svc)
+        else:
+            text = RQ_HELP
+        ctx.reply(text, rule=f"command.{RQ_COMMAND}", kind="command_reply")
 
     async def _stat_prepare(self, rec: MessageRecord, args: list[str], cfg: OrdersConfig) -> None:
         """«Подготавливаю отчёт по КАССА...» goes out at once, before the card is counted (ORS, D-ORDERS-18)."""
@@ -331,6 +360,17 @@ def _period(found: Found) -> str:
     if found.first is None:
         return ""
     return f"\nс {_when(found.first)} по {_when(found.last)} (МСК)"
+
+
+RQ_HELP = ("/rq on — включить реквесты игрокам (только заявки, появившиеся после включения)\n"
+           "/rq off — выключить\n/rq — состояние")
+
+
+def rq_state(svc: Services, already: str = "") -> str:
+    """«Реквесты игрокам: включены с 21.12.2026 14:05 МСК» (or «выключены …»)."""
+    on, since = svc.switches.is_on(RQ_COMMAND), svc.switches.since(RQ_COMMAND)
+    when = f" с {since.astimezone(MSK):%d.%m.%Y %H:%M} МСК" if since is not None else ""
+    return f"{RQ_TITLE}: {already}{'включены' if on else 'выключены'}{when}"
 
 
 def _requests(requests: list[list[Any]] | None, n: int) -> list[str]:

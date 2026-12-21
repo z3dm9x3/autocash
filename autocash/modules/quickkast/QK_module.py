@@ -53,6 +53,7 @@ log = logging.getLogger(__name__)
 PREFIX = "QK"
 NAME = "quickkast"
 SWITCH_ROLE = "tech"  # /qk works only in a group with this role (as /as, D-QK-5)
+SWITCH = "qk"  # its global switch in the registry of the core (D-CORE-1); default on, as before
 COMMAND = re.compile(r"/qk(?:@\w+)?\s*(\S*)\s*(.*)", re.S | re.I)  # op, the rest (its newlines kept)
 WORD = re.compile(r"(\S+)\s*(.*)", re.S)
 FAILURE_WINDOW_S = 600.0  # failures go to logs at most once in this window
@@ -103,9 +104,16 @@ class QuickKastModule(Module):
     async def start(self) -> None:
         self.catalog = shared(self.svc.db.pool)  # one catalog with QuickCast2 (D-QK2-3)
         await self.catalog.load(self.svc.db.pool)
+        # The state of before the registry (qk_settings.enabled) is taken once, when the row is new (D-CORE-1).
+        await self.svc.switches.register(SWITCH, title="QuickKast", default=True, initial=self.catalog.enabled,
+                                         module=PREFIX)
         count = sum(len(v) for v in self.catalog.templates.values())
-        log.info("QK: QuickKast is %s, profile %s, %d templates", "on" if self.catalog.enabled else "off",
+        log.info("QK: QuickKast is %s, profile %s, %d templates", "on" if self.on() else "off",
                  self.catalog.active, count)
+
+    def on(self) -> bool:
+        """/qk on | off: the registry of the core, a read of memory (D-CORE-1)."""
+        return self.services is not None and self.services.switches.is_on(SWITCH)
 
     # ---- the express hook (Gateway, before the buffer; memory only) ---------------------------------
     def express(self, event: RawEvent, origin: str, received: float) -> None:
@@ -125,7 +133,7 @@ class QuickKastModule(Module):
         if lowered in RESERVED_TRIGGERS:
             toggle: bool | None = lowered == "v"
         else:
-            if not cat.enabled or not cat.chat_enabled(event.account_id, event.chat_id):
+            if not self.on() or not cat.chat_enabled(event.account_id, event.chat_id):
                 return
             resolved = cat.resolve(text)
             if resolved is None:
@@ -250,14 +258,12 @@ class QuickKastModule(Module):
     async def _command(self, text: str, user: int | None, chat: int, reply_to: int | None) -> str:
         match = COMMAND.fullmatch(text.strip())
         op, tail = (match.group(1).lower(), match.group(2).strip()) if match else ("", "")
-        cat, pool = self.catalog, self.svc.db.pool
+        cat = self.catalog
         if not op or op in ("help", "?"):
             return HELP
         if op in ("on", "off") and not tail:
-            await cat.set_enabled(pool, op == "on", user)
-            self.svc.notify(as_card(f"{PREFIX}: QuickKast {'включён' if op == 'on' else 'выключен'}; автор {user}",
-                                    logcard.SUCCESS))
-            return f"QuickKast: {'ON' if cat.enabled else 'OFF'}. Профиль: {cat.active}."
+            await self.svc.switches.set(SWITCH, op == "on", user)  # the card of logs is the registry's
+            return f"QuickKast: {'ON' if self.on() else 'OFF'}. Профиль: {cat.active}."
         if op == "add":
             return await self._add(tail, user, chat, reply_to)
         if op == "delete":
@@ -333,7 +339,7 @@ class QuickKastModule(Module):
         cat = self.catalog
         rows = cat.listing(profile)
         active = " (активный)" if profile.casefold() == cat.active.casefold() else ""
-        head = f"QuickKast: {'ON' if cat.enabled else 'OFF'}\nПрофиль: {profile}{active}"
+        head = f"QuickKast: {'ON' if self.on() else 'OFF'}\nПрофиль: {profile}{active}"
         if not rows:
             return f"{head}\nСписок пуст."
         return "\n\n".join([head, *(f"{t}-{v} — {text}" for t, v, text in rows)])

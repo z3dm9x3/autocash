@@ -1,13 +1,16 @@
 """FC - Focus: tags of pool accounts in groups -> a notice and a board in the group with the role focus (FC_readme.md).
 
-  * a tag (D-FC-1): any group message that tags an account of the pool (@username or a mention by name) is a
-    request. Every account of the pool sees it; the request is one (a unique key in PostgreSQL), so is its notice
-    (a dedup key of the Outbox task);
+  * a tag (D-FC-1): a message of a group with the role dop, ww, polygon or sup (`groups`, D-FC-10) that a human
+    (not a bot, not an account of the pool) wrote and that tags an account of the pool (@username or a mention by
+    name) is a request. Every account of the pool sees it; the request is one (a unique key in PostgreSQL), so is
+    its notice (a dedup key of the Outbox task);
   * the notice «Нужна помощь <роли> в <группа>!» goes to the group focus at once; the group name links to the tag;
   * a reaction on the tagged message answers the request (D-FC-2): Telegram's own updates of reactions, seen by
-    any account of the pool - no polling. The notice is deleted, the board is edited;
+    any account of the pool - no polling. A reply of a human (not the author) to the tagged message answers it the
+    same way; a tagged message deleted closes its request ✅ (the hook `delete_path`); a request not answered by the
+    end of its shift is missed 💀 (D-FC-10). The notice is deleted, the board is edited;
   * the counted time (D-FC-5) runs 11:05-23:55 MSK only; the mark is by counted minutes, a reaction outside the
-    window is 🔵 «<1 мин»; /fc close [N] closes requests by hand (🤖). 🔵 and 🤖 are not in the median;
+    window is 🔵 «<1 мин»; /fc close [N] closes requests by hand (🤖). 🔵 🤖 💀 (missed) ✅ are not in the median;
   * the board (D-FC-6): at the start of the shift (11:00 MSK) and every 4 hours a new one with every request of the
     shift; the one before is deleted once the new one is delivered; the last one of a shift stays. It is edited when
     a request comes or is closed. Every board is pinned when it is created, a resent one is pinned again (D-FC-3,
@@ -58,6 +61,8 @@ _CLOSE = re.compile(r"^\s*/fc(?:@\w+)?\s+close(?:\s+#?(\d+))?\s*$", re.IGNORECAS
 
 class FCConfig(BaseModel):
     timezone: str = "Europe/Moscow"
+    # The group roles whose tags (and replies) count (customer, 2026-12-21, D-FC-10).
+    groups: list[str] = ["dop", "ww", "polygon", "sup"]
     shift: str = "11:00-23:00"  # the shift of the group focus: the boards (customer, 2026-11-27)
     counted: str = "11:05-23:55"  # the counted time of a reaction (customer, 2026-11-27)
     board_every_h: float = 4.0
@@ -91,6 +96,7 @@ class FocusModule(Module):
     periodic_s: ClassVar[float | None] = PERIODIC_S
     express_path: ClassVar[bool] = True  # every live group message, before the buffer: tags (D-FC-1)
     reaction_path: ClassVar[bool] = True  # reactions of group messages (D-FC-2)
+    delete_path: ClassVar[bool] = True  # deletions of messages of any group: a deleted tag closes ✅ (D-FC-10)
 
     def __init__(self) -> None:
         self._cfg: tuple[str, FCConfig] | None = None
@@ -136,27 +142,42 @@ class FocusModule(Module):
         assert self.svc.outbox is not None
         return await self.svc.outbox(draft, NAME)
 
-    # ---- tags (D-FC-1) ------------------------------------------------------------------------------------------
+    # ---- tags (D-FC-1), replies (D-FC-10) -------------------------------------------------------------------------
     def express(self, event: RawEvent, origin: str, received: float) -> None:
         chat = event.chat_id
-        if chat is None or chat >= 0 or event.date is None or origin == "system" or event.forwarded:
+        if chat is None or chat >= 0 or event.date is None:
             return
         rt = self.svc.runtime()
         service = rt.config.service_chats
-        if chat in (service.logs, service.debug) or rt.group_role(chat) == ROLE or chat in self._muted:
+        if chat in (service.logs, service.debug) or rt.group_role(chat) == ROLE:
+            return
+        if rt.group_role(chat) not in self.cfg().groups or not self._human(event, origin, rt):
+            return  # only groups dop / ww / polygon / sup, only a human (D-FC-10)
+        if event.reply_to is not None:  # a reply answers the request of the replied message as a reaction does
+            self._spawn(self._answer(event, received, kind="reply"))
+        if chat in self._muted:
             return
         usernames = self.svc.usernames()
         pool = set(self.svc.chats().get(chat, ([], None))[0]) | set(usernames)
-        if event.sender_id is None or event.sender_id in pool:
-            return  # an anonymous admin, a channel, or the pool itself: no request
-        if event.sender_bot or event.sender_id in rt.config.defaults.senders:
-            return  # a bot (the kassa bot: its order card names the @username of the one who made it, D-FC-9)
         text = event.plain if event.plain is not None else event.text
         extra, removed = self._extra, self._removed
         found = T.tagged(text, event.entities, pool, usernames, removed)
         names = T.tagged_names(text, event.entities, extra) if extra else []
         if found or names:
             self._spawn(self._request(event, found, received, names))
+
+    def _human(self, event: RawEvent, origin: str, rt: Any) -> bool:
+        """A message a human wrote himself (D-FC-10): not Autocash, not forwarded, not anonymous, not a channel, not an
+        account of the pool (any of them, a member of this chat or not), not a bot - Telegram's flag, or the mark of
+        Role Manager (the flag is missing in "min" updates), or a sender of `defaults.senders` (the kassa bot: its
+        order card names the @username of the one who made it, D-FC-9)."""
+        sender = event.sender_id
+        if origin == "system" or event.forwarded or event.anonymous or sender is None or sender <= 0:
+            return False
+        members = self.svc.chats().get(event.chat_id, ([], None))[0] if event.chat_id is not None else []
+        if sender in self.svc.accounts() or sender in self.svc.usernames() or sender in members:
+            return False
+        return not (event.sender_bot or sender in rt.directory.bots or sender in rt.config.defaults.senders)
 
     async def _request(self, ev: RawEvent, tagged: list[int], received: float, names: list[str] | None = None) -> None:
         assert ev.chat_id is not None and ev.date is not None
@@ -215,26 +236,66 @@ class FocusModule(Module):
             return
         self._spawn(self._answer(event, received))
 
-    async def _answer(self, ev: RawEvent, received: float, polled: bool = False) -> None:
+    async def _answer(self, ev: RawEvent, received: float, polled: bool = False, kind: str = "reaction") -> None:
+        """A reaction on the tagged message (kind "reaction") or a reply to it (kind "reply": `ev` is the reply, the
+        request is that of `ev.reply_to`, the author's own reply does not count) closes the request (D-FC-2,
+        D-FC-10)."""
         cfg, zone = self.cfg(), self._zone()
         at = datetime.fromtimestamp(received, UTC)
         key = "0" if ev.chat_kind in ("supergroup", "channel") else str(ev.account_id)
+        reply = kind == "reply"
+        msg_id = ev.reply_to if reply else ev.msg_id
+        if msg_id is None:
+            return
         row = await self.svc.db.pool.fetchrow(
             "SELECT id, requested_at FROM fc_requests WHERE chat_id = $1 AND (msg_ids ->> $2)::bigint = $3 "
-            "AND closed_at IS NULL", ev.chat_id, key, ev.msg_id)
+            "AND closed_at IS NULL AND ($4::bigint IS NULL OR author_id IS DISTINCT FROM $4)",
+            ev.chat_id, key, msg_id, ev.sender_id if reply else None)
         if row is None:
             return
         window = T.Window.parse(cfg.counted)
         seconds = T.counted_s(row["requested_at"], at, window, zone)
         mark = T.mark_of(seconds, at, window, zone)
         done = await self.svc.db.pool.fetchval(
-            "UPDATE fc_requests SET answered_at = $2, answered_by = $3, closed_at = $2, closed_kind = 'reaction', "
+            "UPDATE fc_requests SET answered_at = $2, answered_by = $3, closed_at = $2, closed_kind = $6, "
             "wait_s = $4, mark = $5 WHERE id = $1 AND closed_at IS NULL RETURNING id",
-            row["id"], at, ev.account_id, seconds, mark)
+            row["id"], at, ev.account_id, seconds, mark, kind)
         if done:
-            log.info("FC: request #%s answered by a reaction in %s s (%s)", row["id"], seconds, mark)
-            await self._journal(row["id"], None, "answered", f"{seconds} s, {mark}, seen by {ev.account_id}"
-                                + (" (poll)" if polled else ""))
+            log.info("FC: request #%s answered by a %s in %s s (%s)", row["id"], kind, seconds, mark)
+            await self._journal(row["id"], None, "answered", f"{kind}, {seconds} s, {mark}, seen by {ev.account_id}"
+                                + (" (poll)" if polled else "")
+                                + (f", reply {ev.msg_id} by {ev.sender_id}" if reply else ""))
+            self._spawn(self._tick())
+
+    # ---- deleted tags (D-FC-10) ---------------------------------------------------------------------------------
+    def deleted(self, event: RawEvent, received: float) -> None:
+        if event.chat_id is not None and event.chat_id >= 0:
+            return
+        self._spawn(self._deleted(event.chat_id, event.account_id, event.msg_id))
+
+    async def _deleted(self, chat: int | None, account: int, msg_id: int, how: str = "update") -> None:
+        """The tagged message is deleted: its open request is closed ✅, out of the median. A supergroup gives its
+        chat (one id for all); a basic group does not: the request whose number at that account is this one."""
+        try:
+            if chat is not None:
+                ids = await self.svc.db.pool.fetch(
+                    "UPDATE fc_requests SET closed_at = now(), closed_kind = 'deleted', mark = 'deleted', "
+                    "wait_s = NULL "
+                    "WHERE chat_id = $1 AND (msg_ids ->> '0')::bigint = $2 AND closed_at IS NULL RETURNING id",
+                    chat, msg_id)
+            else:
+                ids = await self.svc.db.pool.fetch(
+                    "UPDATE fc_requests SET closed_at = now(), closed_kind = 'deleted', mark = 'deleted', "
+                    "wait_s = NULL "
+                    "WHERE chat_id > -1000000000000 AND (msg_ids ->> $1)::bigint = $2 AND closed_at IS NULL "
+                    "RETURNING id", str(account), msg_id)
+        except Exception:
+            log.exception("FC: the deletion of message %s in %s is not applied", msg_id, chat)
+            return
+        for row in ids:
+            log.info("FC: request #%s closed - the tagged message is deleted (%s)", row["id"], how)
+            await self._journal(row["id"], None, "deleted", f"message {msg_id} deleted ({how}, account {account})")
+        if ids:
             self._spawn(self._tick())
 
     # ---- /fc close ----------------------------------------------------------------------------------------------
@@ -399,6 +460,8 @@ class FocusModule(Module):
             members = self.svc.chats()
             active = self.svc.accounts()
             jobs: dict[tuple[int, int], set[int]] = {}  # (account, chat) -> message ids of that account
+            # Supergroup messages the reading account itself saw: missing from a successful read means deleted.
+            sure: set[tuple[int, int, int]] = set()
             for r in rows:
                 ids = json.loads(r["msg_ids"]) if isinstance(r["msg_ids"], str) else r["msg_ids"]
                 chat = int(r["chat_id"])
@@ -410,18 +473,26 @@ class FocusModule(Module):
                         acc = int(key) if int(key) in in_chat else None
                     if acc is not None:
                         jobs.setdefault((acc, chat), set()).add(int(msg))
+                        if key == "0" and acc in r["seen_by"]:
+                            sure.add((acc, chat, int(msg)))
             if self._poll_from >= len(jobs):
                 self._poll_from = 0
             for (acc, chat), ids_set in list(jobs.items())[self._poll_from:self._poll_from + cfg.poll_chats]:
+                asked = sorted(ids_set)[:100]
                 try:
-                    events = await read(acc, chat, sorted(ids_set)[:100])
+                    events = await read(acc, chat, asked)
                 except Exception as exc:
-                    log.warning("FC: re-read of %s in %s by %s failed: %s", sorted(ids_set), chat, acc, exc)
-                    continue
+                    log.warning("FC: re-read of %s in %s by %s failed: %s", asked, chat, acc, exc)
+                    continue  # a failed read says nothing about deletions
                 received = datetime.now(UTC).timestamp()
                 for ev in events:
                     if ev.reactions and ev.chat_id is not None and ev.chat_id < 0:
                         await self._answer(ev, received, polled=True)
+                # D-FC-10: a successful read skips missing messages (Telethon: None / MessageEmpty) - deleted.
+                got = {ev.msg_id for ev in events}
+                for msg in asked:
+                    if msg not in got and (acc, chat, msg) in sure:
+                        await self._deleted(chat, acc, msg, how="poll")
             self._poll_from += cfg.poll_chats
         except Exception:
             log.exception("FC: the poll of reactions failed")
@@ -433,10 +504,22 @@ class FocusModule(Module):
             return
         async with self._lock:
             try:
+                await self._missed()
                 await self._notices()
                 await self._boards()
             except Exception:
                 log.exception("FC: the periodic work failed")
+
+    async def _missed(self) -> None:
+        """Open requests of a shift that is over (its counted window has ended) are missed 💀 (D-FC-10)."""
+        cfg = self.cfg()
+        last = T.last_over(datetime.now(UTC), T.Window.parse(cfg.counted), self._zone())
+        rows = await self.svc.db.pool.fetch(
+            "UPDATE fc_requests SET closed_at = now(), closed_kind = 'missed', mark = 'missed', wait_s = NULL "
+            "WHERE closed_at IS NULL AND shift_date <= $1 RETURNING id, shift_date", last)
+        for row in rows:
+            log.info("FC: request #%s missed - the shift %s is over", row["id"], row["shift_date"])
+            await self._journal(row["id"], None, "missed", f"no answer by the end of the shift {row['shift_date']}")
 
     async def _notices(self) -> None:
         pool = self.svc.db.pool

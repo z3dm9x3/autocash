@@ -11,7 +11,7 @@ import json
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, ClassVar
@@ -21,6 +21,7 @@ from pydantic import BaseModel
 from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.core.record import MessageRecord
 from autocash.core.storage.pg import Database
+from autocash.core.switches import Switches
 from autocash.core.telegram.api import RawEvent
 
 
@@ -198,6 +199,8 @@ class Services:
     # The reaction book of the Outbox (D-OBX-17): a module that knows the reactions on its messages (orders) sets it;
     # an object with `of(chat, msg)` and `done(chat, msg, account, own, counts)` (autocash.core.outbox.OBX_outbox).
     set_reaction_book: Callable[[Any], None] = lambda book: None
+    # The switch registry (D-CORE-1): every global `/<name> on|off` - `register` at start, `is_on`, `since`, `set`.
+    switches: Switches = field(default_factory=Switches)
 
 
 TraceResolver = Callable[[str], Awaitable[list[str]]]
@@ -239,6 +242,9 @@ class Module(ABC):
     # `reaction()` sees every change of the reactions of a group message, in the Gateway (D-FC-2). The update is
     # never stored; Telegram sends it to some accounts and not to others, so every account of the pool counts.
     reaction_path: ClassVar[bool] = False
+    # `deleted()` sees every deletion of a message ("delete" event) of any group, whatever its policy, in the Gateway
+    # (D-FC-10); the Gateway still stores the delete record as before. A basic group gives no chat (chat_id None).
+    delete_path: ClassVar[bool] = False
     # `callback()` sees every press of a button under a message of a bot account of the pool, in the Gateway (D-BOT-2).
     callback_path: ClassVar[bool] = False
     services: Services | None = None
@@ -266,6 +272,9 @@ class Module(ABC):
 
     def reaction(self, event: RawEvent, received: float) -> None:  # noqa: B027
         """The reaction hook (reaction_path): synchronous, must not block; starts its own task to act."""
+
+    def deleted(self, event: RawEvent, received: float) -> None:  # noqa: B027
+        """The delete hook (delete_path): synchronous, must not block; starts its own task to act."""
 
     def callback(self, event: RawEvent, received: float) -> None:  # noqa: B027
         """The callback hook (callback_path): synchronous, must not block; starts its own task to act."""

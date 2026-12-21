@@ -128,13 +128,72 @@ $("rec").onclick = () => {
 };
 
 // ---- the tabs --------------------------------------------------------------------------------------------
+function showTab() {
+  const sw = state.tab === "switches";
+  $("board").hidden = sw;
+  document.querySelector(".balance").hidden = sw;
+  $("switches").hidden = !sw;
+  document.querySelector(".period").hidden = sw;
+}
+
 for (const tab of document.querySelectorAll(".tab")) {
   tab.onclick = () => {
     state.tab = tab.dataset.tab;
     for (const t of document.querySelectorAll(".tab")) t.classList.toggle("active", t === tab);
     document.querySelectorAll(".card").forEach((c) => c.remove());
+    showTab();
     refresh();
   };
+}
+
+// ---- the switches (the registry of Autocash, D-WEB-3) -----------------------------------------------------
+function who(by) {
+  if (!by) return "—";
+  return by.startsWith("site:") ? `сайт (${by.slice(5)})` : by;
+}
+
+function drawSwitches(rows) {
+  const body = $("switches-rows");
+  body.replaceChildren(...rows.map((r) => {
+    const tr = document.createElement("tr");
+    const cell = (text, cls) => Object.assign(document.createElement("td"), {textContent: text, className: cls || ""});
+    const state_ = cell(r.on ? "включено" : "выключено", r.on ? "on" : "off");
+    const act = document.createElement("td");
+    const b = Object.assign(document.createElement("button"), {type: "button", className: "toggle",
+      textContent: r.on ? "Выключить" : "Включить"});
+    if (!r.site) { b.disabled = true; b.title = "С сайта не меняется"; }
+    b.onclick = () => toggle(r, b);
+    act.append(b);
+    tr.append(cell(r.title), cell(`${r.command} on|off`, "mono"), state_, cell(r.since, "mono"), cell(who(r.by)), act);
+    return tr;
+  }));
+}
+
+async function toggle(row, button) {
+  button.disabled = true;
+  try {
+    const res = await fetch("/api/switch", {method: "POST", credentials: "same-origin",
+      headers: {"Content-Type": "application/json"}, body: JSON.stringify({name: row.name, on: !row.on})});
+    if (res.status === 401) { location.reload(); return; }
+    const data = await res.json();
+    if (!res.ok) { $("error").textContent = data.error || "Ошибка"; $("error").hidden = false; }
+  } catch (e) {
+    $("error").textContent = "Нет связи с сервером";
+    $("error").hidden = false;
+  }
+  state.busy = false;
+  refresh();
+}
+
+// ---- the counter of the day (D-WEB-3) ----------------------------------------------------------------------
+function showCounter(c) {
+  const el = $("counter");
+  el.hidden = !c;
+  if (!c) return;
+  const n = (x) => Number(x).toLocaleString("ru-RU");
+  const b = (x) => Object.assign(document.createElement("b"), {textContent: n(x)});
+  el.replaceChildren("Сегодня: депозитов ", b(c.deposits), ` (успешных ${n(c.success)} · отклонённых ${n(c.rejected)}` +
+    ` · в работе ${n(c.in_work)})  ·  выводов `, b(c.withdrawals));
 }
 
 // ---- the cards -------------------------------------------------------------------------------------------
@@ -232,6 +291,16 @@ async function refresh() {
   if (state.busy) return;
   state.busy = true;
   try {
+    if (state.tab === "switches") {
+      const res = await fetch("/api/switches", {credentials: "same-origin", cache: "no-store"});
+      if (res.status === 401) { location.reload(); return; }
+      const data = await res.json();
+      if (!res.ok) { $("error").textContent = data.error || "Ошибка"; $("error").hidden = false; return; }
+      $("error").hidden = true;
+      drawSwitches(data.rows);
+      $("updated").textContent = data.updated;
+      return;
+    }
     const q = new URLSearchParams({tab: state.tab});
     if (state.from) { q.set("from", iso(state.from)); q.set("to", iso(state.to)); }
     const res = await fetch(`/api/board?${q}`, {credentials: "same-origin", cache: "no-store"});
@@ -239,6 +308,7 @@ async function refresh() {
     const data = await res.json();
     if (!res.ok) { $("error").textContent = data.error || "Ошибка"; $("error").hidden = false; return; }
     $("error").hidden = true;
+    showCounter(data.counter);
     if (!state.from) {  // the first answer: the day of the server (MSK)
       state.from = state.to = new Date(`${data.today}T00:00`);
       showPeriod();

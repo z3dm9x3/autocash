@@ -2,6 +2,7 @@
 
   * aiohttp, listens on 127.0.0.1 only; published by `tailscale funnel --bg 8080` (customer, 2026-12-15);
   * PostgreSQL of Autocash read only (`default_transaction_read_only`), through the contract of orders (D-ARCH-4);
+    the one write - a switch of the registry of the core (the tab «Переключатели», D-WEB-3, D-CORE-1);
   * the login: auth.py (5 wrong attempts from one address -> a ban of 3 minutes).
 
 Run: the command /web on of Autocash (module web_site); by hand, from the project root:
@@ -157,9 +158,51 @@ async def board(request: web.Request) -> web.Response:
     except (asyncpg.PostgresError, OSError) as exc:
         log.warning("board: %s", type(exc).__name__)
         return web.json_response({"error": "База недоступна, повторю позже"}, status=503)
+    try:
+        body["counter"] = await data.counter()  # the orders of the current MSK day (D-WEB-3)
+    except (asyncpg.PostgresError, OSError) as exc:
+        log.warning("counter: %s", type(exc).__name__)
+        body["counter"] = None
     body["updated"] = datetime.now(MSK).strftime("%H:%M:%S")
     body["from"], body["to"], body["today"] = start.isoformat(), end.isoformat(), today.isoformat()
     return web.json_response(body)
+
+
+async def switches(request: web.Request) -> web.Response:
+    """The tab «Переключатели»: every switch of the registry (D-WEB-3)."""
+    if not signed_in(request):
+        return web.json_response({"error": "login"}, status=401)
+    try:
+        rows = await request.app[DATA].switches()
+    except (asyncpg.PostgresError, OSError) as exc:
+        log.warning("switches: %s", type(exc).__name__)
+        return web.json_response({"error": "База недоступна, повторю позже"}, status=503)
+    return web.json_response({"rows": rows, "updated": datetime.now(MSK).strftime("%H:%M:%S")})
+
+
+async def switch(request: web.Request) -> web.Response:
+    """A toggle: {"name": ..., "on": true|false} as JSON (a cross-site form cannot send it; the cookie is Strict).
+    The registry refuses a switch the site may not change (/web: it would cut the site itself)."""
+    if not signed_in(request):
+        return web.json_response({"error": "login"}, status=401)
+    if request.content_type != "application/json":
+        return web.json_response({"error": "JSON"}, status=415)
+    try:
+        body = await request.json()
+        name, on = str(body["name"])[:64], body["on"]
+    except (ValueError, KeyError, TypeError):
+        return web.json_response({"error": "name и on"}, status=400)
+    if not isinstance(on, bool):
+        return web.json_response({"error": "on — true или false"}, status=400)
+    try:
+        done = await request.app[DATA].set_switch(name, on, request.app[GUARD].login)
+    except (asyncpg.PostgresError, OSError) as exc:
+        log.warning("switch: %s", type(exc).__name__)
+        return web.json_response({"error": "База недоступна, повторю позже"}, status=503)
+    if not done:
+        return web.json_response({"error": "Этот переключатель с сайта не меняется"}, status=409)
+    log.info("switch %s -> %s from the site", name, "on" if on else "off")
+    return web.json_response({"ok": True})
 
 
 def make_app(guard: Guard, data: Any) -> web.Application:
@@ -174,6 +217,8 @@ def make_app(guard: Guard, data: Any) -> web.Application:
     app.router.add_post("/login", login)
     app.router.add_post("/logout", logout)
     app.router.add_get("/api/board", board)
+    app.router.add_get("/api/switches", switches)
+    app.router.add_post("/api/switch", switch)
     return app
 
 

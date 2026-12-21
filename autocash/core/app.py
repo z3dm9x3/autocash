@@ -42,6 +42,7 @@ from autocash.core.queue.manager import QueueManager
 from autocash.core.sorter.sorter import Sorter
 from autocash.core.storage.pg import Database, is_connection_error
 from autocash.core.storage.writer import BatchWriter
+from autocash.core.switches import Switches
 from autocash.core.telegram.api import RawEvent, TelegramClient, TelegramError
 from autocash.core.trace.monitor import TraceMonitor
 from autocash.core.uploader.uploader import Uploader
@@ -119,6 +120,7 @@ class App:
         self.poller = Poller(self.store, self.pool, self.scheduler)
         self.outbox = Outbox(self.store, self.db, self.writer, self.own, self.pool, self.scheduler)
         self.alerts = Alerts(self.store, self.db, self.writer, self.outbox)
+        self.switches = Switches(self.db, self.alerts.logs)  # every global /<name> on|off (D-CORE-1)
         # The internal error journal and the daily report 00:00 (TZ-00, D-ERR-1).
         self.errors = ErrorJournal(self.db, self.writer, Path(sqlite_path).parent / PENDING_FILE)
         self.outbox.on_error = self.errors.record  # internal errors of the Outbox (TZ-09)
@@ -229,6 +231,8 @@ class App:
         await self.db.wait_available()
         await self.db.migrate(*module_migrations(self.modules))
         await self._flush_errors()
+        await self.switches.refresh()  # the registry before the modules register their switches (D-CORE-1)
+        self._tasks.append(asyncio.create_task(self.switches.run(), name="switches"))
         for module in self.modules:
             await module.start()  # e.g. Role Manager loads the directory before any event is handled
         self.protocols.start()
@@ -316,9 +320,11 @@ class App:
                              accounts=self._active_accounts, usernames=self._usernames,
                              read_messages=self._read_messages,
                              set_reaction_book=lambda book: setattr(self.outbox, "reaction_book", book),
-                                  error=partial(self._module_error, module.name)))
+                             error=partial(self._module_error, module.name), switches=self.switches))
         if module.reaction_path:
             self.gateway.reaction_hooks.append(module.reaction)
+        if module.delete_path:
+            self.gateway.delete_hooks.append(module.deleted)
         if module.callback_path:
             self.gateway.callback_hooks.append(module.callback)
         if module.express_path:

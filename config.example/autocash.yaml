@@ -107,6 +107,8 @@ queue:
 # Modules are listed explicitly. `demo` counts messages and answers /ping: testing only.
 # `deposits` needs the kassa template rules (types deposit.*, method.*): the
 # template must be written from recorded kassa messages (tests/fixtures/messages/README.md).
+# Global switches `/<name> on|off` (/rq, /qk, /qk2, /web) are not in this file: their state is the table `switches`
+# of the registry of the core (D-CORE-1), shown and changed on the kassa site too. A new large feature ships off.
 modules:
   web_site: {}                         # WEB: /web on | off - the site of the kassas (web_site/WEB_readme.md)
   role_manager: {}                     # the first module: users, groups, roles, rights (RM_readme.md)
@@ -125,7 +127,7 @@ modules:
   orders:                              # deposits and withdrawals from Telegram only; /dev in logs
     config:                            # (orders_readme.md); needs role_manager and players
       delete_after_s: 300              # /dev: the command and its reply are deleted after this
-      # requests:                      # requests to players (D-ORDERS-28); the defaults are in the code
+      # requests:                      # requests to players (D-ORDERS-28); /rq on|off, off by default (D-ORDERS-29)
       #   aliases: {video: [видео, видос, видеозапись], split_receipt: [разделение чека, разделить чек]}
       #   templates: {video: реквест видео}
       #   wait_s: 300                  # a channel delivers in this time, else the next one

@@ -1,6 +1,6 @@
 """AS 1.0: the case HOW2DOP «как пополнить» (D-AS-33) - the instruction at once, no search of an order, then the
-extra question: «нет, спасибо» closes; «не получается» / «да» - «Сейчас помогу разобраться», the operator, the line
-in the group kpi. Fake Telegram, real PostgreSQL."""
+extra question: «нет, спасибо» closes; «не получается» / «да» - «Сейчас помогу разобраться», the operator, the ❗ card
+in `logs`; the line in the group focus only when `kpi_roles` names it (D-FC-10). Fake Telegram, real PostgreSQL."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from autocash.modules.autosup_1_0.AS_module import Autosup10Module
 from autocash.modules.orders.orders_module import OrdersModule
 from autocash.modules.players.players_module import PlayersModule
 from autocash.modules.role_manager.RM_module import RoleManagerModule
-from tests.conftest import ACCOUNT, AppFactory
+from tests.conftest import ACCOUNT, LOGS, AppFactory
 from tests.fake_telegram.server import FakeTelegram
 from tests.helpers import started, wait_for
 
@@ -38,13 +38,16 @@ def cfg(config: dict[str, Any]) -> dict[str, Any]:
 
 
 async def as1_app(app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any], *,
-                  kpi: bool = False) -> tuple[App, Autosup10Module]:
+                  kpi: bool = False, focus: bool = False) -> tuple[App, Autosup10Module]:
+    """kpi: the group KPI has the role focus and `kpi_roles: ["focus"]`; focus: the role alone (the default config)."""
     fake.add_chat(PLAYER, "private", f"user {PLAYER}", members=(ACCOUNT,))
     fake.add_chat(KPI, "supergroup", "KPI", members=(ACCOUNT,))
+    if kpi:
+        cfg["modules"]["autosup_1_0"]["config"]["kpi_roles"] = ["focus"]
     mod = Autosup10Module()
     app = await started(app_factory(cfg=cfg, modules=[RoleManagerModule({PLAYER: "user", DEV: "dev"}),
                                                       PlayersModule(), OrdersModule(), mod]))
-    if kpi:
+    if kpi or focus:
         fake.post(KPI, DEV, f"/grole {str(KPI)[4:]} focus")
         await wait_for(lambda: app.store.current.group_role(KPI) == "focus", timeout=30, what="the role kpi")
     return app, mod
@@ -97,6 +100,24 @@ async def test_trouble_or_yes_on_the_extra_question_goes_to_the_operator(
     await wait_for(lambda: said(fake, f"нужна помощь в обращении #{row['id']} с кейсом Как пополнить", KPI),
                    timeout=30, what="the line in kpi")
     assert said(fake, f"игроку @player9632 ({PLAYER})", KPI)
+    title = f"Обращение #{row['id']} — требуется помощь оператора"
+    await wait_for(lambda: said(fake, title, LOGS), timeout=30, what="the card in logs")
+    card = next(t for t in to(fake, LOGS) if title in t)
+    assert str(PLAYER) in card and "Как пополнить" in card  # the player, the appeal, the case type
+
+
+async def test_by_default_the_handover_goes_to_logs_only_not_to_focus(app_factory: AppFactory, fake: FakeTelegram,
+                                                                      cfg: dict[str, Any]) -> None:
+    app, _ = await as1_app(app_factory, fake, cfg, focus=True)
+    fake.post(PLAYER, PLAYER, "как пополнить?")
+    await wait_for(lambda: said(fake, MORE), timeout=30, what="the extra question")
+    fake.post(PLAYER, PLAYER, "не получается")
+    await wait_for(lambda: status_is(app, "operator"), timeout=30, what="the operator")
+    row = await last(app)
+    await wait_for(lambda: said(fake, f"Обращение #{row['id']} — требуется помощь оператора", LOGS), timeout=30,
+                   what="the card in logs")
+    await asyncio.sleep(1.0)
+    assert not said(fake, "нужна помощь в обращении", KPI)
 
 
 async def test_a_deposit_problem_is_not_how2dop(app_factory: AppFactory, fake: FakeTelegram,

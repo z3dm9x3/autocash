@@ -1,4 +1,5 @@
-"""WEB: /web on | off raises and folds the site of the kassas; only admin / dev (D-WEB-2)."""
+"""WEB: /web on | off raises and folds the site of the kassas; only admin / dev (D-WEB-2); the state is the switch
+`web` of the registry (D-CORE-1), the flag file follows it."""
 
 from __future__ import annotations
 
@@ -67,14 +68,21 @@ async def ask(fake: FakeTelegram, text: str, expect: str, sender: int = DEV) -> 
 
 async def test_web_on_and_off(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any],
                               monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
-    _, site, module = await web_app(app_factory, config, monkeypatch, tmp_path)
+    app, site, module = await web_app(app_factory, config, monkeypatch, tmp_path)
     assert "сайт свёрнут" in await ask(fake, "/web", "сайт")
+    row = await app.db.pool.fetchrow("SELECT * FROM switches WHERE name = 'web'")
+    assert (row["is_on"], row["site"], row["command"], row["title"]) == (False, False, "/web", "Сайт касс")
     text = await ask(fake, "/web on", "сайт поднят")
     assert "https://x/" in text and site.spawned == 1 and (tmp_path / FLAG).exists()
+    assert app.switches.is_on("web") and await app.db.pool.fetchval(
+        "SELECT changed_by FROM switches WHERE name = 'web'") == str(DEV)
+    await wait_for(lambda: any("Сайт касс — включено" in t for _, t in sent_by(fake, LOGS)), timeout=30,
+                   what="the card of the registry in logs")
     assert "уже поднят" in await ask(fake, "/web on", "уже поднят")
     assert site.spawned == 1
     await ask(fake, "/web off", "сайт свёрнут")
     assert not (tmp_path / FLAG).exists() and not await module.listening(site.port)
+    assert not app.switches.is_on("web")
 
 
 async def test_only_admin_and_dev(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any],
@@ -90,10 +98,25 @@ async def test_only_admin_and_dev(app_factory: AppFactory, fake: FakeTelegram, c
 async def test_a_site_that_is_on_and_silent_is_started_again(app_factory: AppFactory, fake: FakeTelegram,
                                                              config: dict[str, Any],
                                                              monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
-    _, site, module = await web_app(app_factory, config, monkeypatch, tmp_path)
+    app, site, module = await web_app(app_factory, config, monkeypatch, tmp_path)
     await module.periodic()
     assert site.spawned == 0  # off: nothing to raise
-    (tmp_path / FLAG).write_text("on", "utf-8")  # on, but the computer was restarted: nothing listens
+    await app.switches.set("web", True, DEV)  # on, but the computer was restarted: nothing listens
     await module.periodic()
+    assert (tmp_path / FLAG).exists()  # the flag follows the switch
     await wait_for(lambda: site.spawned == 1, timeout=10, what="started again")
-    (tmp_path / FLAG).unlink()
+    await app.switches.set("web", False, DEV)
+    await module.periodic()
+    assert not (tmp_path / FLAG).exists()
+
+
+async def test_the_flag_of_before_the_registry_is_migrated(app_factory: AppFactory, fake: FakeTelegram,
+                                                           config: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+                                                           tmp_path: Any) -> None:
+    (tmp_path / FLAG).write_text("on", "utf-8")  # the site was up before the registry
+    app, site, module = await web_app(app_factory, config, monkeypatch, tmp_path)
+    assert app.switches.is_on("web")
+    await module.periodic()
+    await wait_for(lambda: site.spawned == 1, timeout=10, what="kept up")
+    await app.switches.set("web", False, DEV)
+    await module.periodic()

@@ -2,6 +2,9 @@
 
 A period is read in two parts (customer, 2026-12-15): its past days once (kept in memory while the day lasts), today
 again on every refresh (at most once a second, shared by every open page). The parts add up (ORS_board.merge).
+
+Besides (D-WEB-3): the counter of the orders of the current MSK day (`orders_v_*` only) and the switches of the
+registry of the core (`switches`, D-CORE-1) - the only table the site writes, through `autocash.core.switches.write`.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ from datetime import time as day_time
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from autocash.core import switches as registry
 from autocash.modules.orders.orders_contract import ORS_board, stat_card
 
 MSK = ZoneInfo("Europe/Moscow")
@@ -25,6 +29,19 @@ WITHDRAWN_SQL = (
     "SELECT coalesce(sum(w.amount), 0)::float8, count(*) FROM orders_v_withdrawals w "
     "JOIN orders_v_kassas k ON k.chat_id = w.chat_id WHERE k.kassa IS NOT NULL "
     "AND w.result IN ('success', 'bare_ok') AND w.message_date >= $1 AND w.message_date < $2")
+
+
+# The orders of a day (D-WEB-3): deposits by their first request card, split by the final status; withdrawals by their
+# card, the twins of a basic group (the same card stored by every account, D-ORDERS-19) counted once.
+DEPOSITS_DAY_SQL = (
+    "SELECT count(*), count(*) FILTER (WHERE status = 'success'), "
+    "count(*) FILTER (WHERE status IN ('rejected', 'cancelled')), "
+    "count(*) FILTER (WHERE status IN ('open', 'receipt')) "
+    "FROM orders_v_deposits WHERE created_at >= $1 AND created_at < $2")
+WITHDRAWALS_DAY_SQL = (
+    "SELECT count(*) FROM (SELECT DISTINCT chat_id, code, mel_id, message_date FROM orders_v_withdrawals "
+    "WHERE message_date >= $1 AND message_date < $2) w")
+SWITCHES_SQL = "SELECT name, is_on, changed_at, changed_by, title, command, site FROM switches ORDER BY lower(title)"
 
 
 def moment(day: date) -> datetime:
@@ -42,6 +59,7 @@ class BoardData:
         self.active: dict[str, tuple[float, list[str], set[str]]] = {}
         self.out_past: dict[tuple[date, date, date], tuple[float, int]] = {}
         self.out_today: tuple[date, float, tuple[float, int]] | None = None
+        self.count_today: tuple[date, float, dict[str, int]] | None = None
 
     def today_date(self) -> date:
         return self.clock().astimezone(MSK).date()
@@ -115,6 +133,33 @@ class BoardData:
         withdrawals, count = await self._withdrawn(start, end, today) if start <= end else (0.0, 0)
         return {"deposits": deposits, "withdrawals": withdrawals, "withdrawals_count": count,
                 "net": deposits - withdrawals}
+
+    async def counter(self) -> dict[str, int]:
+        """The orders of the current MSK day, live like the rest (at most once a second, D-WEB-3)."""
+        today, now = self.today_date(), time.monotonic()
+        if self.count_today is None or self.count_today[0] != today or now - self.count_today[1] >= TODAY_TTL_S:
+            async with self.pool.acquire() as con, con.transaction(readonly=True):
+                await con.execute("SET LOCAL statement_timeout = 30000")
+                dep = await con.fetchrow(DEPOSITS_DAY_SQL, moment(today), moment(today + timedelta(days=1)))
+                ww = await con.fetchval(WITHDRAWALS_DAY_SQL, moment(today), moment(today + timedelta(days=1)))
+            body = {"deposits": int(dep[0]), "success": int(dep[1]), "rejected": int(dep[2]),
+                    "in_work": int(dep[3]), "withdrawals": int(ww)}
+            self.count_today = (today, now, body)
+        return self.count_today[2]
+
+    # ---- the switches (D-WEB-3, D-CORE-1) ----------------------------------------------------------------------
+    async def switches(self) -> list[dict[str, Any]]:
+        """Every switch of the registry, by title: title, command, on / off, since when (MSK), by whom."""
+        async with self.pool.acquire() as con:
+            rows = await con.fetch(SWITCHES_SQL)
+        return [{"name": r["name"], "title": r["title"], "command": r["command"], "on": bool(r["is_on"]),
+                 "since": r["changed_at"].astimezone(MSK).strftime("%d.%m.%Y %H:%M"), "by": r["changed_by"],
+                 "site": bool(r["site"])} for r in rows]
+
+    async def set_switch(self, name: str, on: bool, login: str) -> bool:
+        """The toggle of the site: the registry row only (Autocash applies it and tells `logs` within 10 s)."""
+        async with self.pool.acquire() as con:
+            return await registry.write(con, name, on, f"{registry.SITE}{login}")
 
     async def deposits(self, start: date, end: date) -> dict[str, Any]:
         """Every kassa of deposits: on / off, its turnover and the lines of its card of /stat for start..end."""

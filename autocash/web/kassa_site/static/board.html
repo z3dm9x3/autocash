@@ -10,6 +10,7 @@
   <nav class="tabs">
     <button type="button" class="tab active" data-tab="deposits">Депозиты</button>
     <button type="button" class="tab" data-tab="withdrawals">Выводы</button>
+    <button type="button" class="tab" data-tab="switches">Переключатели</button>
   </nav>
   <div class="right">
     <div class="period">
@@ -25,11 +26,22 @@
   <div class="balance-sum" id="balance-sum"><span class="gold odo" id="balance-num"></span><span class="rub">₽</span></div>
   <div class="balance-hold" id="balance-hold" hidden></div>
   <div class="balance-parts" id="balance-parts"></div>
+  <div class="counter" id="counter" hidden></div>
 </section>
+<div id="board">
 <h2 class="group-title" id="on-title">Включены <span class="hint">(заявки за последние 30 минут)</span></h2>
 <main id="on" class="grid"></main>
 <h2 class="group-title" id="off-title">Выключены</h2>
 <main id="off" class="grid off"></main>
+</div>
+<section id="switches" class="switches" hidden>
+  <table>
+    <thead><tr><th>Переключатель</th><th>Команда</th><th>Состояние</th><th>С</th><th>Кто</th><th></th></tr></thead>
+    <tbody id="switches-rows"></tbody>
+  </table>
+  <p class="hint">Изменение с сайта Autocash применяет в течение 10 секунд и пишет в logs. /web с сайта не выключается —
+    это свернуло бы сам сайт.</p>
+</section>
 <script src="/odometer.js"></script>
 <script src="/app.js"></script>
 </body></html>

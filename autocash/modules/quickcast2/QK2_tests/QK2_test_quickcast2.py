@@ -168,7 +168,7 @@ async def test_commands(app_factory: AppFactory, fake: FakeTelegram, cfg: dict[s
     fake.set_draft(ACCOUNT, CLIENT, "зд\\")
     await app.idle()
     assert texts(fake, CLIENT) == [] and qk2.enabled is False
-    assert await app.db.pool.fetchval("SELECT enabled FROM qk2_settings") is False
+    assert await app.db.pool.fetchval("SELECT is_on FROM switches WHERE name = 'qk2'") is False  # D-CORE-1
     assert (await ask("/qk2 on")).startswith("QuickCast2: ON")
     fake.set_draft(ACCOUNT, CLIENT, "зд-1\\")
     await wait_for(lambda: texts(fake, CLIENT) == [HELLO], what="on again")

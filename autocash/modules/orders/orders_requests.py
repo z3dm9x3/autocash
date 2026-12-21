@@ -14,6 +14,10 @@ The watchdog (`tick`, the periodic of orders; all its state in the table) sends 
     (IF contract); not delivered in `wait_s` - the request failed.
 Sent: status `waiting`, 🕊 on the answered message by the account that saw the answer (`seen_by`), its other reactions
 kept. The 🕊 taken away from that message closes the request (`on_reaction`): status `done`.
+
+The switch `/rq on|off` (D-ORDERS-29, the registry of the core D-CORE-1), off by default: off - no capture and the
+watchdog sends nothing (the rows stay). On - only orders first seen (their earliest stored message) at or after the
+moment it was last turned on; the author must be a human of the staff, never a bot or an account of the pool.
 """
 
 from __future__ import annotations
@@ -43,6 +47,7 @@ TYPES = ("video", "statement", "receipt", "mail", "split_receipt", "requisites")
 NAMES = {"video": "видео", "statement": "выписка", "receipt": "чек", "mail": "почта",
          "split_receipt": "разделение чека", "requisites": "реквизиты"}
 ACTIVE = ("requested", "sending", "waiting")
+SWITCH = "rq"  # /rq on | off in the registry of the core (D-CORE-1, D-ORDERS-29): off by default
 STATUS_TEXT = {"requested": "новый", "sending": "отправка", "waiting": "ожидание", "done": "закрыт",
                "failed": "не отправлен"}
 INFO = "info"
@@ -117,26 +122,48 @@ def wants(record: MessageRecord, cfg: RequestsConfig) -> bool:
 
 
 # ---- the capture -------------------------------------------------------------------------------------------------
-async def order_of(db: Any, chat_id: int, msg_id: int) -> tuple[str, str, int | None] | None:
-    """(kind, order id, TGID of the author) of a message of an order; None - not a message of an order."""
+async def order_of(db: Any, chat_id: int, msg_id: int) -> tuple[str, str, int | None, datetime] | None:
+    """(kind, order id, TGID of the author, first seen) of a message of an order; None - not a message of an order.
+    First seen: the earliest stored message of the order (a deposit: every message of its Deposit ID; a withdrawal:
+    the card and its main twin, D-ORDERS-19)."""
     row = await db.fetchrow(
-        "SELECT m.deposit_id, coalesce(d.tg_id, m.tg_id) AS tg_id FROM orders_deposit_messages m "
+        "SELECT m.deposit_id, coalesce(d.tg_id, m.tg_id) AS tg_id, (SELECT min(x.message_date) FROM "
+        "orders_deposit_messages x WHERE x.deposit_id = m.deposit_id) AS first FROM orders_deposit_messages m "
         "LEFT JOIN orders_deposits d ON d.deposit_id = m.deposit_id WHERE m.chat_id = $1 AND m.msg_id = $2",
         chat_id, msg_id)
     if row is not None and row["deposit_id"] is not None:
-        return "dep", str(row["deposit_id"]), row["tg_id"]
-    row = await db.fetchrow("SELECT tg_id, orders_ww_main(chat_id, msg_id) AS main FROM orders_withdrawals "
-                            "WHERE chat_id = $1 AND msg_id = $2", chat_id, msg_id)
+        return "dep", str(row["deposit_id"]), row["tg_id"], row["first"]
+    row = await db.fetchrow(
+        "SELECT w.tg_id, orders_ww_main(w.chat_id, w.msg_id) AS main, w.message_date FROM orders_withdrawals w "
+        "WHERE w.chat_id = $1 AND w.msg_id = $2", chat_id, msg_id)
     if row is not None:
-        return "ww", f"{chat_id}:{row['main']}", row["tg_id"]
+        first = await db.fetchval("SELECT min(message_date) FROM orders_withdrawals WHERE chat_id = $1 "
+                                  "AND msg_id = ANY($2::bigint[])", chat_id, [msg_id, int(row["main"])])
+        return "ww", f"{chat_id}:{row['main']}", row["tg_id"], first or row["message_date"]
     return None
 
 
-async def capture(svc: Any, rec: MessageRecord, ctx: Any, cfg: RequestsConfig) -> list[int]:
-    """The answer of a person of the staff to a message of an order: a request per type. Others - nothing, no logs."""
-    if rec.reply_to is None or rec.sender_id is None:
+def human(svc: Any, rec: MessageRecord, bots: set[int]) -> bool:
+    """Not a bot (Telegram's flag, the RM mark `is_bot`, the bots of the kassas - the platform bot 7185799444 - and
+    `defaults.senders`), not an account of the pool (D-ORDERS-29): «Реквизиты успешно отправлены…» of the bot is
+    never a request."""
+    sender = rec.sender_id
+    if sender is None or sender <= 0 or rec.sender_role == "bot":
+        return False
+    rt = svc.runtime()
+    if sender in bots or sender in rt.directory.bots or sender in rt.config.defaults.senders:
+        return False
+    return sender not in svc.accounts() and sender not in svc.usernames()
+
+
+async def capture(svc: Any, rec: MessageRecord, ctx: Any, cfg: RequestsConfig,
+                  bots: frozenset[int] | set[int] = frozenset()) -> list[int]:
+    """The answer of a person of the staff to a message of an order: a request per type. Others - nothing, no logs.
+    Only while /rq is on and only for an order first seen since it was turned on (D-ORDERS-29)."""
+    since = svc.switches.since(SWITCH) if svc.switches.is_on(SWITCH) else None
+    if since is None or rec.reply_to is None or rec.sender_id is None:
         return []
-    if svc.runtime().directory.user_role(rec.sender_id) not in STAFF:
+    if svc.runtime().directory.user_role(rec.sender_id) not in STAFF or not human(svc, rec, set(bots)):
         return []
     types = match(rec.text, cfg.aliases)
     if not types:
@@ -144,7 +171,9 @@ async def capture(svc: Any, rec: MessageRecord, ctx: Any, cfg: RequestsConfig) -
     found = await order_of(svc.db.pool, rec.chat_id, rec.reply_to)
     if found is None:
         return []
-    kind, order, author = found
+    kind, order, author, first = found
+    if first is None or first < since:
+        return []  # an order of before /rq on: silently nothing
     at = datetime.fromtimestamp(rec.msg_date, UTC)
     made: list[tuple[int, str]] = []
     async with ctx.tx() as conn:

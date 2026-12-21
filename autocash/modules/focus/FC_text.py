@@ -22,9 +22,13 @@ MENTION_NAME = "MessageEntityMentionName"  # a person without @username, chosen 
 BOLT, GREEN, YELLOW, ORANGE, RED, SKULL = "bolt", "green", "yellow", "orange", "red", "skull"
 BLUE = "blue"  # answered outside the counted window: "<1 мин", not in the median
 ROBOT = "robot"  # closed by /fc close: not in the median
-EMOJI = {BOLT: "⚡", GREEN: "🟢", YELLOW: "🟡", ORANGE: "🟠", RED: "🔴", SKULL: "💀", BLUE: "🔵", ROBOT: "🤖"}
+MISSED = "missed"  # not answered by the end of its shift (D-FC-10): no minutes, not in the median
+DELETED = "deleted"  # the tagged message was deleted (D-FC-10): no minutes, not in the median
+EMOJI = {BOLT: "⚡", GREEN: "🟢", YELLOW: "🟡", ORANGE: "🟠", RED: "🔴", SKULL: "💀", BLUE: "🔵", ROBOT: "🤖",
+         MISSED: "💀", DELETED: "✅"}
 OPEN_EMOJI = "⏳"
-NOT_IN_MEDIAN = frozenset({BLUE, ROBOT})
+NOT_IN_MEDIAN = frozenset({BLUE, ROBOT, MISSED, DELETED})
+NO_MINUTES = frozenset({ROBOT, MISSED, DELETED})  # the board line shows the mark alone
 # Upper bounds of the marks, seconds of counted time: < 1 min, < 2, 2-5, 5-10, 10-15, more.
 BOUNDS = ((60, BOLT), (120, GREEN), (300, YELLOW), (600, ORANGE), (900, RED))
 
@@ -146,6 +150,14 @@ def shift_of(moment: datetime, shift: Window, zone: ZoneInfo) -> date:
     return local.date() + timedelta(days=1) if local >= end else local.date()
 
 
+def last_over(now: datetime, counted: Window, zone: ZoneInfo) -> date:
+    """The latest shift that is over at `now` (D-FC-10): its counted window has ended - an answer up to 23:55 still
+    counts, so a request of the shift is open until then."""
+    local = now.astimezone(zone)
+    _, end = counted.bounds(local.date(), zone)
+    return local.date() if local >= end else local.date() - timedelta(days=1)
+
+
 def slot_now(now: datetime, shift: Window, every_h: float, zone: ZoneInfo) -> tuple[date, int] | None:
     """The board slot of this moment: (shift, number) - 0 at the start of the shift, then every `every_h` hours;
     None outside the shift."""
@@ -165,7 +177,8 @@ def mark_of(seconds: int, answered: datetime, window: Window, zone: ZoneInfo) ->
 
 
 def median_s(rows: list[tuple[str | None, int | None]]) -> int | None:
-    """The median of counted time of answered requests; blue and robot ones do not count (D-FC-5)."""
+    """The median of counted time of answered requests; blue, robot, missed and deleted ones do not count (D-FC-5,
+    D-FC-10)."""
     values = [s for mark, s in rows if mark is not None and mark not in NOT_IN_MEDIAN and s is not None]
     return int(statistics.median(values)) if values else None
 
@@ -215,7 +228,8 @@ class Line:
 
 
 def board(day: date, lines: list[Line], zone: ZoneInfo) -> tuple[str, Entities]:
-    """The board of a shift (D-FC-6): every request of it, each line a link to its tag, and the median."""
+    """The board of a shift (D-FC-6): every request of it, each line a link to its tag, the median and the number of
+    missed requests (D-FC-10, always shown)."""
     parts = [f"Список обращений за {day:%d.%m.%Y}:"]
     entities: Entities = []
     if not lines:
@@ -223,8 +237,8 @@ def board(day: date, lines: list[Line], zone: ZoneInfo) -> tuple[str, Entities]:
     for n, line in enumerate(lines, 1):
         if line.mark is None:
             tail = OPEN_EMOJI
-        elif line.mark == ROBOT:
-            tail = EMOJI[ROBOT]
+        elif line.mark in NO_MINUTES:
+            tail = EMOJI[line.mark]
         else:
             tail = f"{short_wait(line.seconds or 0, line.mark)} {EMOJI[line.mark]}"
         row = f"{n}. {line.title} {line.at.astimezone(zone):%H:%M} — {tail}"
@@ -242,4 +256,5 @@ def board(day: date, lines: list[Line], zone: ZoneInfo) -> tuple[str, Entities]:
         minutes = med // 60
         parts.append(f"Среднее время реакции — {minutes} {plural(minutes, 'минута', 'минуты', 'минут')} "
                      f"({EMOJI[mark_by_seconds(med)]})")
+    parts.append(f"Пропущено: {sum(1 for line in lines if line.mark == MISSED)}")
     return "\n".join(parts), entities

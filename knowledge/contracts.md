@@ -61,3 +61,12 @@ Definition of Done (AGENTS.md, правило 7); сторож сам наход
 | cashcard | `CK_contract.py` | `units`, `duration`, `link`, `slot_now`, `working` | бот (табло задач) |
 
 Импорт классов чужих модулей вне тестов — нет (шаг 4 ТЗ-15: при инвентаризации не найдено).
+
+## Реестр переключателей ядра (D-CORE-1, 2026-12-21)
+
+Таблица `switches` (ядро, `033_switches.sql`) — не данные модуля: модули к ней обращаются только через
+`Services.switches` (`register`, `is_on`, `since`, `set`, `listen`; `autocash/core/switches.py`), SQL к ней в модулях
+нет. Вне Autocash пишет только сайт касс — функцией `autocash.core.switches.write(con, name, on, "site:<логин>")`
+(строка с `site = true`), читает — `SELECT … FROM switches`. Имена: `rq` (orders), `qk`, `qk2`, `web`.
+Хук ядра `Module.delete_path` / `deleted()` (D-FC-10) — каждое удаление сообщения, как хук реакций.
+

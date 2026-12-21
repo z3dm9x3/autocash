@@ -1,4 +1,5 @@
-"""kassa_site: the login and the ban, the API behind the login, past days read once and today again."""
+"""kassa_site: the login and the ban, the API behind the login, past days read once and today again, the counter of
+the day and the tab «Переключатели» (D-WEB-3; the SQL of both - WEB_tests/WEB_test_switches.py on a real PostgreSQL)."""
 
 from __future__ import annotations
 
@@ -27,8 +28,25 @@ class Clock:
 
 
 class FakeData:
+    def __init__(self) -> None:
+        self.toggled: list[tuple[str, bool, str]] = []
+        self.rows = [{"name": "qk", "title": "QuickKast", "command": "/qk", "on": True, "since": "21.12.2026 10:00",
+                      "by": "8002", "site": True},
+                     {"name": "web", "title": "Сайт касс", "command": "/web", "on": True, "since": "21.12.2026 09:00",
+                      "by": None, "site": False}]
+
     def today_date(self) -> date:
         return date(2026, 12, 15)
+
+    async def counter(self) -> dict[str, int]:
+        return {"deposits": 5, "success": 1, "rejected": 2, "in_work": 2, "withdrawals": 3}
+
+    async def switches(self) -> list[dict[str, Any]]:
+        return self.rows
+
+    async def set_switch(self, name: str, on: bool, login: str) -> bool:
+        self.toggled.append((name, on, login))
+        return any(r["name"] == name and r["site"] for r in self.rows)
 
     async def deposits(self, start: date, end: date) -> dict[str, Any]:
         return {"rows": [{"kassa": "Blade", "on": True, "turnover": 5.0, "lines": ["Заявок: 1"]}],
@@ -44,8 +62,10 @@ async def client() -> Any:
     server.FAIL_DELAY_S = 0.0
     salt = secrets.token_bytes(16)
     guard = auth.Guard("dmitry", salt, auth.hash_password(PASSWORD, salt), clock=Clock())
-    async with TestClient(TestServer(server.make_app(guard, FakeData()))) as c:
+    fake = FakeData()
+    async with TestClient(TestServer(server.make_app(guard, fake))) as c:
         c.clock = guard.clock  # type: ignore[attr-defined]
+        c.fake = fake  # type: ignore[attr-defined]
         yield c
 
 
@@ -61,6 +81,28 @@ async def test_closed_without_a_login(client: Any) -> None:
     assert (await client.get("/app.js")).status == 401
     assert (await client.get("/odometer.js")).status == 401
     assert (await client.get("/api/board")).status == 401
+    assert (await client.get("/api/switches")).status == 401
+    r = await client.post("/api/switch", json={"name": "qk", "on": False})
+    assert r.status == 401 and client.fake.toggled == []
+
+
+async def test_the_counter_of_the_day_and_the_switches(client: Any) -> None:
+    await login(client, PASSWORD)
+    page = await (await client.get("/")).text()
+    assert "Переключатели" in page and 'id="counter"' in page and 'id="switches-rows"' in page
+    body = await (await client.get("/api/board")).json()
+    assert body["counter"] == {"deposits": 5, "success": 1, "rejected": 2, "in_work": 2, "withdrawals": 3}
+    rows = (await (await client.get("/api/switches")).json())["rows"]
+    assert [(r["title"], r["on"], r["site"]) for r in rows] == [("QuickKast", True, True), ("Сайт касс", True, False)]
+    r = await client.post("/api/switch", json={"name": "qk", "on": False})
+    assert r.status == 200 and client.fake.toggled == [("qk", False, "dmitry")]  # who: site:<login> in the registry
+    r = await client.post("/api/switch", json={"name": "web", "on": False})
+    assert r.status == 409  # /web is not turned off from the site
+    assert (await client.post("/api/switch", data="name=qk&on=false",
+                              headers={"Content-Type": "application/x-www-form-urlencoded"})).status == 415
+    assert (await client.post("/api/switch", json={"name": "qk", "on": "no"})).status == 400
+    assert (await client.post("/api/switch", json={"on": True})).status == 400
+    assert len(client.fake.toggled) == 2
 
 
 async def test_login_opens_the_board(client: Any) -> None:

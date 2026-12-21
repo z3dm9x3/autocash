@@ -45,6 +45,7 @@ PREFIX = "QK2"
 NAME = "quickcast2"
 MARK = "\\"  # the draft ends with it: `зд\`
 SWITCH_ROLE = "tech"
+SWITCH = "qk2"  # its global switch in the registry of the core (D-CORE-1); default on, as before
 COMMAND = re.compile(r"/qk2(?:@\w+)?\s*(\S*)\s*(.*)", re.S | re.I)
 FAILURE_WINDOW_S = 600.0
 BUSY_S = 10.0  # one template at a time per dialog: further draft updates of it are skipped meanwhile
@@ -71,7 +72,6 @@ class QuickCast2Module(Module):
 
     def __init__(self) -> None:
         self.catalog = Catalog()  # replaced by the shared one at start
-        self.enabled = True
         self._seen: OrderedDict[tuple[int, int, str, float], None] = OrderedDict()
         self._busy: dict[tuple[int, int], float] = {}  # (account, chat) -> monotonic start of a firing
         self._tasks: set[asyncio.Task[None]] = set()
@@ -93,9 +93,17 @@ class QuickCast2Module(Module):
         self.catalog = shared(pool)
         if not self.catalog.loaded:
             await self.catalog.load(pool)  # QuickKast not loaded yet: the same rows; it loads them again
-        self.enabled = bool(await pool.fetchval("SELECT enabled FROM qk2_settings WHERE id = 1"))
+        # The state of before the registry (qk2_settings.enabled) is taken once, when the row is new (D-CORE-1).
+        before = await pool.fetchval("SELECT enabled FROM qk2_settings WHERE id = 1")
+        await self.svc.switches.register(SWITCH, title="QuickCast2", default=True,
+                                         initial=None if before is None else bool(before), module=PREFIX)
         log.info("QK2: QuickCast2 is %s, profile %s (the catalog of QuickKast)", "on" if self.enabled else "off",
                  self.catalog.active)
+
+    @property
+    def enabled(self) -> bool:
+        """/qk2 on | off: the registry of the core, a read of memory (D-CORE-1)."""
+        return self.services is not None and self.services.switches.is_on(SWITCH)
 
     # ---- the draft hook (Gateway; memory only) ---------------------------------------------------------
     def draft(self, event: RawEvent, received: float) -> None:
@@ -224,12 +232,7 @@ class QuickCast2Module(Module):
         match = COMMAND.fullmatch(text.strip())
         op = match.group(1).lower() if match else ""
         if op in ("on", "off"):
-            self.enabled = op == "on"
-            await self.svc.db.pool.execute(
-                "UPDATE qk2_settings SET enabled = $1, updated_by = $2, updated_at = now() WHERE id = 1",
-                self.enabled, user)
-            self.svc.notify(as_card(f"{PREFIX}: QuickCast2 {'включён' if self.enabled else 'выключен'}; автор {user}",
-                                    logcard.SUCCESS))
+            await self.svc.switches.set(SWITCH, op == "on", user)  # the card of logs is the registry's
             return f"QuickCast2: {'ON' if self.enabled else 'OFF'}. Профиль: {self.catalog.active}."
         if op == "stats":
             return await self._stats()

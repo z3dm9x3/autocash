@@ -227,5 +227,7 @@ async def test_commands_in_a_tech_group(app_factory: AppFactory, fake: FakeTeleg
     # A restart reads the catalog back.
     fresh = Catalog()
     await fresh.load(app.db.pool)
-    assert fresh.active == "standard" and not fresh.enabled
+    assert fresh.active == "standard"
+    # /qk on | off is the switch qk of the registry of the core (D-CORE-1)
+    assert await app.db.pool.fetchval("SELECT is_on FROM switches WHERE name = 'qk'") is False
     assert fresh.variants("Ночь", "прив") == [(1, "Доброй ночи")]

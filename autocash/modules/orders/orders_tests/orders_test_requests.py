@@ -1,5 +1,6 @@
 """orders: requests to players (D-ORDERS-28) - the words, the capture by role, the watchdog (Autosup, the bot,
-Informator), the 🕊 and the closing, 👌 of CK keeps the 🕊.
+Informator), the 🕊 and the closing, 👌 of CK keeps the 🕊; the switch /rq on|off, only new orders, no bots
+(D-ORDERS-29).
 
 The capture goes the real way (the fake Telegram, the pipeline). The watchdog is driven by hand (`tick`) with the
 Outbox of the test: its tasks are written into outbound_tasks and never sent, a delivery is set by the test - so the
@@ -142,6 +143,7 @@ async def test_staff_answers_make_requests_once_others_are_ignored(
         app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any]) -> None:
     app, _ = await req_app(app_factory, fake, config)
     pool = app.db.pool
+    await app.switches.set("rq", True, DEV)
     card = fake.post(DOP, BOT, request(DEP, P1, 5551))
     await wait_for(lambda: pool.fetchval("SELECT count(*) FROM orders_deposit_messages WHERE deposit_id = $1", DEP),
                    timeout=30, what="the deposit")
@@ -381,3 +383,79 @@ async def test_dev_shows_the_requests_of_an_order(app_factory: AppFactory, fake:
     await pool.execute("UPDATE orders_requests SET status = 'waiting', sent_at = now() WHERE id = $1", rid)
     text = await mod.run(["dep", "tg", str(P1)], mod.cfg())
     assert "↳ реквест видео · ожидание · " in text and "→ отправлен" in text
+
+
+# ---- /rq on | off (D-ORDERS-29) -----------------------------------------------------------------------------------
+async def ask_rq(fake: FakeTelegram, text: str, expect: str, sender: int = DEV) -> str:
+    before = len(sent_by(fake, LOGS))
+    fake.post(LOGS, sender, text)
+    await wait_for(lambda: any(expect in t for _, t in sent_by(fake, LOGS)[before:]), timeout=30, what=text)
+    return next(t for _, t in sent_by(fake, LOGS)[before:] if expect in t)
+
+
+async def count_requests(app: App) -> int:
+    return int(await app.db.pool.fetchval("SELECT count(*) FROM orders_requests"))
+
+
+async def test_rq_is_off_by_default_and_takes_only_orders_seen_after_it_is_on(
+        app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any]) -> None:
+    app, mod = await req_app(app_factory, fake, config)
+    pool = app.db.pool
+    assert not app.switches.is_on("rq")
+    assert (await ask_rq(fake, "/rq", "Реквесты игрокам")).startswith("Реквесты игрокам: выключены")
+    old = fake.post(DOP, BOT, request(DEP, P1, 5551))
+    await wait_for(lambda: pool.fetchval("SELECT count(*) FROM orders_deposit_messages WHERE deposit_id = $1", DEP),
+                   timeout=30, what="the old deposit")
+    fake.post(DOP, CASHIER, "видео", reply_to=old.id_for(ACCOUNT))  # off: nothing
+    await asyncio.sleep(1.5)
+    assert await count_requests(app) == 0
+
+    fake.post(LOGS, CASHIER, "/rq on")  # no rights: nothing in the chat
+    text = await ask_rq(fake, "/rq on", "Реквесты игрокам: включены")
+    assert "МСК" in text and app.switches.is_on("rq")
+    await wait_for(lambda: any(t.startswith("[Orders] ✅ Реквесты игрокам — включено") for _, t in sent_by(fake, LOGS)),
+                   timeout=30, what="the card of /rq on")
+    assert await pool.fetchval("SELECT changed_by FROM switches WHERE name = 'rq'") == str(DEV)
+    fake.post(DOP, CASHIER, "видео", reply_to=old.id_for(ACCOUNT))  # an order of before /rq on: nothing
+    new = fake.post(DOP, BOT, request(DEP + 1, P1, 5551))
+    await wait_for(lambda: pool.fetchval("SELECT count(*) FROM orders_deposit_messages WHERE deposit_id = $1",
+                                         DEP + 1), timeout=30, what="the new deposit")
+    fake.post(DOP, CASHIER, "видео", reply_to=new.id_for(ACCOUNT))
+    await wait_for(lambda: _eq(lambda: count_requests(app), 1), timeout=30, what="the request of the new order")
+    assert await pool.fetchval("SELECT order_id FROM orders_requests") == str(DEP + 1)
+    assert "уже включены" in await ask_rq(fake, "/rq on", "Реквесты игрокам")
+
+    await ask_rq(fake, "/rq off", "Реквесты игрокам: выключены")
+    await wait_for(lambda: any(t.startswith("[Orders] ⚠️ Реквесты игрокам — выключено") for _, t in sent_by(fake, LOGS)),
+                   timeout=30, what="the card of /rq off")
+    fake.post(DOP, CASHIER, "выписка", reply_to=new.id_for(ACCOUNT))  # off: nothing
+    await asyncio.sleep(1.5)
+    assert await count_requests(app) == 1
+    # off: the watchdog sends nothing, the rows stay
+    await mod.periodic()
+    left = await pool.fetchrow("SELECT status, bot, try_key FROM orders_requests")
+    assert (left["status"], left["bot"], left["try_key"]) == ("requested", None, None)  # not touched
+
+
+async def test_rq_takes_no_request_from_a_bot_or_an_account_of_the_pool(
+        app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any]) -> None:
+    app, _ = await req_app(app_factory, fake, config)
+    pool = app.db.pool
+    await app.switches.set("rq", True, DEV)
+    rm_bot = 6300
+    app.store.directory.users[rm_bot] = "casher"  # a staff role, but the RM mark is_bot
+    app.store.directory.bots.add(rm_bot)
+    app.store.directory.users[BOT] = "casher"  # even with a staff role the platform bot is never a request
+    card = fake.post(DOP, BOT, request(DEP, P1, 5551))
+    await wait_for(lambda: pool.fetchval("SELECT count(*) FROM orders_deposit_messages WHERE deposit_id = $1", DEP),
+                   timeout=30, what="the deposit")
+    mid = card.id_for(ACCOUNT)
+    fake.post(DOP, BOT, "Реквизиты успешно отправлены пользователю", reply_to=mid)
+    fake.post(DOP, rm_bot, "чек", reply_to=mid)
+    fake.post(DOP, 7777, "видео", reply_to=mid, sender_bot=True)
+    fake.post(DOP, ACCOUNT, "почта", reply_to=mid)  # the pool itself
+    await asyncio.sleep(2.0)
+    assert await count_requests(app) == 0
+    fake.post(DOP, CASHIER, "реквизиты", reply_to=mid)  # a human of the staff
+    await wait_for(lambda: _eq(lambda: count_requests(app), 1), timeout=30, what="the request of the cashier")
+    assert await pool.fetchval("SELECT requested_by FROM orders_requests") == CASHIER

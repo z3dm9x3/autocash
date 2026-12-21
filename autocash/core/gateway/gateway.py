@@ -89,6 +89,9 @@ class Gateway:
         # Reaction hooks (D-FC-2): every change of the reactions of a group message, (event, received); it is
         # never stored and goes nowhere else. Same rule: no blocking.
         self.reaction_hooks: list[Callable[[RawEvent, float], None]] = []
+        # Delete hooks (D-FC-10): every deletion of a message, (event, received), before the policy check - a module
+        # sees deletions of groups that are not read; the delete record is stored as before. Same rule: no blocking.
+        self.delete_hooks: list[Callable[[RawEvent, float], None]] = []
         # Callback hooks (D-BOT-2): every press of a button under a message of a bot account, (event, received); it
         # is never stored and goes nowhere else. Same rule: no blocking.
         self.callback_hooks: list[Callable[[RawEvent, float], None]] = []
@@ -141,6 +144,11 @@ class Gateway:
         if ev.kind in ("joined", "left"):
             return  # membership events are handled by the pool
         if ev.kind == "delete":
+            for hook in self.delete_hooks:
+                try:
+                    hook(ev, received)
+                except Exception:
+                    log.exception("delete hook failed (chat %s, message %s)", ev.chat_id, ev.msg_id)
             scope = 0 if ev.chat_id is not None and ev.chat_kind in SHARED_ID_KINDS else ev.account_id
             if ev.chat_id is not None and rt.source(ev.chat_id).policy in ("ignore", "presence"):
                 return

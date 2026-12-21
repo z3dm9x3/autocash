@@ -44,9 +44,19 @@ def test_marks() -> None:
     assert T.mark_of(0, msk(27, 23, 56), COUNTED, MSK) == T.BLUE
 
 
-def test_the_median_skips_blue_and_robot() -> None:
+def test_the_median_skips_blue_robot_missed_and_deleted() -> None:
     assert T.median_s([(T.GREEN, 70), (T.BLUE, 0), (T.ROBOT, 5000), (T.YELLOW, 200), (None, None)]) == 135
     assert T.median_s([(T.ROBOT, 10), (T.BLUE, 0)]) is None
+    assert T.median_s([(T.GREEN, 70), (T.MISSED, 5000), (T.DELETED, 9000)]) == 70
+    assert T.median_s([(T.MISSED, None), (T.DELETED, None)]) is None
+    assert {T.MISSED, T.DELETED} <= T.NOT_IN_MEDIAN and T.EMOJI[T.MISSED] == "💀" and T.EMOJI[T.DELETED] == "✅"
+
+
+def test_the_last_shift_that_is_over() -> None:
+    assert T.last_over(msk(27, 23, 54), COUNTED, MSK) == date(2026, 11, 26)  # 23:55: still counted
+    assert T.last_over(msk(27, 23, 55), COUNTED, MSK) == date(2026, 11, 27)
+    assert T.last_over(msk(28, 3, 0), COUNTED, MSK) == date(2026, 11, 27)
+    assert T.last_over(msk(28, 3, 0), T.Window.parse("00:00-24:00"), MSK) == date(2026, 11, 27)
 
 
 def test_shift_and_slots() -> None:
@@ -88,6 +98,7 @@ def test_board_lines_links_and_median() -> None:
         "5. Pulpy 13:00 — 3 мин 🟡",
         "",
         "Среднее время реакции — 2 минуты (🟡)",
+        "Пропущено: 0",
     ]
     assert [e["url"] for e in ents] == ["https://t.me/c/1/1", "https://t.me/c/1/2", "https://t.me/c/1/4",
                                        "https://t.me/c/1/5"]
@@ -96,7 +107,26 @@ def test_board_lines_links_and_median() -> None:
     assert raw[first["offset"] * 2:(first["offset"] + first["length"]) * 2].decode("utf-16-le") == \
         "1. Blade DOP 12:01 — 1 мин 🟢"
     empty, _ = T.board(date(2026, 11, 27), [], MSK)
-    assert empty.endswith("Среднее время реакции — нет ответов")
+    assert empty.endswith("Среднее время реакции — нет ответов\nПропущено: 0")
+
+
+def test_board_missed_and_deleted_lines() -> None:
+    lines = [
+        T.Line("Blade DOP", msk(27, 12, 1), "https://t.me/c/1/1", T.MISSED, None),
+        T.Line("Hermes", msk(27, 12, 5), None, T.DELETED, None),
+        T.Line("Pulpy", msk(27, 13, 0), None, T.GREEN, 70),
+        T.Line("Top pay", msk(27, 14, 0), None, T.MISSED, None),
+    ]
+    text, _ = T.board(date(2026, 11, 27), lines, MSK)
+    assert text.splitlines()[1:] == [
+        "1. Blade DOP 12:01 — 💀",
+        "2. Hermes 12:05 — ✅",
+        "3. Pulpy 13:00 — 1 мин 🟢",
+        "4. Top pay 14:00 — 💀",
+        "",
+        "Среднее время реакции — 1 минута (🟢)",
+        "Пропущено: 2",
+    ]
 
 
 def test_removed_pool_usernames_and_the_watch_list_names() -> None:

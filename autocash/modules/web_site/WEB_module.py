@@ -1,8 +1,10 @@
 """WEB: /web on | off - raise and fold the site of the kassas (autocash/web/kassa_site; WEB_readme.md, D-WEB-2).
 
-The site is a process of its own (its queries never slow Autocash down). "On" is a flag file in the data folder: the
-site runs while it exists and stops by itself when it is removed - no process is killed. While the flag is there and
-nothing answers on the port (the computer was restarted, the site crashed), the module starts the site again.
+The site is a process of its own (its queries never slow Autocash down). "On" is the switch `web` of the registry of
+the core (D-CORE-1; the site shows it and may not turn it off - it would cut the site itself). The flag file in the
+data folder follows the switch: the site runs while it exists and stops by itself when it is removed - no process is
+killed. While the switch is on and nothing answers on the port (the computer was restarted, the site crashed), the
+module starts the site again.
 """
 
 from __future__ import annotations
@@ -17,7 +19,6 @@ from typing import ClassVar
 from pydantic import BaseModel, Field
 
 from autocash import platform
-from autocash.core import logcard
 from autocash.core.commands.rights import deny
 from autocash.core.trace.codes import Reason, Status
 from autocash.modules.api import Context, Event, Module, Services
@@ -29,6 +30,7 @@ NAME = "web_site"
 COMMAND = "web"
 ROLES = frozenset({"admin", "dev"})  # the site shows the money of the kassas to the internet
 FLAG = "web.on"
+SWITCH = "web"  # the switch of the registry (D-CORE-1): default off, as before
 LOG = "kassa_site.log"
 HELP = ("/web on — поднять сайт касс\n"
         "/web off — свернуть сайт\n"
@@ -69,6 +71,11 @@ class WebSiteModule(Module):
 
     def flag(self) -> Path:
         return platform.data_dir() / FLAG
+
+    async def start(self) -> None:
+        # The state of before the registry - the flag file - is taken once, when the row is new (D-CORE-1).
+        await self.svc.switches.register(SWITCH, title="Сайт касс", default=False, initial=self.flag().exists(),
+                                         site=False, module=PREFIX)
 
     # ---- the process of the site ----------------------------------------------------------------------------
     async def listening(self, port: int) -> bool:
@@ -117,7 +124,7 @@ class WebSiteModule(Module):
         cfg = self.cfg()
         up = await self.listening(cfg.port)
         url = f"\n{cfg.public_url}" if up and cfg.public_url else ""
-        wanted = "" if up or not self.flag().exists() else " (должен быть поднят, перезапускаю)"
+        wanted = "" if up or not self.svc.switches.is_on(SWITCH) else " (должен быть поднят, перезапускаю)"
         return f"{PREFIX}: сайт {'поднят' if up else 'свёрнут'}{wanted}.{url}\n{HELP}"
 
     # ---- events -----------------------------------------------------------------------------------------------
@@ -134,13 +141,9 @@ class WebSiteModule(Module):
         word = args[0] if args else ""
         async with self._lock:
             if word in ("on", "off"):
+                await self.svc.switches.set(SWITCH, word == "on", rec.sender_id)  # the card of logs: the registry's
                 text = await (self.on() if word == "on" else self.off())
                 log.info("WEB: /web %s by %s: %s", word, rec.sender_id, text.splitlines()[0])
-                done = logcard.card("WEB", "Сайт касс: поднят" if word == "on" else "Сайт касс: свёрнут",
-                                    logcard.NOTICE)
-                if rec.sender_id is not None:
-                    done = done.row("Кто", logcard.User(rec.sender_id))
-                self.svc.notify(done)
             elif word == "":
                 text = await self.status()
             else:
@@ -149,9 +152,15 @@ class WebSiteModule(Module):
 
     async def periodic(self) -> None:
         cfg = self.cfg()
-        if not self.flag().exists() or time.monotonic() - self._started_at < cfg.retry_s:
+        on = self.svc.switches.is_on(SWITCH)
+        if on != self.flag().exists():  # the flag follows the switch (a change of the table by hand)
+            if on:
+                self.flag().write_text("on", "utf-8")
+            else:
+                self.flag().unlink(missing_ok=True)
+        if not on or time.monotonic() - self._started_at < cfg.retry_s:
             return
         async with self._lock:
-            if self.flag().exists() and not await self.listening(cfg.port):
+            if self.svc.switches.is_on(SWITCH) and not await self.listening(cfg.port):
                 log.warning("WEB: the site is on but does not answer: starting it")
                 self.spawn(cfg.port)
