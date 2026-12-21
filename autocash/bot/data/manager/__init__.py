@@ -315,16 +315,16 @@ async def add_source(msg: BotMessage) -> None:
     """«Добавить источник»: a text, a picture, a link or an address of Content is registered in CB Content (its card
     in cbcdb); an address is looked for 10 seconds, then CBC goes on."""
     t = msg.cfg.content.texts
-    user = msg.user.tg_id
-    plain, entities = await content.raw_text(msg.pool, user, msg.msg_id, msg.text)
+    user = msg.user.tg_id  # the message is in msg.chat: the group cbc in Content 3.0 (2026-12-19)
+    plain, entities = await content.raw_text(msg.pool, msg.chat, msg.msg_id, msg.text)
     kind, value = content.source_of(plain, msg.media_type)
     answers: list[str] = []
     try:
         if kind == "pic":
-            await C.add_pic(msg.pool, author=user, bot_id=msg.bot_id, chat=user, msg=msg.msg_id,
+            await C.add_pic(msg.pool, author=user, bot_id=msg.bot_id, chat=msg.chat, msg=msg.msg_id,
                             media_type=msg.media_type or "photo")
             answers.append(t.added_pic)
-            if plain.strip() and await C.add_text(msg.pool, author=user, plain=plain, entities=entities, chat=user,
+            if plain.strip() and await C.add_text(msg.pool, author=user, plain=plain, entities=entities, chat=msg.chat,
                                                   msg=msg.msg_id) is not None:
                 answers.append(t.added_text)  # a picture with a caption is both
         elif kind == "address":
@@ -341,7 +341,7 @@ async def add_source(msg: BotMessage) -> None:
             _, new = await C.add_link(msg.pool, author=user, url=value)
             answers.append(t.added_link if new else t.link_exists)
         else:
-            added_text = await C.add_text(msg.pool, author=user, plain=plain, entities=entities, chat=user,
+            added_text = await C.add_text(msg.pool, author=user, plain=plain, entities=entities, chat=msg.chat,
                                           msg=msg.msg_id)
             if added_text is None:
                 await msg.send(t.ask_source, markup={"inline": [_abort_row(msg)]}, rule="bot.content.source")

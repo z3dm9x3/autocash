@@ -30,6 +30,7 @@ data live apart in the schema `cbc` (D-CBC-2). Its Outbox tasks have the lowest 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -110,6 +111,8 @@ OPEN = ("ask", "wait", "confirm", "queued")
 FINAL = ("done", "failed", "cancelled")
 PRIORITY = 10  # the lowest priority of the Outbox: every task of CBC (customer, 2026-11-26)
 DB_TTL_S = 180.0  # commands in cbcdb and the answers to them are deleted after this long (customer)
+CARD_WAIT_S = 120.0  # a send waits this long after its time for the card of its picture
+MAX_ATTEMPTS = 3  # a post of Content not delivered goes again by another account of the pool, this many in all
 INTAKE_AFTER_S = 5.0  # a message sent to cbcdb waits this long for a /cbc addtext|addpic that takes it
 PERIODIC_S = 0.5
 CLEAN_EVERY_S = 3600.0
@@ -525,7 +528,7 @@ class CBContentModule(Module):
         if run["state"] not in OPEN:
             return f"{PREFIX}: #{run_id} уже не в очереди"
         if run["state"] == "queued":
-            key = f"{_send_key(run_id, run['run_at'])}:0"
+            key = await _current_key(pool, run_id, run["run_at"])
             task = await pool.fetchrow("SELECT stage, finished_at FROM outbound_tasks WHERE dedup_key = $1", key)
             if task is not None and task["finished_at"] is None and (
                     task["stage"] == "sending" or not await _cancel(pool, key, author)):
@@ -894,10 +897,10 @@ class CBContentModule(Module):
     async def _info(self, kind: str, row: dict[str, Any]) -> str:
         zone = ZoneInfo(self.cfg().timezone)
         # The @username from Role Manager when it runs (rm_users); without it the TGID alone.
-        name = await self.svc.db.pool.fetchval(
-            "SELECT CASE WHEN to_regclass('rm_v_users') IS NULL THEN NULL ELSE "
-            "(xpath('/row/u/text()', query_to_xml(format('SELECT username AS u FROM rm_v_users WHERE tg_id = %s', "
-            "$1::bigint), false, true, '')))[1]::text END", row["author"])
+        pool = self.svc.db.pool
+        name = None  # (an author RM does not know made the xpath of an empty document fail, 2026-12-18)
+        if await pool.fetchval("SELECT to_regclass('rm_v_users') IS NOT NULL"):
+            name = await pool.fetchval("SELECT username FROM rm_v_users WHERE tg_id = $1", row["author"])
         who = f"@{name} (TGID {row['author']})" if name else f"TGID {row['author']}"
         title = self.svc.chats().get(row.get("chat_id") or 0, ([], None))[1] or str(row.get("chat_id"))
         how = {"command": f"/cbc add{'text' if kind == 'text' else 'pic'} в «{title}»", CONTENT: "бот, Content",
@@ -1450,6 +1453,15 @@ class CBContentModule(Module):
             try:
                 await self._tick_one(run, cfg)
             except Refused as exc:  # one send of a mailing of Content fails, the schedule goes on
+                if time.time() < run["run_at"].timestamp() + CARD_WAIT_S:
+                    # Its time has not come: tried again at the next tick, the group cbc told once - not a failure
+                    # (2026-12-18: run 140 «failed» 24 days in 12 s, each date at once after the other).
+                    error = str(exc)
+                    local = run["run_at"].astimezone(ZoneInfo(cfg.timezone))
+                    await self._content_told(
+                        run, f"{PREFIX} ⚠️ Content #{run['id']} · {local:%d.%m %H:%M}: {error} — повторю до времени "
+                             f"отправки", "early:" + hashlib.md5(error.encode()).hexdigest()[:12])
+                    return
                 await self._done_send(run, False, str(exc), cfg)
             return
         await self._tick_one(run, cfg)
@@ -1462,7 +1474,21 @@ class CBContentModule(Module):
                 local = at.astimezone(ZoneInfo(cfg.timezone))
                 await self._done_send(run, False, f"в {local:%m.%Y} нет {run['sday']} числа", cfg)
             return
-        key = _send_key(run["id"], at)
+        attempt = 0
+        if run["how"] == CONTENT:
+            tries = await _attempts(self.svc.db.pool, run["id"], at)
+            attempt = max(len(tries) - 1, 0)
+            last = tries[-1] if tries else None
+            if (last is not None and last["finished_at"] is not None and last["status"] != "delivered"
+                    and len(tries) < MAX_ATTEMPTS and late <= cfg.run_timeout_s):
+                # The post was not delivered: the same send again by another account of the pool (2026-12-18).
+                failed = {int(r["account_id"]) for r in tries if r["account_id"] is not None}
+                try:
+                    await self._queue_content(run, _send_key(run["id"], at, len(tries)), cfg, avoid=failed)
+                    return
+                except Refused as exc:  # no other account: the send fails with the reason of the last attempt
+                    log.info("CBC: run %s, no other account for the send of %s: %s", run["id"], at, exc)
+        key = _send_key(run["id"], at, attempt)
         rows = {r["dedup_key"]: r for r in await self.svc.db.pool.fetch(
             "SELECT dedup_key, status, reason_code, finished_at, delivered_msg_id, account_id FROM outbound_tasks "
             "WHERE dedup_key = ANY($1)", [f"{key}:0", f"{key}:1"])}
@@ -1577,7 +1603,8 @@ class CBContentModule(Module):
                                   reply_prev=True)]
         await self._outbox(first)
 
-    async def _queue_content(self, run: dict[str, Any], key: str, cfg: CBCConfig) -> None:
+    async def _queue_content(self, run: dict[str, Any], key: str, cfg: CBCConfig, *,
+                             avoid: frozenset[int] | set[int] = frozenset()) -> None:
         """A send of a mailing of Content (D-BOT-10): to a channel - a bot of the pool in it posts, the link is the
         button «Участвовать»; to the bot of the kassa - a user account, then the command as an answer. The account
         is chosen at every send (the pool changes); with a picture it must be in cbcdb (the card is read there)."""
@@ -1591,6 +1618,10 @@ class CBContentModule(Module):
             if pic is None:
                 raise Refused(f"изображения №{run['pic_id']} нет")
             if pic["card_msg"] is None:
+                # The card of a new picture is made by `_cards` a moment later (2026-12-18: a mailing approved right
+                # after its picture failed for good): it is waited for until the time of the send has come.
+                if time.time() < run["run_at"].timestamp() + CARD_WAIT_S:
+                    return
                 raise Refused(f"изображение №{run['pic_id']} не сохранено в cbc db (бот должен состоять в группе)")
             media = (pic["card_chat"], pic["card_msg"])
         accounts, chats = self.svc.accounts(), self.svc.chats()
@@ -1605,7 +1636,7 @@ class CBContentModule(Module):
         if tgt["kind"] == "channel":
             chat = int(tgt["chat_ref"])
             ready = sorted((kind != "bot", a) for a, kind in accounts.items()
-                           if member(a, chat) and member(a, media[0]))
+                           if member(a, chat) and member(a, media[0]) and a not in avoid)
             if run["button_url"]:
                 ready = [r for r in ready if not r[0]]  # buttons: a bot only
             if not ready:
@@ -1622,7 +1653,8 @@ class CBContentModule(Module):
                 sender="bot" if accounts.get(account) == "bot" else "user", markup=markup, dedup_key=f"{key}:0",
                 media_chat_id=media[0], media_msg_id=media[1], priority=PRIORITY, not_before_s=wait))
             return
-        users = sorted(a for a, kind in accounts.items() if kind == "user" and member(a, media[0]))
+        users = sorted(a for a, kind in accounts.items()
+                       if kind == "user" and member(a, media[0]) and a not in avoid)
         if not users:
             raise Refused("нет пользовательского аккаунта" + (" в cbc db" if media[0] else "") + " для отправки боту")
         account = run["account_id"] if run["account_id"] in users else users[0]
@@ -1640,7 +1672,7 @@ class CBContentModule(Module):
     async def _content_cancel(self, run: dict[str, Any]) -> None:
         """«N отмена» in the bot (D-BOT-10): as /cbc del; a send on its way now - the next tick tries again."""
         if run["state"] == "queued" and run["run_at"] is not None:
-            key = f"{_send_key(run['id'], run['run_at'])}:0"
+            key = await _current_key(self.svc.db.pool, run["id"], run["run_at"])
             task = await self.svc.db.pool.fetchrow("SELECT stage, finished_at FROM outbound_tasks WHERE dedup_key = $1",
                                                    key)
             if task is not None and task["finished_at"] is None and (
@@ -1910,9 +1942,29 @@ def _watch_when(run: dict[str, Any]) -> When | None:
     return When(run["sched"], day=run["sday"]) if run["sched"] else None
 
 
-def _send_key(run_id: int, at: datetime) -> str:
-    """The dedup key of the steps of one send: one per run and moment."""
-    return f"{NAME}:{run_id}:{int(at.timestamp())}:step"
+def _send_key(run_id: int, at: datetime, attempt: int = 0) -> str:
+    """The dedup key of the steps of one send: one per run, moment and attempt (an attempt > 0 is a send of
+    Content again by another account of the pool after the post was not delivered, 2026-12-18)."""
+    return f"{NAME}:{run_id}:{int(at.timestamp())}:step" + (f":r{attempt}" if attempt else "")
+
+
+async def _attempts(pool: Any, run_id: int, at: datetime) -> list[Any]:
+    """The posts (step 0) of the attempts of one send, in order: dedup key, status, account."""
+    keys = [f"{_send_key(run_id, at, n)}:0" for n in range(MAX_ATTEMPTS)]
+    rows = {r["dedup_key"]: r for r in await pool.fetch(
+        "SELECT dedup_key, status, finished_at, account_id FROM outbound_tasks WHERE dedup_key = ANY($1)", keys)}
+    out = []
+    for k in keys:
+        if k not in rows:
+            break
+        out.append(rows[k])
+    return out
+
+
+async def _current_key(pool: Any, run_id: int, at: datetime) -> str:
+    """The key of step 0 of the latest attempt of a send (what /cbc del and «отмена» cancel)."""
+    n = max(len(await _attempts(pool, run_id, at)) - 1, 0)
+    return f"{_send_key(run_id, at, n)}:0"
 
 
 async def _cancel(pool: Any, key: str, author: int | str) -> bool:

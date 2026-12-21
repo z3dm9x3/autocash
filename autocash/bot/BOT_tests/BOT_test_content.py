@@ -51,7 +51,7 @@ def buttons(fake: FakeTelegram, chat_id: int, msg_id: int) -> list[str]:
 
 
 async def content_app(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any], tmp_path: Any,
-                      contest: bool = False) -> App:
+                      contest: bool = False, accounts: tuple[int, ...] = (ACCOUNT, BOT)) -> App:
     env = tmp_path / "bot.env"
     env.write_text("BOT_TOKEN=1:x\n", encoding="utf-8")
     cbc: dict[str, Any] = {"command": "/mailing", "channel": PROMO5}
@@ -70,7 +70,7 @@ async def content_app(app_factory: AppFactory, fake: FakeTelegram, config: dict[
     fake.chats[PROMO5].admins = {ACCOUNT, BOT}  # a bot publishes, a user account edits (Content 3.0)
     fake.add_chat(PROMO7, "channel", "Promo 7", members=(ACCOUNT, BOT))
     fake.usernames["promo_bot_x"] = 9310
-    app = await started(app_factory(cfg=config, accounts=(ACCOUNT, BOT), modules=[
+    app = await started(app_factory(cfg=config, accounts=accounts, modules=[
         RoleManagerModule(), CBContentModule(), BotModule()]))
     app.store.directory.set_group(bare_group_id(GROUP), "cbc")
     app.store.directory.set_group(bare_group_id(DB), "cbcdb")

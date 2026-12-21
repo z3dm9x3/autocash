@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -28,6 +29,7 @@ from autocash.bot.BOT_tests.BOT_test_content import (
     content_app,
 )
 from autocash.bot.BOT_tests.BOT_test_content import T as TEXTS
+from autocash.modules.combinator.CBC import CBC_contract as C
 from autocash.modules.combinator.CBC import CBC_publish as publish
 from autocash.modules.combinator.CBC.CBC_module import INTAKE_AFTER_S
 from tests.conftest import ACCOUNT, AppFactory
@@ -192,3 +194,111 @@ def test_dates_and_the_schedule_in_words() -> None:
     assert content.when_text("once", [date(2026, 12, 19), date(2027, 1, 8)], [], ["12:30", "12:34"]) == \
         "19 декабря (суббота) и 8 января (пятница), в 12:30 и 12:34"
     assert content.when_text("mid", [], [], ["15:30"]) == "Каждый день, в 15:30"
+
+
+async def test_a_once_mailing_waits_for_the_card_of_its_picture(app_factory: AppFactory, fake: FakeTelegram,
+                                                                config: dict[str, Any], tmp_path: Any) -> None:
+    """A picture is kept in cbcdb a moment after the approval: a once mailing made at once waits for its card and
+    is not failed (2026-12-18: «изображение №2 не сохранено в cbc db» right after «Утверждаем»)."""
+    publish.forget()
+    app = await content_app(app_factory, fake, config, tmp_path)
+    pool = app.db.pool
+    photo = fake.post(GROUP, WRITER, "", media_type="photo").id_for(ACCOUNT)
+    tgt = await C.target(pool, "promo5")
+    assert tgt is not None
+    tomorrow = datetime.now(UTC).astimezone(TZ).date() + timedelta(days=1)
+    created = await C.create(pool, author=WRITER, bot_id=ACCOUNT, tgt=tgt,
+                             composed=C.compose(tgt, "Текст", [], "https://t.me/x"),
+                             schedule=C.Schedule("once", ("19:00",), on=tomorrow), pic=(GROUP, photo, "photo"),
+                             now=datetime.now(UTC))
+    await wait_for(lambda: pool.fetchval("SELECT card_msg FROM cbc.pics WHERE id = $1", created.pic_id),
+                   what="the card of the picture", timeout=30)
+    await wait_for(lambda: pool.fetchval("SELECT 1 FROM outbound_tasks WHERE rule = 'cbc.content'"),
+                   what="the send queued", timeout=30)
+    run = await pool.fetchrow("SELECT state, failed FROM cbc.runs WHERE id = $1", created.run_id)
+    assert (run["state"], run["failed"]) == ("queued", 0)
+
+
+async def test_a_refused_send_before_its_time_is_not_failed(app_factory: AppFactory, fake: FakeTelegram,
+                                                            config: dict[str, Any], tmp_path: Any) -> None:
+    """A send refused before its time is tried again, not failed, and the schedule does not run through its dates
+    (2026-12-18: run 140 «failed» 24 days in 12 s); the group cbc is told once."""
+    publish.forget()
+    app = await content_app(app_factory, fake, config, tmp_path)
+    pool = app.db.pool
+    tgt = await C.target(pool, "promo5")
+    assert tgt is not None
+    await pool.execute("UPDATE cbc.content_targets SET chat_ref = '-1009999999999' WHERE code = 'promo5'")
+    created = await C.create(pool, author=WRITER, bot_id=ACCOUNT, tgt=tgt,
+                             composed=C.compose(tgt, "Текст", [], "https://t.me/x"),
+                             schedule=C.Schedule("daily", ("19:00",)), pic=None, now=datetime.now(UTC))
+    await wait_for(lambda: pool.fetchval("SELECT 1 FROM outbound_tasks WHERE rule = 'cbc.content.told'"),
+                   what="the warning", timeout=30)
+    await asyncio.sleep(2)
+    run = await pool.fetchrow("SELECT state, failed FROM cbc.runs WHERE id = $1", created.run_id)
+    assert (run["state"], run["failed"]) == ("queued", 0)
+    assert await pool.fetchval("SELECT count(*) FROM cbc.sends WHERE run_id = $1", created.run_id) == 0
+    assert await pool.fetchval("SELECT count(*) FROM outbound_tasks WHERE rule = 'cbc.content.told'") == 1
+
+
+async def test_a_post_not_delivered_goes_again_by_another_account(app_factory: AppFactory, fake: FakeTelegram,
+                                                                  config: dict[str, Any], tmp_path: Any) -> None:
+    """The post of a mailing to the bot of the kassa not delivered by one account of the pool goes again by another
+    one in cbcdb, then the command (2026-12-18: a send must not be lost to one account)."""
+    from autocash.bot.BOT_tests.BOT_test_content import KASSA
+    from autocash.core.telegram.api import TelegramError
+
+    second = 112
+    fake.client(second, "user")
+    publish.forget()
+    original = fake.add_chat
+
+    def add_chat(chat_id: int, *args: Any, **kwargs: Any) -> Any:
+        if chat_id in (KASSA, DB):
+            kwargs["members"] = (*kwargs.get("members", ()), second)
+        return original(chat_id, *args, **kwargs)
+
+    fake.add_chat = add_chat  # type: ignore[method-assign]
+    app = await content_app(app_factory, fake, config, tmp_path, accounts=(ACCOUNT, second, BOT))
+    pool = app.db.pool
+    tgt = await C.target(pool, "rucash_bot")
+    assert tgt is not None
+    photo = fake.post(GROUP, WRITER, "", media_type="photo").id_for(ACCOUNT)
+    created = await C.create(pool, author=WRITER, bot_id=ACCOUNT, tgt=tgt,
+                             composed=C.compose(tgt, "Текст", [], "https://t.me/x"),
+                             schedule=C.Schedule("daily", ("19:00",)), pic=(GROUP, photo, "photo"),
+                             now=datetime.now(UTC))
+    await wait_for(lambda: pool.fetchval("SELECT card_msg FROM cbc.pics WHERE id = $1", created.pic_id),
+                   what="the card of the picture", timeout=30)
+    first = ACCOUNT  # the first user account of the pool in cbcdb is chosen
+    other = second
+    fake.fail_next(first, TelegramError("USER_IS_BLOCKED"), method="send")
+    await pool.execute("UPDATE cbc.runs SET run_at = now() WHERE id = $1", created.run_id)
+    at = await pool.fetchval("SELECT run_at FROM cbc.runs WHERE id = $1", created.run_id)
+    await wait_for(lambda: pool.fetchval("SELECT 1 FROM cbc.sends WHERE run_id = $1", created.run_id),
+                   what="the send counted", timeout=60)
+    assert await pool.fetchval("SELECT ok FROM cbc.sends WHERE run_id = $1 AND at = $2", created.run_id, at)
+    rows = await pool.fetch("SELECT dedup_key, status, account_id FROM outbound_tasks WHERE dedup_key LIKE $1 "
+                            "ORDER BY id", f"cbc:{created.run_id}:%:step%")
+    assert [(r["status"], r["account_id"]) for r in rows] == [
+        ("not_delivered", first), ("delivered", other), ("delivered", other)]
+
+
+async def test_a_source_added_in_the_group_keeps_its_formatting(app_factory: AppFactory, fake: FakeTelegram,
+                                                                config: dict[str, Any], tmp_path: Any) -> None:
+    """«➕ Добавить источник» in the group cbc: the text is kept with its entities, not as the markdown of the
+    pipeline (2026-12-19: «**БОЕВОЙ ПРОПУСК**» went to the bot of the kassa with the stars)."""
+    publish.forget()
+    app = await content_app(app_factory, fake, config, tmp_path)
+    pool = app.db.pool
+    fake.post(GROUP, WRITER, "/start")
+    menu = await group_answer(fake, TEXTS.menu, 0)
+    press(fake, menu, "s")
+    await wait_for(lambda: pool.fetchval("SELECT step = 'source' FROM bot_content_drafts WHERE tg_id = $1", WRITER),
+                   what="the source step")
+    bold = [{"_": "MessageEntityBold", "offset": 0, "length": 5}]
+    fake.post(GROUP, WRITER, "Бонус и Участвовать", entities=bold)
+    await wait_for(lambda: pool.fetchval("SELECT 1 FROM cbc.texts WHERE how = 'content'"), what="the text")
+    row = await pool.fetchrow("SELECT plain, entities, chat_id FROM cbc.texts WHERE how = 'content'")
+    assert row["plain"] == "Бонус и Участвовать" and row["chat_id"] == GROUP
+    assert {"_": "MessageEntityBold", "offset": 0, "length": 5} in json.loads(row["entities"])
