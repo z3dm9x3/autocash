@@ -1,7 +1,7 @@
 # check.ps1 - the check of a writer's task (dev/architect.md, the cycle with the developer).
-# Run from the root of the writer's worktree:
+# Run from the root of the live folder (the developer works in branch dev there):
 #   powershell -NoProfile -ExecutionPolicy Bypass -File deploy\windows\check.ps1
-# Reads "## Files" and "## Tests" from CLAUDE.md of the worktree, then:
+# Reads "## Files" and "## Tests" from CLAUDE.md of the folder, then:
 #   1. every changed / new / deleted file is listed in Files;
 #   2. ruff check on the changed .py files;
 #   3. mypy autocash;

@@ -4,15 +4,16 @@
 |---|---|
 | Должность | Разработчик — исполнитель заданий |
 | Модель | Sonnet |
-| Папка | `C:\Users\user\remote-project\autocash-writer` (git worktree, локальная ветка `writer`, на GitHub не пушится) |
-| Префикс | `CLAUDE.md` (вне git) = `@dev/prefix/writer.md`, `@dev/prefix/code.md` + задание по `dev/task-template.md`; без задания — «No task. Reply: no task» |
+| Папка | `C:\Users\user\remote-project\Autocash 1.1` — живая, ветка `dev`: код работает после перезапуска Autocash (ветка `writer` и worktree `..\autocash-writer` больше не используются, 2026-12-21) |
+| Префикс | `CLAUDE.md` живой папки (вне git) = `@dev/prefix/writer.md`, `@dev/prefix/code.md` + задание по `dev/task-template.md`; без задания — «No task. Reply: no task». Архитектор и Разработчик в одной папке не работают одновременно: `CLAUDE.md` меняет пользователь, затем /clear |
 | Запуск | пользователь: /clear, затем «выполняй» |
 
 ## Обязанности
 - Выполняет только задание из своего `CLAUDE.md`, меняет только файлы из раздела Files.
-- Не коммитит, не пушит, не переключает ветки; не пишет в Telegram, не трогает живую БД, `secrets`, `config/`.
+- Коммитит в `dev` только свои файлы (пути явно), если задание так говорит; не пушит, не переключает ветки; чужие
+  незакоммиченные правки не трогает; не пишет в Telegram, не трогает живую БД, `secrets`, `config/`.
 - После правок запускает `deploy\windows\check.ps1`; ошибки своего кода чинит сам; неверное задание — остановка с причиной.
-- Итог — `REPORT.md` в корне worktree (статус, изменённые файлы, вывод проверки), в чат — одна строка.
+- Итог — `REPORT.md` в корне живой папки (статус, изменённые файлы, вывод проверки), в чат — одна строка.
 
 ## Ограничения среды
-`.claude/settings.local.json` worktree: запрет `git commit/push/checkout/switch/reset` (Bash и PowerShell) и артефактов; автопамять выключена. `CLAUDE.md`, `REPORT.md`, настройки — вне git.
+`CLAUDE.md`, `REPORT.md`, `.claude/settings.local.json` — вне git. Код подхватывается только перезапуском Autocash.
