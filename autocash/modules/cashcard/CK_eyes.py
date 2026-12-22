@@ -45,6 +45,9 @@ async def kassa_of(pool: Any, method: str | None) -> str | None:
     method itself («[PDF] Моментальная выдача QR 📱» -> «Favorit Cash»)."""
     if not method:
         return method
+    # A kassa name is no method: the search below would read every deposit of orders and find nothing (8 s).
+    if await pool.fetchval("SELECT 1 FROM orders_v_kassas WHERE kassa = $1 LIMIT 1", method):
+        return method
     return await pool.fetchval(KASSA_OF_METHOD, method) or method
 
 
@@ -59,7 +62,15 @@ async def order_of(pool: Any, chat_id: int, msg_id: int) -> tuple[str, str] | No
     main = await pool.fetchval("SELECT orders_ww_main(chat_id, msg_id) FROM orders_v_withdrawals WHERE chat_id = $1 "
                                "AND msg_id = $2", chat_id, msg_id)
     if main is not None:
-        return f"w:{chat_id}:{main}", "withdrawal"
+        # The main of the twins moves when a copy with a smaller number is recorded later: a request already marked
+        # keeps the key it was made with (D-CK-20, vqAH 2026-12-21).
+        made = await pool.fetchval(
+            "SELECT e.order_key FROM orders_v_withdrawals w "
+            "JOIN ck_cards k ON k.src_chat = w.chat_id AND k.code = w.code "
+            "JOIN ck_eyes e ON e.card_id = k.id AND e.kind = 'withdrawal' "
+            "WHERE w.chat_id = $1 AND w.msg_id = $2 AND orders_ww_main(k.src_chat, k.src_msg) = $3 "
+            "ORDER BY e.removed_at IS NULL DESC, e.created_at DESC LIMIT 1", chat_id, msg_id, main)
+        return made or f"w:{chat_id}:{main}", "withdrawal"
     return None
 
 

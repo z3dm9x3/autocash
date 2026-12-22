@@ -33,8 +33,9 @@ from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.core.telegram.api import RawEvent
 from autocash.core.trace.codes import Reason, Status
 from autocash.modules.api import Context, Event, Module, Services
-from autocash.modules.cashcard import CK_eyes, CK_ok, CK_refail, CK_topay
+from autocash.modules.cashcard import CK_eyes, CK_ok, CK_refail
 from autocash.modules.cashcard import CK_text as T
+from autocash.modules.cashcard.CKT import CKT_topay
 
 log = logging.getLogger(__name__)
 
@@ -101,6 +102,7 @@ class CashcardModule(Module):
         self._lock = asyncio.Lock()
         self._bg: set[asyncio.Task[None]] = set()
         self._last_reaction: asyncio.Task[None] | None = None
+        self._topay = CKT_topay.TopayQueue(self)
         # The boards are built when the version of the cards moved, something was left waiting, the slot changed, or
         # once in `board_full_s` (D-CK-19).
         self._board_ver: int | None = None
@@ -114,7 +116,11 @@ class CashcardModule(Module):
         if not kassa:
             return kassa
         if kassa not in self._kassas:
-            self._kassas[kassa] = await CK_eyes.kassa_of(self.svc.db.pool, kassa) or kassa
+            try:
+                self._kassas[kassa] = await CK_eyes.kassa_of(self.svc.db.pool, kassa) or kassa
+            except TimeoutError:  # an old method: it must not break the tick (the reports, the 👌) again and again
+                log.warning("CK: the kassa of %r not found in time, shown as it is", kassa)
+                self._kassas[kassa] = kassa
         return self._kassas[kassa]
 
     def reaction(self, event: RawEvent, received: float) -> None:
@@ -353,7 +359,11 @@ class CashcardModule(Module):
                 f"Открыто {row['open']}, всего {row['total']}.")
 
     # ---- the tick: database -> Outbox -----------------------------------------------------------------------
+    async def stop(self) -> None:
+        await self._topay.stop()
+
     async def periodic(self) -> None:
+        self._topay.kick()  # its own queue: the cards never wait for Top Pay (D-CK-21)
         async with self._lock:
             try:
                 await self._sync()
@@ -366,7 +376,6 @@ class CashcardModule(Module):
         await self._locate()
         await self._cards()
         await CK_eyes.sweep(self)
-        await CK_topay.sweep(self)
         await self._delete_trash()
         await self._boards()
 

@@ -111,6 +111,30 @@ async def test_eyes_on_the_twins_of_a_basic_group_make_one_card(
     await wait_for(lambda: deleted(fake, SUP, msg_id), timeout=30, what="the card deleted")
 
 
+async def test_a_twin_recorded_after_the_card_does_not_keep_the_card(
+        app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any]) -> None:
+    """The copy with the smaller number comes into orders after the card was made: the main of the twins moves, the
+    card still goes with its 👀 (D-CK-20, vqAH)."""
+    app = await ck_app(app_factory, fake, config)
+    fake.add_chat(WW, "supergroup", "Kassa WW", members=(ACCOUNT,))
+    early, late = fake.post(WW, BOT, "[ВЫВОД] vqAH (копия)"), fake.post(WW, BOT, "[ВЫВОД] vqAH")
+
+    async def record(msg_id: int) -> None:
+        await app.db.pool.execute(
+            "INSERT INTO orders_withdrawals (chat_id, msg_id, code, mel_id, tg_id, amount, method, message_date, "
+            "fields, source) VALUES ($1, $2, 'vqAH', '1843314989', 555, 5000, 'Kassa WW', "
+            "'2026-12-18 13:00:00+00', '{}', 'live')", WW, msg_id)
+
+    await record(late.id_for(ACCOUNT))
+    fake.set_reactions(late, 1, NONE, emoji={"👀": 1})
+    await wait_for(lambda: card_of_text(fake, "Заявка: vqAH") is not None, timeout=30, what="the card in sup")
+    await app.idle()
+    msg_id = (card_of_text(fake, "Заявка: vqAH") or (0, ""))[0]
+    await record(early.id_for(ACCOUNT))
+    fake.set_reactions(late, 0, NONE, emoji={})
+    await wait_for(lambda: deleted(fake, SUP, msg_id), timeout=30, what="the card deleted")
+
+
 async def test_ok_of_a_pool_account_takes_back_the_reactions_then_itself(
         app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any]) -> None:
     """👌 of an account of the pool on a request: the reactions of the pool on every message of the request are taken

@@ -39,7 +39,7 @@ async def _messages(pool: Any, chat: int, key: str) -> list[int]:
     else:
         main = int(key.rsplit(":", 1)[1])
         rows = await pool.fetch("SELECT msg_id FROM orders_v_withdrawals WHERE chat_id = $1 "
-                                "AND orders_ww_main(chat_id, msg_id) = $2", chat, main)
+                                "AND orders_ww_main(chat_id, msg_id) = orders_ww_main($1, $2)", chat, main)
     return sorted({int(r["msg_id"]) for r in rows})
 
 
