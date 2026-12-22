@@ -14,6 +14,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Any
 
@@ -96,6 +97,8 @@ class AccountPool:
         self.api_ready = asyncio.Event()  # stored FloodWait pauses are loaded: active calls may start
         self.intake = True
         self.reconcilers: list[Reconciler] = []
+        # (chat, since) -> its history is loaded again after a gap (core/backfill.py); set by the App.
+        self.on_gap: Callable[[int, datetime], Awaitable[None]] | None = None
         self.changed_at = time.monotonic()
         self.on_account_added: Callable[[], None] = lambda: None  # the App wakes the protocols
         self._seen_pts: dict[int, int] = {}
@@ -562,26 +565,34 @@ class AccountPool:
             self._changed()
 
     async def too_long(self, chat_id: int, pts_to: int | None) -> None:
-        """"difference too long": the source gets a gap mark and open entities are reconciled (FT-2.7)."""
+        """"difference too long": the source gets a gap mark, its history is loaded again (Backfill closes the gap when
+        done) and open entities are reconciled (FT-2.7)."""
         pts_from = self.pts.get(chat_id)
         target = pts_to if pts_to is not None else self._seen_pts.get(chat_id, pts_from or 0)
         name = self._store.current.source(chat_id).cfg.name or await self._writer.submit_sync(
             lambda conn: conn.fetchval("SELECT title FROM sources WHERE chat_id = $1", chat_id)) or str(chat_id)
         self._notify(logcard.card("Пул", f"Разрыв в источнике — {name}", logcard.IMPORTANT)
                      .row("чат", logcard.Code(chat_id)).row("", "пропущено слишком много обновлений, нужна сверка"))
-        gap_id = await self._writer.submit_sync(lambda conn: conn.fetchval(
-            "INSERT INTO source_gaps (chat_id, pts_from, pts_to) VALUES ($1, $2, $3) RETURNING id",
-            chat_id, pts_from, target))
+        # Everything up to the last stored counter was accepted: the history is needed from that moment on, and not
+        # less than `gap_lookback_h` - an older message may have been edited in the gap.
+        seen = await self._writer.submit_sync(lambda conn: conn.fetchval(
+            "SELECT updated_at FROM chat_poll_state WHERE chat_id = $1", chat_id))
+        since = datetime.now(UTC) - timedelta(hours=self._store.current.config.backfill.gap_lookback_h, minutes=1)
+        if seen is not None:
+            since = min(since, seen - timedelta(minutes=10))
+        await self._writer.submit_sync(lambda conn: conn.execute(
+            "INSERT INTO source_gaps (chat_id, pts_from, pts_to) VALUES ($1, $2, $3)", chat_id, pts_from, target))
         self.caught_up(chat_id, target)
-        reconciled = False
+        if self.on_gap is not None and self._store.current.source(chat_id).policy == "full":
+            try:
+                await self.on_gap(chat_id, since)
+            except Exception:  # the gap stays open: Backfill looks for such gaps itself
+                log.exception("the history of chat %s is not asked for", chat_id)
         for reconcile in self.reconcilers:
             try:
-                reconciled = bool(await reconcile(chat_id)) or reconciled
+                await reconcile(chat_id)
             except Exception:
                 log.exception("reconcile of chat %s failed", chat_id)
-        if reconciled:
-            self._writer.submit(lambda conn: conn.execute(
-                "UPDATE source_gaps SET status = 'reconciled', reconciled_at = now() WHERE id = $1", gap_id))
 
     # ---- lifecycle -----------------------------------------------------------------------
     async def stop(self) -> None:

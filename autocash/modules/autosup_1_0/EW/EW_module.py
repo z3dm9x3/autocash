@@ -14,8 +14,8 @@ operator typed a message, or Autosup / QuickKast sent one. The report:
 previous day up to the same time. The day is the Moscow day.
 
 /endwork (manager and above, the group logs) - the report now. By itself in `logs`: at the times of `reports`
-(16:45 by Dmitry, 22:45 by a random account of the pool that works till 23:00), a new message each time (nothing is
-pinned); the last report of a Monday adds the medians of the last week, of the 1st - of the last month.
+(16:45 by Dmitry, 22:45 by a random member of `logs` that works till 23:00, else by any member), a new message each
+time (nothing is pinned); the last report of a Monday adds the medians of the last week, of the 1st - of the last month.
 """
 
 from __future__ import annotations
@@ -160,14 +160,12 @@ class EndworkModule(Module):
             at = datetime.combine(local.date(), time(hh, mm), MSK)
             if not at <= now < at + timedelta(hours=1):
                 continue
-            account = self._writer(slot, now)
+            day = local.date()
+            if await self.svc.db.pool.fetchval("SELECT 1 FROM ew_reports WHERE day = $1 AND slot = $2", day, slot.time):
+                continue  # sent already
+            account = self._writer(slot, now, logs)
             if account is None:
                 continue
-            day = local.date()
-            if not await self.svc.db.pool.fetchval(
-                    "INSERT INTO ew_reports (day, slot, account_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING "
-                    "RETURNING 1", day, slot.time, account):
-                continue  # sent already
             texts = [await self.report(now)]
             if i == len(slots) - 1:  # the last report of the day: the week on Mondays, the month on the 1st
                 if day.weekday() == 0:
@@ -177,11 +175,15 @@ class EndworkModule(Module):
                     texts.append(await self.period(last.replace(day=1), last, "Месяц"))
             for n, text in enumerate(texts):
                 await self._send(logs, account, text, f"{NAME}:{day}:{slot.time}:{n}")
+            # Marked only now: a failure above is tried again at the next tick, the dedup key keeps the report single.
+            await self.svc.db.pool.execute("INSERT INTO ew_reports (day, slot, account_id) VALUES ($1, $2, $3) "
+                                           "ON CONFLICT DO NOTHING", day, slot.time, account)
 
-    def _writer(self, slot: Slot, now: datetime) -> int | None:
-        """The account that writes this report: the one named, if it is in the pool and works today; else a random
-        account of the pool that works today till `until`."""
-        active = list(self.svc.accounts())
+    def _writer(self, slot: Slot, now: datetime, logs: int) -> int | None:
+        """The account that writes this report, always a member of `logs`: the one named, if it is in the pool and
+        works today; else a random one that works today till `until`; nobody does - any one, whatever its hours."""
+        members = self.svc.chats().get(logs, ([], None))[0]
+        active = [a for a in self.svc.accounts() if a in members]
         today = now.astimezone(MSK).date()
         if slot.account is not None:
             return slot.account if slot.account in active and today.weekday() in self._schedule(slot.account).days \
@@ -190,7 +192,7 @@ class EndworkModule(Module):
         until = time(hh, mm)
         able = [a for a in active if today.weekday() in self._schedule(a).days
                 and (self._schedule(a).end == time.max or self._schedule(a).end >= until)]
-        return random.choice(able) if able else None
+        return random.choice(able or active) if active else None
 
     async def _send(self, chat: int, account: int, text: str, key: str) -> None:
         create = self.svc.outbox

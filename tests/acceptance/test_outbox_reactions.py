@@ -80,7 +80,7 @@ async def _react(app: App, msg: int, emoji: str, key: str) -> None:
 
 async def test_a_reaction_goes_to_the_account_without_one_and_is_added_next_to_the_own(
         app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any]) -> None:
-    config["outbox"] = {**config["outbox"], "react_check_after_s": 0.1}
+    config["outbox"] = {**config["outbox"], "react_check_after_s": 0.1, "react_recheck_after_s": 0.1}
     fake.add_chat(CHAT, "supergroup", "Kassa", members=(ACCOUNT, OTHER))
     mod = Reacter()
     app = await started(app_factory(cfg=config, modules=[mod], accounts=(ACCOUNT, OTHER)))
@@ -111,3 +111,47 @@ async def test_a_reaction_goes_to_the_account_without_one_and_is_added_next_to_t
             break
         await asyncio.sleep(0.2)
     assert await journal() == 1
+
+
+async def test_a_lost_reaction_is_put_again_once_unless_a_newer_one_was_asked_for(
+        app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any]) -> None:
+    """D-OBX-19."""
+    config["outbox"] = {**config["outbox"], "react_check_after_s": 0.3, "react_recheck_after_s": 0.5}
+    fake.add_chat(CHAT, "supergroup", "Kassa", members=(ACCOUNT,))
+    mod = Reacter()
+    app = await started(app_factory(cfg=config, modules=[mod]))
+    msg = fake.post(CHAT, 999, "one")
+    mid = msg.id_for(ACCOUNT)
+    await _react(app, mid, "👍", "l1")
+    await wait_for(lambda: len(fake.reactions) == 1, what="the reaction")
+    msg.mine, msg.emoji = {}, ()  # Telegram lost it
+    await wait_for(lambda: len(fake.reactions) == 2 and "👍" in mod.book.own.get(ACCOUNT, ()), what="put again")
+    await app.writer.flush()
+    assert await app.db.pool.fetchval("SELECT count(*) FROM errors WHERE kind = 'outbox_reaction'") == 0
+
+    other = fake.post(CHAT, 999, "two")
+    oid = other.id_for(ACCOUNT)
+    await _react(app, oid, "👍", "l2")
+    await wait_for(lambda: len(fake.reactions) == 3, what="the reaction on the second")
+    other.mine, other.emoji = {}, ()
+    mod.book.own = {}
+    await _react(app, oid, "👎", "l3")
+    await wait_for(lambda: len(fake.reactions) == 4, what="the newer reaction")
+    await asyncio.sleep(2)
+    assert [r[3] for r in fake.reactions if r[2] == oid] == ["👍", "👎"]
+
+
+async def test_a_message_deleted_before_is_a_done_delete(
+        app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any]) -> None:
+    """D-OBX-20."""
+    fake.add_chat(CHAT, "supergroup", "Kassa", members=(ACCOUNT, OTHER))
+    app = await started(app_factory(cfg=config, modules=[Reacter()], accounts=(ACCOUNT, OTHER)))
+    msg = fake.post(CHAT, 999, "gone")
+    fake.delete(msg)
+    create = app.modules[0].services.outbox  # type: ignore[union-attr]
+    assert create is not None
+    await create(OutboundDraft(chat_id=CHAT, text="", rule="t", kind="notify", action="delete",
+                               target_msg_id=msg.id_for(ACCOUNT), dedup_key="d1"), "reacter")
+    await wait_for(lambda: app.db.pool.fetchval("SELECT status = 'delivered' FROM outbound_tasks "
+                                                "WHERE dedup_key = 'd1'"), what="the delete done")
+    assert await app.db.pool.fetchval("SELECT string_agg(result, ',') FROM outbound_attempts") == "already_gone"

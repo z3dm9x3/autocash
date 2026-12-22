@@ -153,6 +153,7 @@ class App:
         self.gateway.on_command = self.commands.emergency
         self.monitor = TraceMonitor(self.store, self.db, self._buffer_backlog, self.alerts.alarm)
         self.backfill = Backfill(self.store, self.db, self.pool, self.scheduler, self._pipeline_backlog)
+        self.pool.on_gap = self.backfill.gap
         self.notifier = platform.notifier()  # systemd on Linux, nothing on Windows (TZ-11)
         self.web = WebAdmin(self)  # stage 5: started when `web.enabled`
         self.sorter = Sorter(self.store, self.db, self.writer, self.queues.dispatch, self.queues.subscribers,
@@ -468,7 +469,9 @@ class App:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                if not is_connection_error(exc):
+                if isinstance(exc, TimeoutError):  # a slow query, not only a lost connection: never silent
+                    log.warning("module %s: periodic work timed out: %r", module.name, exc)
+                elif not is_connection_error(exc):
                     log.exception("module %s: periodic work failed", module.name)
 
     async def _pipeline_backlog(self) -> int:

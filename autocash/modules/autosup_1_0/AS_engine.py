@@ -50,6 +50,10 @@ def _span(seconds: float) -> str:
     return f"{int(seconds // 60)} мин" if seconds >= 60 else f"{int(seconds)} с"
 
 
+class Restricted(RuntimeError):
+    """The account of the dialog cannot write now (PEER_FLOOD): the appeal goes to the operator at once."""
+
+
 class Engine:
     def __init__(self, mod: Autosup10Module) -> None:
         self.mod = mod
@@ -167,6 +171,14 @@ class Engine:
             await self.failed(appeal_id, exc, "enter")
 
     async def failed(self, appeal_id: int, exc: BaseException, phase: str) -> None:
+        if isinstance(exc, Restricted):  # nothing to try again: the account cannot write (D-AS-51)
+            await self.pool.execute("UPDATE as1_appeals SET fields = fields || '{\"stale\": true}' WHERE id = $1",
+                                    appeal_id)
+            await self.enter(appeal_id, "HANDOVER", note="аккаунт ограничен на отправку (PEER_FLOOD)")
+            return
+        await self._failed(appeal_id, exc, phase)
+
+    async def _failed(self, appeal_id: int, exc: BaseException, phase: str) -> None:
         """A stage failed: a card in logs; the stage is tried again in RETRY_S (the reading of the reply - read
         again, else the stage entered again); after RETRIES failures in a row - the operator. Never left hanging."""
         log.exception("AS1: appeal #%s, %s", appeal_id, phase, exc_info=exc)
@@ -706,6 +718,8 @@ class Engine:
             return
         cfg = self.mod.cfg()
         tg_id, account_id = int(row["tg_id"]), int(row["account_id"])
+        if not row["debug"] and self.mod.svc.account_state(account_id) == "restricted":
+            raise Restricted(account_id)
         key = f"as1:{row['id']}:{stage.code}:{int(datetime.now(UTC).timestamp() * 1000)}"
         last = await AS_greet.last_out(self.pool, tg_id, account_id)
         if AS_greet.needed(last, datetime.now(UTC), cfg.greeting_idle_hours):
@@ -989,6 +1003,14 @@ async def _send_open(e: Engine, row: Any, stage: Stage) -> str | None:
     if nxt is None:
         await e.say(row, stage, await _text(e, row, stage))
         return "sent"
+    # One dialog in `open_gap_s`, not all of the night at once: a burst of answers is a PEER_FLOOD (D-AS-51).
+    gap = e.mod.cfg().open_gap_s
+    last = await e.pool.fetchval(
+        "SELECT max(timer_at) FROM as1_appeals WHERE account_id = $1 AND id <> $2 AND status = 'open' AND NOT debug "
+        "AND stage = ANY($3::text[]) AND timer_at >= $4", row["account_id"], row["id"],
+        [s.code for s in e.mod.directory.stages.values() if s.action == stage.action], nxt)
+    if last is not None:
+        nxt = last + timedelta(seconds=gap)
     await e.pool.execute("UPDATE as1_appeals SET timer_at = $2 WHERE id = $1", row["id"], nxt)
     await e.journal(int(row["id"]), "deferred", None, nxt.isoformat(), "вне рабочего времени аккаунта")
     return None

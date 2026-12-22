@@ -215,7 +215,7 @@ modules` в `run.log`; больше 20 таких за сутки (`db.wait_repo
 
 | Компонент | Что происходит после старта | Где проверено |
 |---|---|---|
-| События за время простоя | догон по чатам с разрывом через лимитер; «difference too long» → пометка разрыва и хук сверки | `test_pool_dynamics.py` |
+| События за время простоя | догон по чатам с разрывом через лимитер; «difference too long» → пометка разрыва, загрузка истории чата и закрытие разрыва (D-POOL-3) | `test_pool_dynamics.py` |
 | SQLite | подтверждённое цело (WAL, `synchronous=FULL`), Uploader продолжает | `test_crash.py`, `test_hard_reset.py` |
 | Пачка Uploader | выгружается повторно, upsert даёт тот же результат | `test_pipeline.py`, `test_crash.py` |
 | Очереди, горячие данные | пересборка из PostgreSQL от отметок модулей; приём новых событий идёт сразу | `test_crash.py`, `test_hard_reset.py` |

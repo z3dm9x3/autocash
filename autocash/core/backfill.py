@@ -28,6 +28,8 @@ from autocash.core.storage.pg import Database, is_connection_error
 from autocash.core.telegram.api import FloodWait, TelegramError
 
 log = logging.getLogger(__name__)
+GAPS_EVERY_S = 600.0  # open gaps without a job are looked for this often (and at start)
+LIVE_EDGE_S = 60.0  # a page that ends with a message this fresh has reached the live flow
 
 
 class Backfill:
@@ -44,6 +46,7 @@ class Backfill:
         self.batches = 0
         self.flood_waits = 0
         self.throttled = 0
+        self._gaps_at = 0.0  # monotonic time of the next look for open gaps
 
     def start(self) -> None:
         self._task = asyncio.create_task(self._run(), name="backfill")
@@ -70,6 +73,39 @@ class Backfill:
             "updated_at = now() RETURNING chat_id", chats, since)
         self._wake.set()
         return len(rows)
+
+    async def gap(self, chat_id: int, since: datetime) -> None:
+        """Load a chat again from `since` after "difference too long" (FT-2.7): messages already stored are duplicates.
+        The job done closes the gaps of the chat. A paused job stays paused."""
+        await self._db.pool.execute(
+            "INSERT INTO backfill_jobs (chat_id, status, since) VALUES ($1, 'running', $2) "
+            "ON CONFLICT (chat_id) DO UPDATE SET offset_id = 0, done_at = NULL, last_error = NULL, updated_at = now(), "
+            "since = CASE WHEN backfill_jobs.status = 'done' THEN EXCLUDED.since "
+            "ELSE least(backfill_jobs.since, EXCLUDED.since) END, "
+            "status = CASE WHEN backfill_jobs.status = 'paused' THEN 'paused' ELSE 'running' END", chat_id, since)
+        self._wake.set()
+
+    async def _open_gaps(self) -> None:
+        """Open gaps of the last `gap_max_age_days` nobody loads (left from before a restart) get a job. A chat not
+        read (policy is not full) has nothing to load: its gaps are closed."""
+        cfg = self._store.current.config.backfill
+        lookback = timedelta(hours=cfg.gap_lookback_h)
+        for r in await self._db.pool.fetch(
+                "SELECT g.chat_id, min(g.detected_at) AS at FROM source_gaps g WHERE g.status = 'open' "
+                "AND g.detected_at > now() - make_interval(secs => $1::float8) "
+                "AND NOT EXISTS (SELECT 1 FROM backfill_jobs j WHERE j.chat_id = g.chat_id "
+                "AND j.status IN ('running', 'paused')) GROUP BY 1", cfg.gap_max_age_days * 86400):
+            if self._store.current.source(r["chat_id"]).policy == "full":
+                await self.gap(r["chat_id"], r["at"] - lookback)
+            else:
+                await self._close_gaps(r["chat_id"], r["at"] - lookback)
+
+    async def _close_gaps(self, chat_id: int, since: datetime) -> None:
+        """The gaps of the chat covered by the history loaded from `since` on."""
+        await self._db.pool.execute(
+            "UPDATE source_gaps SET status = 'reconciled', reconciled_at = now() WHERE chat_id = $1 "
+            "AND status = 'open' AND detected_at - make_interval(secs => $3::float8) >= $2", chat_id, since,
+            self._store.current.config.backfill.gap_lookback_h * 3600)
 
     async def pause(self) -> int:
         status: str = await self._db.pool.execute(
@@ -115,6 +151,9 @@ class Backfill:
         if not self._pool.api_ready.is_set():
             return False
         cfg = self._store.current.config.backfill
+        if time.monotonic() >= self._gaps_at:
+            await self._open_gaps()
+            self._gaps_at = time.monotonic() + GAPS_EVERY_S
         backlog = await self._backlog() if self._backlog is not None else 0
         if backlog > cfg.max_backlog:
             self.throttled += 1
@@ -152,9 +191,14 @@ class Backfill:
         fresh = sorted(events, key=lambda e: e.msg_id)
         await self._pool.deliver(acc, fresh)
         self.batches += 1
-        finished = len(events) < cfg.batch  # reached the newest message; the rest comes live
+        # Reached the newest message, the rest comes live. Not by a short page: service messages are left out of it.
+        newest = max((e.date for e in events if e.date is not None), default=None)
+        finished = newest is None or newest >= datetime.now(UTC) - timedelta(seconds=LIVE_EDGE_S)
         offset = max((e.msg_id for e in events), default=job["offset_id"])
-        await self._db.pool.execute(
+        done = await self._db.pool.fetchval(
             "UPDATE backfill_jobs SET offset_id = $2, loaded = loaded + $3, updated_at = now(), "
             "status = CASE WHEN $4 THEN 'done' ELSE status END, done_at = CASE WHEN $4 THEN now() END "
-            "WHERE chat_id = $1 AND status = 'running'", chat_id, offset, len(fresh), finished)
+            "WHERE chat_id = $1 AND status = 'running' AND offset_id = $5 AND since = $6 "  # not started anew meanwhile
+            "RETURNING status = 'done'", chat_id, offset, len(fresh), finished, job["offset_id"], job["since"])
+        if done:
+            await self._close_gaps(chat_id, job["since"])

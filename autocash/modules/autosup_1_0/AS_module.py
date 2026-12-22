@@ -30,7 +30,7 @@ from autocash.core.pool import hours as AS_accounts
 from autocash.core.pool import switches as pool_switches
 from autocash.modules.api import Context, Event, Module, Services
 from autocash.modules.autosup_1_0 import AS_api, AS_debug, AS_directory, AS_drive, AS_locks, AS_receipt
-from autocash.modules.autosup_1_0.AS_engine import Engine
+from autocash.modules.autosup_1_0.AS_engine import Engine, fields_of
 from autocash.modules.role_manager.RM_contract import SERVICE_USERS
 
 log = logging.getLogger(__name__)
@@ -67,6 +67,7 @@ class AS10Config(BaseModel):
     # dialog - Autosup takes the dialog: the player's messages since the last message of the account (at most
     # `start_hours`) become the appeal; an appeal at the operator is closed and taken again. No second greeting.
     reply_ttl_s: float = 300.0  # a reply not sent this long is dropped, the appeal goes to the operator (D-AS-39)
+    open_gap_s: float = 90.0  # answers kept for the start of the working hours: one dialog in this long (D-AS-51)
     start_texts: list[str] = ["Добрый день"]
     taken_reaction: str = "👀"  # on the player's message with the case when Autosup takes the appeal (D-AS-41)
     operator_pause_min: float = 30.0  # the operator wrote to the player this recently - no new appeal (D-AS-40)
@@ -323,6 +324,10 @@ class Autosup10Module(Module):
             at = datetime.fromtimestamp(rec.msg_date, UTC)
             await self.operator_start(rec.chat_id, rec.account_id, rec.msg_id, at)
             return
+        if own:  # the operator answered an undelivered appeal: from now on the player's silence counts (D-AS-51)
+            await self.svc.db.pool.execute(
+                "UPDATE as1_appeals SET fields = fields - 'stale', last_msg_at = now() WHERE tg_id = $1 "
+                "AND account_id = $2 AND status = 'operator' AND fields ? 'stale'", rec.chat_id, rec.account_id)
         if rec.sender_id != rec.chat_id or not external:
             return
         # The debug mode (/asd): Autosup 1.0 leads the tester on any account, whatever his role (D-AS-30).
@@ -392,6 +397,7 @@ class Autosup10Module(Module):
         idle = now - timedelta(hours=self.cfg().operator_idle_hours)
         for r in await self.svc.db.pool.fetch(
                 "SELECT id FROM as1_appeals WHERE status = 'operator' AND origin = 'pool' "
+                "AND NOT (fields ? 'stale') "  # our answer did not reach him: not his silence (D-AS-51)
                 "AND coalesce(last_msg_at, stage_at) < $1",
                 idle):
             await self.under_lock(int(r["id"]), lambda a=int(r["id"]): self._close_idle(a, idle), limit, "idle")
@@ -402,7 +408,8 @@ class Autosup10Module(Module):
 
     async def _close_idle(self, appeal_id: int, idle: datetime) -> None:
         row = await self.engine.appeal(appeal_id)
-        if row is not None and row["status"] == "operator" and (row["last_msg_at"] or row["stage_at"]) < idle:
+        if (row is not None and row["status"] == "operator" and "stale" not in fields_of(row)
+                and (row["last_msg_at"] or row["stage_at"]) < idle):
             await self.engine.close(appeal_id, "ignored", silent=True)
 
     async def under_lock(self, appeal_id: int, work: Any, timeout_s: float, what: str) -> None:

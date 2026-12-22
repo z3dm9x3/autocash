@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -190,7 +191,7 @@ class Reconciling(Module):
         return True
 
 
-async def test_difference_too_long_marks_the_source_and_calls_the_reconcile_hook(
+async def test_difference_too_long_loads_the_history_and_calls_the_reconcile_hook(
     app_factory: AppFactory, config: dict[str, Any]
 ) -> None:
     """FT-2.7."""
@@ -205,6 +206,8 @@ async def test_difference_too_long_marks_the_source_and_calls_the_reconcile_hook
     module = Reconciling()
     app2 = await started(app_factory(cfg=config, server=server, modules=[module]))
     await wait_for(lambda: module.reconciled == [KASSA], what="reconcile hook")
+    await wait_for(lambda: app2.db.pool.fetchval("SELECT bool_and(status = 'reconciled') FROM source_gaps"),
+                   timeout=30, what="the gap closed by the loaded history")
     await app2.idle()
     gap = await app2.db.pool.fetchrow("SELECT chat_id, pts_from, pts_to, status FROM source_gaps")
     assert (gap["chat_id"], gap["pts_from"], gap["pts_to"], gap["status"]) == (KASSA, 0, 10, "reconciled")
@@ -214,7 +217,28 @@ async def test_difference_too_long_marks_the_source_and_calls_the_reconcile_hook
     # The live flow of the source goes on after the gap.
     server.post(KASSA, BOT, DEPOSIT_TEXT.format(deposit_id=99))
     await app2.idle()
-    assert await app2.db.pool.fetchval("SELECT count(*) FROM messages WHERE chat_id = $1", KASSA) == 1
+    # The ten messages of the gap came from the history, the last one live.
+    assert await app2.db.pool.fetchval("SELECT count(*) FROM messages WHERE chat_id = $1", KASSA) == 11
+
+
+async def test_an_open_gap_left_from_before_is_loaded_at_start(app_factory: AppFactory, fake: FakeTelegram,
+                                                               config: dict[str, Any]) -> None:
+    app = await started(app_factory(cfg=config))
+    for i in range(3):
+        fake.chats[KASSA].messages.append(replace(fake.post(LOGS, BOT, f"m{i}"), chat_id=KASSA))
+    await app.db.pool.execute("INSERT INTO source_gaps (chat_id, pts_from, pts_to) VALUES ($1, 0, 9)", KASSA)
+    await app.db.pool.execute("INSERT INTO source_gaps (chat_id, pts_from, pts_to, detected_at) "
+                              "VALUES ($1, 0, 9, now() - interval '20 days')", KASSA2)
+    app.backfill._gaps_at = 0.0
+    await wait_for(lambda: app.db.pool.fetchval("SELECT status = 'reconciled' FROM source_gaps WHERE chat_id = $1",
+                                                KASSA), timeout=30,
+                   what="the old gap closed")
+    await app.idle()
+    assert await app.db.pool.fetchval("SELECT count(*) FROM messages WHERE chat_id = $1 AND source = 'backfill'",
+                                      KASSA) == 3
+    # A gap of weeks ago is not loaded by itself.
+    assert await app.db.pool.fetchval("SELECT status FROM source_gaps WHERE chat_id = $1", KASSA2) == "open"
+    assert await app.db.pool.fetchval("SELECT count(*) FROM backfill_jobs WHERE chat_id = $1", KASSA2) == 0
 
 
 async def test_session_file_appearing_adds_an_account_and_vanishing_removes_it(

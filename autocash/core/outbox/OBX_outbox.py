@@ -73,6 +73,8 @@ from autocash.core.trace.codes import Reason, Status
 log = logging.getLogger(__name__)
 MUTED_RECHECK_S = 30.0  # a task bound to an account with the switch «Outbox» off looks again this often
 
+NO_MESSAGE = "сообщение не найдено"  # the check of a reaction: the message is gone
+
 # Methods that write to Telegram: paced by the Outbox queue; every other method is a read (D-OBX-7).
 WRITE_METHODS = frozenset({"send", "pin", "delete", "forward", "edit", "react", "invite", "read", "click"})
 
@@ -1159,38 +1161,66 @@ class Outbox:
                               keep: tuple[str, ...]) -> None:
         """A reaction task is final after a read of the message (D-OBX-17): any account of the chat reads it (the
         least read), its own reactions only the account itself (a basic group numbers per account, a taking back
-        is seen only in the own list). Done - the reaction book learns the own reactions; not - a card in logs."""
+        is seen only in the own list). Done - the reaction book learns the own reactions. Not seen (D-OBX-19): the
+        account itself reads again later; still not - it puts the reaction once more; still not - the journal."""
+        cfg = self._store.current.config.outbox
+        what: str | None = None
         try:
-            await asyncio.sleep(self._store.current.config.outbox.react_check_after_s)
-            pool = self._pool
-            reader = account
-            if emoji != CLEAR_REACTION and str(chat_id).startswith("-100"):
-                members = [a for a in pool.membership.members(chat_id) if pool.state(a) is AccountState.ACTIVE]
-                reader = self.pick_reader(members, None) or account
-            acc = pool.accounts.get(reader)
-            if acc is None:
-                return
-            events = await acc.limiter.call(READ, "getMessages", partial(acc.client.get_messages, chat_id, [msg_id]))
-            if not events:
-                self._reaction_failed(task_id, chat_id, msg_id, account, emoji, "сообщение не найдено")
-                return
-            ev = events[0]
-            counts = tuple(ev.emoji or ())
-            have = dict(counts)
-            own: tuple[str, ...] | None
-            if reader == account:
-                own = tuple(ev.my_reactions or ())
-                missing = list(own) if emoji == CLEAR_REACTION else [e for e in (*keep, emoji) if e not in own]
-            else:
-                missing = [e for e in (*keep, emoji) if have.get(e, 0) <= 0]
-                own = tuple(dict.fromkeys((*keep, emoji))) if not missing else None
-            if own is not None and self.reaction_book is not None:
-                await self.reaction_book.done(chat_id, msg_id, account, own, counts)
-            if missing:
-                what = "осталась " + " ".join(missing) if emoji == CLEAR_REACTION else "нет " + " ".join(missing)
+            await asyncio.sleep(cfg.react_check_after_s)
+            what = await self._reaction_missing(chat_id, msg_id, account, emoji, keep)
+            if what is not None:
+                await asyncio.sleep(cfg.react_recheck_after_s)
+                what = await self._reaction_missing(chat_id, msg_id, account, emoji, keep, own_only=True)
+            if what is not None and what != NO_MESSAGE:
+                if await self._db.pool.fetchval(
+                        "SELECT 1 FROM outbound_tasks WHERE id > $1 AND action = 'react' AND chat_id = $2 "
+                        "AND target_msg_id = $3 LIMIT 1", task_id, chat_id, msg_id):
+                    return  # a newer reaction of the message was asked for: this one is out of date
+                acc = self._pool.accounts.get(account)
+                if acc is None or self._pool.state(account) is not AccountState.ACTIVE:
+                    self._reaction_failed(task_id, chat_id, msg_id, account, emoji, what)
+                    return
+                log.info("outbox: reaction %s of task %s on %s/%s is put again: %s", emoji, task_id, chat_id, msg_id,
+                         what)
+                await acc.limiter.call(NOTIFY, "react", partial(acc.client.send_reaction, chat_id, msg_id, emoji, keep))
+                await asyncio.sleep(cfg.react_check_after_s)
+                what = await self._reaction_missing(chat_id, msg_id, account, emoji, keep, own_only=True)
+            if what is not None:
                 self._reaction_failed(task_id, chat_id, msg_id, account, emoji, what)
         except Exception as exc:
             log.warning("outbox: the check of the reaction of task %s failed: %r", task_id, exc)
+            if what is not None:  # seen missing before the error
+                self._reaction_failed(task_id, chat_id, msg_id, account, emoji, what)
+
+    async def _reaction_missing(self, chat_id: int, msg_id: int, account: int, emoji: str, keep: tuple[str, ...],
+                                own_only: bool = False) -> str | None:
+        """What is not as asked on the message now; None: all is there. `own_only`: read by the account itself."""
+        pool = self._pool
+        reader = account
+        if not own_only and emoji != CLEAR_REACTION and str(chat_id).startswith("-100"):
+            members = [a for a in pool.membership.members(chat_id) if pool.state(a) is AccountState.ACTIVE]
+            reader = self.pick_reader(members, None) or account
+        acc = pool.accounts.get(reader)
+        if acc is None:
+            return None
+        events = await acc.limiter.call(READ, "getMessages", partial(acc.client.get_messages, chat_id, [msg_id]))
+        if not events:
+            return NO_MESSAGE
+        ev = events[0]
+        counts = tuple(ev.emoji or ())
+        have = dict(counts)
+        own: tuple[str, ...] | None
+        if reader == account:
+            own = tuple(ev.my_reactions or ())
+            missing = list(own) if emoji == CLEAR_REACTION else [e for e in (*keep, emoji) if e not in own]
+        else:
+            missing = [e for e in (*keep, emoji) if have.get(e, 0) <= 0]
+            own = tuple(dict.fromkeys((*keep, emoji))) if not missing else None
+        if own is not None and self.reaction_book is not None:
+            await self.reaction_book.done(chat_id, msg_id, account, own, counts)
+        if not missing:
+            return None
+        return ("осталась " if emoji == CLEAR_REACTION else "нет ") + " ".join(missing)
 
     def _reaction_failed(self, task_id: int, chat_id: int, msg_id: int, account: int, emoji: str, what: str) -> None:
         """Not as asked: into the journal `errors` (D-ERR-1, counted by the daily report), no card of its own."""
@@ -1225,11 +1255,30 @@ class Outbox:
                                attempt=(task.id, account, "deleted", None))
             self.delivered += 1
             return
-        # This account cannot delete it (not the sender, no admin right, already gone): another one tries.
+        if code == "NOT_DELETED" and await self._gone(acc, task, msg_id):
+            # Nothing to delete: somebody (another task, a person) did it before (D-OBX-20).
+            await self._finish(task, "delivered", Status.DELIVERED, None, msg_id,
+                               attempt=(task.id, account, "already_gone", None))
+            self.delivered += 1
+            return
+        # This account cannot delete it (not the sender, no admin right): another one tries.
         log.info("outbox: account %s could not delete message %s in %s: %s", account, msg_id, chat_id, code)
         await self._write(_ATTEMPT, task.id, account, "not_deleted", code)
         task.tried.add(account)
         self._release(task)
+
+    async def _gone(self, acc: Account, task: _Task, msg_id: int) -> bool:
+        """The message is not in the chat any more: read by the account itself. Only where the number is surely its
+        own: a supergroup, or the account the number was given for; a bot does not see every message."""
+        mine = acc.account_id in (task.prefer, task.dialog_account_id)
+        if acc.kind == "bot" or not (str(task.chat_id).startswith("-100") or mine):
+            return False
+        try:
+            return not await acc.limiter.call(READ, "getMessages", partial(
+                acc.client.get_messages, task.chat_id, [msg_id]))
+        except (FloodWait, TelegramError, OSError, TimeoutError) as exc:
+            log.info("outbox: message %s in %s could not be read: %r", msg_id, task.chat_id, exc)
+            return False
 
     async def _on_error(self, acc: Account, task: _Task, code: str, attempts: int, max_attempts: int,
                         retry_base_s: float) -> None:

@@ -257,6 +257,8 @@ class OutboxCfg(Strict):
     share_accounts: dict[int, float] = {}
     # A reaction is checked after it is put: the message is read by an account of the chat this long after.
     react_check_after_s: float = 3.0
+    # Not seen: read once more by the account itself this long after; still not there - put again, once (D-OBX-19).
+    react_recheck_after_s: float = 20.0
 
 
 class RetentionCfg(Strict):
@@ -348,6 +350,12 @@ class BackfillCfg(Strict):
     # The next batch waits while this many events are still in the pipeline (buffer, sorter,
     # module queues): the history must not stand in front of the live flow (NFT-6, NFT-8).
     max_backlog: int = 60
+    # After "difference too long" (FT-2.7) the chat is loaded again from this long before the gap was found: an older
+    # message may have been edited in the gap (a card of an order).
+    gap_lookback_h: float = Field(default=24, gt=0)
+    # Open gaps found earlier than this are not loaded by themselves (weeks of busy chats take the reads of the live
+    # work for hours): they stay open, `/backfill` loads a chat by hand.
+    gap_max_age_days: float = Field(default=5, gt=0)
 
 
 class WebCfg(Strict):

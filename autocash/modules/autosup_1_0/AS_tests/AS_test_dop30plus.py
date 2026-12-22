@@ -4,7 +4,8 @@ question, DOP<30 turning into DOP>30 at the end of its 30 min. Fake Telegram, re
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import asyncio
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -191,3 +192,38 @@ async def _closed(app: App) -> bool:
 async def _deferred(app: App) -> bool:
     row = await last(app)
     return row is not None and row["stage"] == "DOP>30-DONE" and row["timer_at"] is not None
+
+
+async def test_a_restricted_account_hands_over_and_the_appeal_is_not_closed_as_ignored(
+        app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any]) -> None:
+    """D-AS-51: nothing is queued on a PEER_FLOOD account; the appeal stays with the operator until he answers."""
+    cfg["modules"]["autosup_1_0"]["config"]["operator_idle_hours"] = 0.0
+    app, _ = await as1_app(app_factory, fake, cfg)
+    app.pool.set_restricted(ACCOUNT, True, "PEER_FLOOD")
+    fake.post(PLAYER, PLAYER, "депозит не пришёл")
+    await wait_for(lambda: _status(app, "operator"), timeout=30, what="handed to the operator")
+    assert '"stale": true' in (await last(app))["fields"]
+    assert await app.db.pool.fetchval("SELECT count(*) FROM outbound_tasks WHERE chat_id = $1 AND action = 'send'",
+                                      PLAYER) == 0
+    await asyncio.sleep(3)  # the ticks of the module: idle, but not the player's silence
+    assert (await last(app))["status"] == "operator"
+    fake.post(PLAYER, ACCOUNT, "Здравствуйте, сейчас проверю")  # the operator answers
+    await wait_for(lambda: _closed(app), timeout=30, what="closed by the silence of the player")
+
+
+async def test_answers_of_the_night_are_spread_over_the_morning(app_factory: AppFactory, fake: FakeTelegram,
+                                                                cfg: dict[str, Any], tmp_path: Path) -> None:
+    _, mod = await as1_app(app_factory, fake, cfg)
+    opens = datetime.now(UTC) + timedelta(hours=2)
+    mod.opens_at = lambda account_id, at: opens  # type: ignore[method-assign]
+    ids = []
+    for player in (PLAYER, PLAYER + 1, PLAYER + 2):
+        ids.append(int(await mod.engine.open(player, ACCOUNT, "GREET", debug=False)))
+        await mod.engine.enter(ids[-1], "DOP>30-DONE")
+    due = [(await mod.engine.appeal(i))["timer_at"] for i in ids]
+    assert [round((d - opens).total_seconds()) for d in due] == [0, 90, 180]
+
+
+async def _status(app: App, status: str) -> bool:
+    row = await last(app)
+    return row is not None and row["status"] == status
