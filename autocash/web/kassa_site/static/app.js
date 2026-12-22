@@ -14,11 +14,14 @@ const MONTHS = ["Январь", "Февраль", "Март", "Апрель", "�
   "Ноябрь", "Декабрь"];
 
 const state = {
+  page: "rucash",  // the sidebar: rucash | accounts (accounts.js) | support | switches
   tab: "deposits",
   level: Number(localStorage.getItem("ks-level") ?? DEFAULT_LEVEL),
   from: null, to: null,  // Date (local midnight)
   timer: null, busy: false,
   pick: null, view: null,  // the calendar: the first date picked, the month shown
+  sort: localStorage.getItem("ks-sort") || "activity",  // the order of the kassas (deposits)
+  rows: [],
 };
 if (!(state.level >= 0 && state.level < LEVELS.length)) state.level = DEFAULT_LEVEL;
 
@@ -127,65 +130,221 @@ $("rec").onclick = () => {
   if (LEVELS[state.level].ms) refresh();
 };
 
-// ---- the tabs --------------------------------------------------------------------------------------------
-function showTab() {
-  const sw = state.tab === "switches";
-  $("board").hidden = sw;
-  document.querySelector(".balance").hidden = sw;
-  $("switches").hidden = !sw;
-  document.querySelector(".period").hidden = sw;
+// ---- the order of the kassas (customer, 2026-12-21) ------------------------------------------------------
+// activity: on above, off below (as before); the rest - one grid, on and off mixed: by the turnover, by the successful
+// deposits, by «мелкочек» (the index of small deposits: 1000 / the sum of every successful one - the smaller the
+// check the higher, the more of them the higher still). Withdrawals have no numbers yet: only activity.
+const SORTS = [["turnover", "Оборот"], ["activity", "Активность"], ["ok", "Успешные"], ["small", "Мелкочек"]];
+if (!SORTS.some(([k]) => k === state.sort)) state.sort = "activity";
+
+function drawSort() {
+  const box = $("sort");
+  box.hidden = state.tab !== "deposits";
+  box.replaceChildren(...SORTS.map(([key, label]) => {
+    const b = Object.assign(document.createElement("button"), {type: "button", textContent: label,
+      className: key === state.sort ? "on" : ""});
+    b.onclick = () => {
+      if (key === state.sort) return;
+      state.sort = key;
+      localStorage.setItem("ks-sort", key);
+      drawSort();
+      render(state.rows);
+    };
+    return b;
+  }));
 }
 
-for (const tab of document.querySelectorAll(".tab")) {
-  tab.onclick = () => {
-    state.tab = tab.dataset.tab;
-    for (const t of document.querySelectorAll(".tab")) t.classList.toggle("active", t === tab);
-    document.querySelectorAll(".card").forEach((c) => c.remove());
-    showTab();
+function sorted(rows) {
+  const name = (r) => String(r.kassa).toLowerCase();
+  const by = {
+    turnover: (a, b) => b.turnover - a.turnover,
+    ok: (a, b) => b.ok - a.ok || b.turnover - a.turnover,
+    small: (a, b) => b.small - a.small || b.ok - a.ok,
+    activity: (a, b) => (b.on - a.on) || b.turnover - a.turnover,
+  }[state.tab === "deposits" ? state.sort : "activity"];
+  return [...rows].sort((a, b) => by(a, b) || name(a).localeCompare(name(b)));
+}
+
+// ---- the address: real paths /autocash/web/<page>/<…> (customer, 2026-12-21) -------------------------------
+// /autocash/web/rucash/deposits | /autocash/web/rucash/withdrawals | /autocash/web/accounts[/<TGID>]
+// | /autocash/web/support | /autocash/web/switches
+const BASE = ["autocash", "web"];
+const SHOWN = {autocash: "Autocash"};  // the word in the head bar
+const TABS = ["deposits", "withdrawals"];
+
+function parsePath() {
+  const old = location.hash.match(/^#accounts(?:\/(\d+))?/);  // the links of before (#accounts/<TGID>)
+  if (old) return {page: "accounts", account: old[1] || null};
+  const parts = location.pathname.split("/").filter(Boolean);
+  if (parts[0] === BASE[0] && parts[1] === BASE[1]) {
+    if (parts[2] === "accounts") return {page: "accounts", account: /^\d+$/.test(parts[3] || "") ? parts[3] : null};
+    if (parts[2] === "rucash") return {page: "rucash", tab: TABS.includes(parts[3]) ? parts[3] : "deposits"};
+    if (parts[2] === "support") return {page: "support"};
+    if (parts[2] === "switches") return {page: "switches"};
+  }
+  return {page: "rucash", tab: "deposits"};
+}
+
+function pathOf(route) {
+  if (route.page === "accounts") return `/${BASE.join("/")}/accounts` + (route.account ? `/${route.account}` : "");
+  if (route.page === "support") return `/${BASE.join("/")}/support`;
+  if (route.page === "switches") return `/${BASE.join("/")}/switches`;
+  return `/${BASE.join("/")}/rucash/${route.tab || state.tab}`;
+}
+
+// The address in the common head bar: every word a link to its page; autocash and web lead nowhere yet.
+function crumbs(route) {
+  const box = $("crumbs");
+  const words = [...BASE, route.page];
+  if (route.page === "rucash") words.push(route.tab || state.tab);
+  if (route.page === "accounts" && route.account) words.push(route.account);
+  const targets = [null, null, route.page === "rucash" ? {page: "rucash", tab: "deposits"} : {page: route.page},
+    route];
+  box.replaceChildren();
+  words.forEach((word, i) => {
+    box.append(Object.assign(document.createElement("span"), {className: "crumb-sep", textContent: "/"}));
+    const b = Object.assign(document.createElement("button"), {type: "button", className: "crumb",
+      textContent: i === 0 ? SHOWN[word] || word : word});
+    if (i === words.length - 1) b.classList.add("here");
+    const to = targets[i];
+    b.onclick = () => { if (to) go(to); };
+    box.append(b);
+  });
+}
+
+function go(route, replace = false) {
+  const path = pathOf(route);
+  if (path !== location.pathname || location.hash) history[replace ? "replaceState" : "pushState"](null, "", path);
+  show(route);
+}
+
+function show(route) {
+  state.page = route.page;
+  for (const b of document.querySelectorAll(".nav1-item")) b.classList.toggle("active", b.dataset.page === route.page);
+  $("page-rucash").hidden = route.page !== "rucash";
+  $("page-accounts").hidden = route.page !== "accounts";
+  $("page-support").hidden = route.page !== "support";
+  $("page-switches").hidden = route.page !== "switches";
+  $("nav2-switches").hidden = route.page !== "switches";
+  $("nav2-support").hidden = route.page !== "support";
+  $("nav2-rucash").hidden = route.page !== "rucash";  // the second level of the sidebar: the tabs of the page
+  $("acc-list").hidden = route.page !== "accounts";
+  crumbs(route);
+  if (route.page === "rucash") {
+    const changed = route.tab !== state.tab;
+    state.tab = route.tab;
+    for (const t of document.querySelectorAll(".tab")) t.classList.toggle("active", t.dataset.tab === state.tab);
+    if (changed) { document.querySelectorAll("#page-rucash .card").forEach((c) => c.remove()); state.rows = []; }
+    drawSort();
     refresh();
-  };
+  } else if (route.page === "support") {
+    loadSupport();
+  } else if (route.page === "switches") {
+    loadSwitches();
+  } else if (window.Accounts) {
+    window.Accounts.show(route.account);
+  }
 }
 
-// ---- the switches (the registry of Autocash, D-WEB-3) -----------------------------------------------------
-function who(by) {
+for (const tab of document.querySelectorAll(".tab")) tab.onclick = () => go({page: "rucash", tab: tab.dataset.tab});
+for (const b of document.querySelectorAll(".nav1-item")) {
+  b.onclick = () => go(b.dataset.page === "accounts" ? {page: "accounts", account: window.Accounts?.current() || null}
+    : b.dataset.page === "rucash" ? {page: "rucash", tab: state.tab} : {page: b.dataset.page});
+}
+window.addEventListener("popstate", () => show(parsePath()));
+window.App = {go, crumbs};
+
+// ---- the themes ------------------------------------------------------------------------------------------
+const THEMES = [["dark", "Тёмная"], ["light", "Светлая"], ["night", "Ночная"]];
+
+function setTheme(name) {
+  document.documentElement.dataset.theme = name;
+  localStorage.setItem("ks-theme", name);
+  for (const b of document.querySelectorAll("#themes-menu button")) b.classList.toggle("on", b.dataset.theme === name);
+}
+
+(() => {
+  const menu = $("themes-menu");
+  for (const [name, label] of THEMES) {
+    const b = Object.assign(document.createElement("button"), {type: "button", textContent: label});
+    b.dataset.theme = name;
+    b.onclick = () => { setTheme(name); menu.hidden = true; };
+    menu.append(b);
+  }
+  $("themes").onclick = (e) => { e.stopPropagation(); menu.hidden = !menu.hidden; };
+  menu.onclick = (e) => e.stopPropagation();
+  document.addEventListener("click", () => { menu.hidden = true; });
+  setTheme(localStorage.getItem("ks-theme") || "dark");
+})();
+
+// ---- the tab of the switches: the registry of Autocash (D-WEB-4, D-CORE-1) ---------------------------------
+const SWITCHES_EVERY_MS = 10000;  // a command in Telegram shows here without a reload
+let switchesTimer = null;
+
+function switchedBy(by) {
   if (!by) return "—";
   return by.startsWith("site:") ? `сайт (${by.slice(5)})` : by;
 }
 
-function drawSwitches(rows) {
-  const body = $("switches-rows");
-  body.replaceChildren(...rows.map((r) => {
+function switchesError(text) {
+  $("switches-error").textContent = text;
+  $("switches-error").hidden = !text;
+}
+
+function drawSwitches(rows) {  // the server sends them sorted by title
+  $("switches-rows").replaceChildren(...rows.map((r) => {
     const tr = document.createElement("tr");
     const cell = (text, cls) => Object.assign(document.createElement("td"), {textContent: text, className: cls || ""});
-    const state_ = cell(r.on ? "включено" : "выключено", r.on ? "on" : "off");
+    const toggle = document.createElement("label");
+    toggle.className = r.site ? "switch" : "switch disabled";
+    toggle.title = r.site ? (r.on ? "Выключить" : "Включить") : "С сайта не меняется";
+    const input = Object.assign(document.createElement("input"), {type: "checkbox", checked: r.on, disabled: !r.site});
+    input.setAttribute("aria-label", r.title);
+    input.onchange = () => flipSwitch(r, input);
+    toggle.append(input, Object.assign(document.createElement("span"), {className: "slider"}));
     const act = document.createElement("td");
-    const b = Object.assign(document.createElement("button"), {type: "button", className: "toggle",
-      textContent: r.on ? "Выключить" : "Включить"});
-    if (!r.site) { b.disabled = true; b.title = "С сайта не меняется"; }
-    b.onclick = () => toggle(r, b);
-    act.append(b);
-    tr.append(cell(r.title), cell(`${r.command} on|off`, "mono"), state_, cell(r.since, "mono"), cell(who(r.by)), act);
+    act.append(toggle);
+    tr.append(cell(r.title), cell(`${r.command} on|off`, "mono"),
+      cell(r.on ? "включено" : "выключено", r.on ? "on" : "off"), cell(r.since, "mono"), cell(switchedBy(r.by)), act);
     return tr;
   }));
 }
 
-async function toggle(row, button) {
-  button.disabled = true;
+async function loadSwitches() {
+  clearTimeout(switchesTimer);
+  if (state.page !== "switches") return;
+  try {
+    const res = await fetch("/api/switches", {credentials: "same-origin", cache: "no-store"});
+    if (res.status === 401) { location.reload(); return; }
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Ошибка");
+    switchesError("");
+    drawSwitches(data.rows);
+    $("switches-at").textContent = `на ${data.updated} МСК`;
+  } catch (e) {
+    switchesError(e.message === "Failed to fetch" ? "Нет связи с сервером" : e.message);
+  }
+  switchesTimer = setTimeout(loadSwitches, SWITCHES_EVERY_MS);
+}
+
+async function flipSwitch(row, input) {
+  input.disabled = true;
+  let failed = "";
   try {
     const res = await fetch("/api/switch", {method: "POST", credentials: "same-origin",
       headers: {"Content-Type": "application/json"}, body: JSON.stringify({name: row.name, on: !row.on})});
     if (res.status === 401) { location.reload(); return; }
     const data = await res.json();
-    if (!res.ok) { $("error").textContent = data.error || "Ошибка"; $("error").hidden = false; }
+    if (!res.ok) failed = data.error || "Ошибка";
   } catch (e) {
-    $("error").textContent = "Нет связи с сервером";
-    $("error").hidden = false;
+    failed = "Нет связи с сервером";
   }
-  state.busy = false;
-  refresh();
+  await loadSwitches();  // the truth of the database, whatever the answer was
+  if (failed) switchesError(failed);
 }
+$("switches-refresh").onclick = loadSwitches;
 
-// ---- the counter of the day (D-WEB-3) ----------------------------------------------------------------------
+// ---- the counter of the day (D-WEB-4) ----------------------------------------------------------------------
 function showCounter(c) {
   const el = $("counter");
   el.hidden = !c;
@@ -211,10 +370,14 @@ function card(row) {
   const name = document.createElement("span");
   name.textContent = row.kassa;
   h.append(name);
+  el.classList.toggle("off", !row.on);
   if (state.tab === "deposits") {
     const turn = document.createElement("span");
     turn.className = "turn";
-    turn.textContent = money(row.turnover);
+    turn.textContent = state.sort === "ok" ? `${row.ok} усп.` : state.sort === "small"
+      ? `индекс ${row.small.toLocaleString("ru-RU")}` : money(row.turnover);
+    turn.title = {ok: "Успешных депозитов", small: "Мелкочек: сумма 1000 / чек по успешным депозитам"}[state.sort]
+      || "Оборот, ₽";
     h.append(turn);
   }
   const body = [h];
@@ -264,13 +427,16 @@ function showBalance(b) {
 }
 
 function render(rows) {
+  state.rows = rows;
+  rows = sorted(rows);
   // FLIP: remember where every card was, put the cards in their new places, then glide them there.
   const before = new Map();
   for (const [kassa, el] of cards) if (el.isConnected) before.set(kassa, el.getBoundingClientRect());
-  const on = rows.filter((r) => r.on), off = rows.filter((r) => !r.on);
+  const grouped = state.tab !== "deposits" || state.sort === "activity";
+  const on = grouped ? rows.filter((r) => r.on) : rows, off = grouped ? rows.filter((r) => !r.on) : [];
   $("on").replaceChildren(...on.map(card));
   $("off").replaceChildren(...off.map(card));
-  $("on-title").hidden = !on.length;
+  $("on-title").hidden = !grouped || !on.length;
   $("off-title").hidden = !off.length;
   for (const row of rows) {
     const el = cards.get(row.kassa), was = before.get(row.kassa);
@@ -288,19 +454,9 @@ function render(rows) {
 }
 
 async function refresh() {
-  if (state.busy) return;
+  if (state.busy || state.page !== "rucash") return;
   state.busy = true;
   try {
-    if (state.tab === "switches") {
-      const res = await fetch("/api/switches", {credentials: "same-origin", cache: "no-store"});
-      if (res.status === 401) { location.reload(); return; }
-      const data = await res.json();
-      if (!res.ok) { $("error").textContent = data.error || "Ошибка"; $("error").hidden = false; return; }
-      $("error").hidden = true;
-      drawSwitches(data.rows);
-      $("updated").textContent = data.updated;
-      return;
-    }
     const q = new URLSearchParams({tab: state.tab});
     if (state.from) { q.set("from", iso(state.from)); q.set("to", iso(state.to)); }
     const res = await fetch(`/api/board?${q}`, {credentials: "same-origin", cache: "no-store"});
@@ -324,7 +480,124 @@ async function refresh() {
   }
 }
 
+// ---- the tab Support: the report of /endwork now -----------------------------------------------------------
+const SUPPORT_EVERY_MS = 30000;
+let supportTimer = null;
+
+async function loadSupport() {
+  clearTimeout(supportTimer);
+  if (state.page !== "support") return;
+  try {
+    const res = await fetch("/api/support", {credentials: "same-origin", cache: "no-store"});
+    if (res.status === 401) { location.reload(); return; }
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Ошибка");
+    $("support-error").hidden = true;
+    $("support-at").textContent = `на ${data.at} МСК`;
+    const box = document.createElement("article");
+    box.className = "card on wide";
+    const h = document.createElement("h3");
+    h.append(Object.assign(document.createElement("span"), {textContent: data.title}),
+      Object.assign(document.createElement("span"), {className: "cmd", textContent: data.command}));
+    box.append(h);
+    for (const line of data.lines) {
+      const i = line.indexOf(":");
+      const r = document.createElement("div");
+      r.className = "row";
+      if (i < 0) r.textContent = line;
+      else r.append(Object.assign(document.createElement("span"), {className: "k", textContent: line.slice(0, i)}),
+        Object.assign(document.createElement("span"), {className: "v", textContent: line.slice(i + 1).trim()}));
+      box.append(r);
+    }
+    $("support").replaceChildren(box);
+  } catch (e) {
+    $("support-error").textContent = e.message === "Failed to fetch" ? "Нет связи с сервером" : e.message;
+    $("support-error").hidden = false;
+  }
+  supportTimer = setTimeout(loadSupport, SUPPORT_EVERY_MS);
+}
+$("support-refresh").onclick = loadSupport;
+
+// ---- the mark of the sync: the changes of Accounts that wait for a restart of Autocash -----------------------
+// Green «Синхронизировано»: a double click asks «Перезагрузить Autocash?»; red «Не синхронизировано» (a role waits):
+// a click restarts at once, like /rac. The restart is a request the module web_site takes within seconds.
+const SYNC_EVERY_MS = 5000;
+const RESTART_WAIT_MS = 180000;  // «Перезапуск…» at most this long
+const sync = {data: null, restarting: 0, timer: null};
+
+function drawSync() {
+  const b = $("sync");
+  const d = sync.data;
+  const restarting = sync.restarting && Date.now() - sync.restarting < RESTART_WAIT_MS;
+  let cls = "sync", text = "…", title = "Нет связи с сервером";
+  if (restarting || (d && d.restarting)) {
+    cls += " wait"; text = "Перезапуск…"; title = "Autocash перезапускается";
+  } else if (d && d.synced) {
+    cls += " good"; text = "Синхронизировано"; title = "Изменения применены. Двойной клик — перезагрузить Autocash";
+  } else if (d) {
+    cls += " bad"; text = "Не синхронизировано";
+    title = `Ждут перезапуска Autocash: ${d.pending}. Клик — перезапустить`;
+  }
+  b.className = cls;
+  b.textContent = text;
+  b.title = title;
+}
+
+async function loadSync() {
+  clearTimeout(sync.timer);
+  try {
+    const res = await fetch("/api/sync", {credentials: "same-origin", cache: "no-store"});
+    if (res.status === 401) { location.reload(); return; }
+    if (res.ok) sync.data = await res.json();
+    if (sync.restarting && sync.data && sync.data.synced && !sync.data.restarting
+      && Date.now() - sync.restarting > 15000) sync.restarting = 0;  // taken and applied
+  } catch (e) {
+    sync.data = null;
+  }
+  drawSync();
+  sync.timer = setTimeout(loadSync, SYNC_EVERY_MS);
+}
+
+async function restartAutocash() {
+  try {
+    const res = await fetch("/api/restart", {method: "POST", credentials: "same-origin", cache: "no-store",
+      headers: {"Content-Type": "application/json"}, body: "{}"});
+    if (res.status === 401) { location.reload(); return; }
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Ошибка");
+    sync.data = data;
+    sync.restarting = Date.now();
+  } catch (e) {
+    alert(`Не перезапустился: ${e.message}`);
+  }
+  drawSync();
+}
+
+function ask(text, yes) {
+  const back = $("dialog");
+  $("dialog-text").textContent = text;
+  back.hidden = false;
+  $("dialog-yes").focus();
+  const close = () => { back.hidden = true; document.removeEventListener("keydown", key); };
+  const key = (e) => { if (e.key === "Escape") close(); };
+  document.addEventListener("keydown", key);
+  $("dialog-yes").onclick = () => { close(); yes(); };
+  $("dialog-no").onclick = close;
+  back.onclick = (e) => { if (e.target === back) close(); };
+}
+
+$("sync").onclick = () => {
+  if (sync.data && !sync.data.synced && !sync.restarting && !sync.data.restarting) restartAutocash();
+};
+$("sync").ondblclick = () => {
+  if (sync.data && sync.data.synced && !sync.restarting && !sync.data.restarting) {
+    ask("Перезагрузить Autocash?", restartAutocash);
+  }
+};
+window.App.sync = loadSync;
+loadSync();
+
 $("period").textContent = "…";
 showLevel();
 schedule();
-refresh();
+window.addEventListener("load", () => go(parsePath(), true));

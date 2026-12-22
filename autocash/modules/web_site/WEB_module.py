@@ -32,6 +32,7 @@ ROLES = frozenset({"admin", "dev"})  # the site shows the money of the kassas to
 FLAG = "web.on"
 SWITCH = "web"  # the switch of the registry (D-CORE-1): default off, as before
 LOG = "kassa_site.log"
+RESTART_REQUEST = "rac.request"  # the site asks for a restart of Autocash (its button of the sync, D-WEB-3)
 HELP = ("/web on — поднять сайт касс\n"
         "/web off — свернуть сайт\n"
         "/web — состояние")
@@ -53,7 +54,7 @@ class WebSiteModule(Module):
     commands_any_chat: ClassVar[list[str]] = [COMMAND]
     commands_logs_chat: ClassVar[list[str]] = [COMMAND]
     config_model: ClassVar[type[BaseModel] | None] = WEBConfig
-    periodic_s: ClassVar[float | None] = 10.0
+    periodic_s: ClassVar[float | None] = 3.0  # the request of a restart from the site is taken this fast
     timeout_s: ClassVar[float] = 60.0
 
     def __init__(self) -> None:
@@ -150,7 +151,23 @@ class WebSiteModule(Module):
                 text = HELP
         ctx.reply(text, rule=f"command.{COMMAND}", kind="command_reply")
 
+    def restart_requested(self) -> None:
+        """The site wrote `rac.request` (the button «Не синхронизировано» / «Перезагрузить Autocash?»): the restart
+        of /rac; the file is removed first, so one request is one restart."""
+        request = platform.data_dir() / RESTART_REQUEST
+        if not request.exists():
+            return
+        try:
+            who = request.read_text("utf-8").strip()[:200] or "сайт касс"
+            request.unlink()
+        except OSError as exc:
+            self.svc.error("web.restart", exc=exc)
+            return
+        log.warning("WEB: the site asks for a restart (%s)", who)
+        self.svc.restart(who)
+
     async def periodic(self) -> None:
+        self.restart_requested()
         cfg = self.cfg()
         on = self.svc.switches.is_on(SWITCH)
         if on != self.flag().exists():  # the flag follows the switch (a change of the table by hand)

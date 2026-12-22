@@ -47,7 +47,7 @@ async def bot_app(app_factory: AppFactory, fake: FakeTelegram, config: dict[str,
     config["modules"] = {
         "role_manager": {}, "players": {}, "orders": {},
         "autosup_1_0": {"config": {"accounts": [], "open_wait_s": 0.3, "reply_wait_s": 0.3}},
-        "away": {"config": {"accounts_dir": str(tmp_path)}},
+        "away": {"config": {"accounts_dir": str(tmp_path), "templates_file": str(tmp_path / "away.json")}},
         "bot": {"config": {"env_file": str(env), "botsup": {"operator_hours": "00:00-24:00"}}}}
     fake.client(BOT, "bot")
     fake.add_chat(PLAYER, "private", f"user {PLAYER}", members=(BOT,))

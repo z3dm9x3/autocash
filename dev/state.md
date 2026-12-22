@@ -9,15 +9,18 @@
 
 ## Живое
 - Пул: Dmitry (8201927395, user) — основной; Alex Support (8052249908) — тестовый игрок AS 1.0 (away для него выключен); бот поддержки — аккаунт вида bot.
-- Включены: role_manager, players, orders, silent_seeker, ticket_system, autosup_1_0 (`accounts: [Dmitry]` с 2026-12-08), away, endwork, bot, quickkast, combinator, cbc, focus, cashcard, index, drop, informator, check_reader, web_site, temp.
+- Включены: role_manager, players, orders, silent_seeker, ticket_system, autosup_1_0 (`accounts: []` с 2026-12-21 — выключен на всех, только `/asd`; переключатели аккаунтов — `data/account_switches.json`, away — `data/away_templates.json`, сайт → Accounts, D-AW-3, D-POOL-SW-1), away, endwork, bot, quickkast, combinator, cbc, focus, cashcard, index, drop, informator, check_reader, web_site, temp.
 - `temp` (`modules/temp`) — временный модуль, удалить.
 - Скан SS #1 завершён 2026-12-01 (189 групп); ночная проверка границ — ежедневно.
 
 ## Не выпущено (CHANGELOG, 2026-12-16…21)
+Слияние `dev` ↔ `writer` (2026-12-22): на сайте касс «Переключатели» — запись общего сайдбара, страница
+`/autocash/web/switches`; два вида переключателей — реестр `switches` (глобальные) и `data/account_switches.json`
+(аккаунты) — не путать.
 Ветка `writer` (2026-12-21): Focus — шесть правок (D-FC-10, хук ядра `delete_path`), AS 1.0 без строки в focus;
 реестр переключателей (D-CORE-1, миграция ядра `033_switches.sql`; `/qk`, `/qk2`, `/web` перенесены), `/rq on|off`
 (D-ORDERS-29, миграция `orders/024_requests_switch.sql`, по умолчанию выкл — после выката реквестов нет, пока не
-`/rq on`), сайт касс — вкладка «Переключатели» и счётчик дня (D-WEB-3; сайт перезапустить: `/web off`, `/web on`).
+`/rq on`), сайт касс — вкладка «Переключатели» и счётчик дня (D-WEB-4; сайт перезапустить: `/web off`, `/web on`).
 Реквесты игрокам (D-ORDERS-28, миграция `orders/023_requests.sql`); Informator (D-IF-1); бот: карточки задач (D-BOT-11, 13, 15), полигон по гео (D-BOT-14), Content 3.0 (D-BOT-12), «Добавить источник»; таблица касс — вкладка «Все кассы», английские коды столбцов (D-ORDERS-25…27); менеджеры по коду (D-RM-32).
 
 ## Открытые задачи

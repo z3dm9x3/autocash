@@ -3,7 +3,7 @@
 A period is read in two parts (customer, 2026-12-15): its past days once (kept in memory while the day lasts), today
 again on every refresh (at most once a second, shared by every open page). The parts add up (ORS_board.merge).
 
-Besides (D-WEB-3): the counter of the orders of the current MSK day (`orders_v_*` only) and the switches of the
+Besides (D-WEB-4): the counter of the orders of the current MSK day (`orders_v_*` only) and the switches of the
 registry of the core (`switches`, D-CORE-1) - the only table the site writes, through `autocash.core.switches.write`.
 """
 
@@ -23,6 +23,7 @@ from autocash.modules.orders.orders_contract import ORS_board, stat_card
 MSK = ZoneInfo("Europe/Moscow")
 TODAY_TTL_S = 1.0  # today is read again at most this often
 PAST_KEEP = 16  # periods of past days kept in memory
+SMALL_UNIT = 1000.0  # the index «мелкочек»: a deposit of this sum counts 1
 # The withdrawals that are done: the check of the code is a tick, with or without the text (the same two results the
 # Autosup 1.0 takes for a paid withdrawal). Read through the views of the owner (D-ARCH-1); the day is the MSK one.
 WITHDRAWN_SQL = (
@@ -31,7 +32,7 @@ WITHDRAWN_SQL = (
     "AND w.result IN ('success', 'bare_ok') AND w.message_date >= $1 AND w.message_date < $2")
 
 
-# The orders of a day (D-WEB-3): deposits by their first request card, split by the final status; withdrawals by their
+# The orders of a day (D-WEB-4): deposits by their first request card, split by the final status; withdrawals by their
 # card, the twins of a basic group (the same card stored by every account, D-ORDERS-19) counted once.
 DEPOSITS_DAY_SQL = (
     "SELECT count(*), count(*) FILTER (WHERE status = 'success'), "
@@ -42,6 +43,13 @@ WITHDRAWALS_DAY_SQL = (
     "SELECT count(*) FROM (SELECT DISTINCT chat_id, code, mel_id, message_date FROM orders_v_withdrawals "
     "WHERE message_date >= $1 AND message_date < $2) w")
 SWITCHES_SQL = "SELECT name, is_on, changed_at, changed_by, title, command, site FROM switches ORDER BY lower(title)"
+
+
+def small_checks(part: ORS_board.Part) -> float:
+    """The index «мелкочек» (customer, 2026-12-21): who takes the most of the small deposits is higher - every
+    successful deposit adds 1000 / its sum (a deposit of 500 ₽ - 2, of 5000 ₽ - 0.2): the smaller the check the better,
+    the more of them the better still."""
+    return round(sum(SMALL_UNIT / a for a in part.amts if a > 0), 2)
 
 
 def moment(day: date) -> datetime:
@@ -135,7 +143,7 @@ class BoardData:
                 "net": deposits - withdrawals}
 
     async def counter(self) -> dict[str, int]:
-        """The orders of the current MSK day, live like the rest (at most once a second, D-WEB-3)."""
+        """The orders of the current MSK day, live like the rest (at most once a second, D-WEB-4)."""
         today, now = self.today_date(), time.monotonic()
         if self.count_today is None or self.count_today[0] != today or now - self.count_today[1] >= TODAY_TTL_S:
             async with self.pool.acquire() as con, con.transaction(readonly=True):
@@ -147,7 +155,7 @@ class BoardData:
             self.count_today = (today, now, body)
         return self.count_today[2]
 
-    # ---- the switches (D-WEB-3, D-CORE-1) ----------------------------------------------------------------------
+    # ---- the switches (D-WEB-4, D-CORE-1) ----------------------------------------------------------------------
     async def switches(self) -> list[dict[str, Any]]:
         """Every switch of the registry, by title: title, command, on / off, since when (MSK), by whom."""
         async with self.pool.acquire() as con:
@@ -173,8 +181,8 @@ class BoardData:
         for kassa in sorted(set(kassas) | set(parts), key=str.lower):
             part = parts.get(kassa, ORS_board.Part())
             text = stat_card(kassa, start, end, ORS_board.stats_of(part, appeals), None)
-            rows.append({"kassa": kassa, "on": kassa in on, "turnover": part.turnover,
-                         "lines": text.splitlines()[1:]})
+            rows.append({"kassa": kassa, "on": kassa in on, "turnover": part.turnover, "ok": part.ok,
+                         "small": small_checks(part), "lines": text.splitlines()[1:]})
         rows.sort(key=lambda r: (not r["on"], -float(r["turnover"]), str(r["kassa"]).lower()))
         return {"rows": rows, "balance": balance}
 
@@ -187,6 +195,7 @@ class BoardData:
             parts, _ = await self._deposit_parts(start, end, today)
             balance = await self._balance(parts, start, end, today)
             kassas, on = await self._active("withdrawals")
-        rows: list[dict[str, Any]] = [{"kassa": k, "on": k in on, "turnover": 0.0, "lines": []} for k in kassas]
+        rows: list[dict[str, Any]] = [{"kassa": k, "on": k in on, "turnover": 0.0, "ok": 0, "small": 0.0, "lines": []}
+                                      for k in kassas]
         rows.sort(key=lambda r: (not r["on"], str(r["kassa"]).lower()))
         return {"rows": rows, "balance": balance}

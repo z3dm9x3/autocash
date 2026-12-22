@@ -287,3 +287,28 @@ async def test_content_mark(app_factory: AppFactory, fake: FakeTelegram, cfg: di
     assert "доступ content снят" in await ask(fake, GROUP, "/urole 8011 -content")
     assert await pool.fetchval("SELECT content FROM rm_users WHERE tg_id = 8011") is False
     assert app.store.directory.user_role(8011) == "manager"
+
+
+async def test_the_roles_of_the_site_are_applied_at_the_start(app_factory: AppFactory, fake: FakeTelegram,
+                                                              cfg: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+                                                              tmp_path: Path) -> None:
+    """D-RM-33: the roles picked on the site wait in site_roles.json; Role Manager sets them at its start and empties
+    the file; the second level of manager: a code, content, basic (exclusive)."""
+    from autocash import platform
+    from autocash.modules.role_manager import RM_site
+
+    monkeypatch.setattr(platform, "_data", tmp_path)
+    cfg["modules"]["role_manager"] = {"config": {"managers": {"danil": ["Данил"]}}}
+    RM_site.save(tmp_path / RM_site.FILE, {ADMIN: {"role": "manager", "sub": "danil"},
+                                           MANAGER: {"role": "manager", "sub": "content"},
+                                           DEV: {"role": "boss", "sub": None}})
+    app = await rm_app(app_factory, fake, cfg)
+    pool = app.db.pool
+    row = await pool.fetchrow("SELECT role, manager_code, content FROM rm_users WHERE tg_id = $1", ADMIN)
+    assert tuple(row) == ("manager", "danil", False) and app.store.directory.user_role(ADMIN) == "manager"
+    row = await pool.fetchrow("SELECT role, manager_code, content FROM rm_users WHERE tg_id = $1", MANAGER)
+    assert tuple(row) == ("manager", None, True)
+    assert app.store.directory.user_role(DEV) == "dev"  # no such role: left as it is
+    assert not (tmp_path / RM_site.FILE).exists()
+    await wait_for(lambda: any("Роль пользователя изменена" in t and "сайт касс" in t for _, t in sent_by(fake, LOGS)),
+                   timeout=30, what="the card of the change")

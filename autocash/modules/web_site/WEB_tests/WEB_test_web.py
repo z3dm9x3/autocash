@@ -12,7 +12,7 @@ import pytest
 from autocash import platform
 from autocash.core.app import App
 from autocash.modules.role_manager.RM_module import RoleManagerModule
-from autocash.modules.web_site.WEB_module import FLAG, WebSiteModule
+from autocash.modules.web_site.WEB_module import FLAG, RESTART_REQUEST, WebSiteModule
 from tests.conftest import LOGS, PLAYER, AppFactory
 from tests.fake_telegram.server import FakeTelegram
 from tests.helpers import sent_by, started, wait_for
@@ -120,3 +120,18 @@ async def test_the_flag_of_before_the_registry_is_migrated(app_factory: AppFacto
     await wait_for(lambda: site.spawned == 1, timeout=10, what="kept up")
     await app.switches.set("web", False, DEV)
     await module.periodic()
+
+
+async def test_the_site_asks_for_a_restart(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any],
+                                           monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    """D-WEB-3: the button of the sync writes rac.request; the module takes it like /rac - once."""
+    app, _, module = await web_app(app_factory, config, monkeypatch, tmp_path)
+    asked: list[str] = []
+    monkeypatch.setattr(app.commands, "restart_later", asked.append)
+    module.svc.restart = app.commands.restart_later
+    module.restart_requested()
+    assert asked == []
+    (tmp_path / RESTART_REQUEST).write_text("сайт касс (1.2.3.4)", "utf-8")
+    module.restart_requested()
+    module.restart_requested()
+    assert asked == ["сайт касс (1.2.3.4)"] and not (tmp_path / RESTART_REQUEST).exists()

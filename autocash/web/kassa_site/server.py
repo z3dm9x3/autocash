@@ -2,8 +2,13 @@
 
   * aiohttp, listens on 127.0.0.1 only; published by `tailscale funnel --bg 8080` (customer, 2026-12-15);
   * PostgreSQL of Autocash read only (`default_transaction_read_only`), through the contract of orders (D-ARCH-4);
-    the one write - a switch of the registry of the core (the tab «Переключатели», D-WEB-3, D-CORE-1);
-  * the login: auth.py (5 wrong attempts from one address -> a ban of 3 minutes).
+  * the login: auth.py (5 wrong attempts from one address -> a ban of 3 minutes);
+  * the tab Accounts (accounts.py): the accounts of the pool and their parameters (files under the data folder,
+    not the database; D-AW-3, D-POOL-SW-1, D-RM-33, customer 2026-12-21); the request of a restart of Autocash
+    (`rac.request`, taken by the module web_site like /rac, D-WEB-3);
+  * the tab Support (support.py): the report of /endwork now;
+  * the tab «Переключатели»: the switches of the registry of the core (D-WEB-4, D-CORE-1) - the only thing the
+    site writes to the database.
 
 Run: the command /web on of Autocash (module web_site); by hand, from the project root:
     python -m autocash.web.kassa_site.server [port]      (default 8080)
@@ -13,6 +18,7 @@ The DSN: $AUTOCASH_PG_DSN, else the line AUTOCASH_PG_DSN= of secrets/AutoCash Se
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import sys
@@ -23,17 +29,22 @@ from typing import Any
 import asyncpg
 from aiohttp import web
 
-from autocash.web.kassa_site.auth import ROOT, Guard, load_guard
+from autocash.modules.autosup_1_0.AW import AW_templates
+from autocash.web.kassa_site.accounts import AccountsData, ChangeError
+from autocash.web.kassa_site.auth import ROOT, SESSION_SECONDS, SESSIONS_FILE, Guard, load_guard
 from autocash.web.kassa_site.data import MSK, BoardData
+from autocash.web.kassa_site.support import SupportData
 
 log = logging.getLogger("kassa_site")
 STATIC = Path(__file__).resolve().parent / "static"
 COOKIE = "ks_session"
 FAIL_DELAY_S = 0.5  # a wrong password is answered this much slower
-MAX_BODY = 4096
+MAX_BODY = 32768  # an away template is up to 4000 characters (UTF-8, JSON)
 MAX_DAYS = 400  # the longest period of one request
 GUARD: web.AppKey[Guard] = web.AppKey("guard", Guard)
 DATA: web.AppKey[Any] = web.AppKey("data", object)
+ACCOUNTS: web.AppKey[Any] = web.AppKey("accounts", object)
+SUPPORT: web.AppKey[Any] = web.AppKey("support", object)
 
 SECURITY_HEADERS = {
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; "
@@ -117,7 +128,7 @@ async def login(request: web.Request) -> web.StreamResponse:
     token = await asyncio.to_thread(guard.check, client, name, password)  # scrypt off the loop
     if token is not None:
         response = web.HTTPSeeOther("/")
-        cookie(response, request, token, 12 * 3600)
+        cookie(response, request, token, SESSION_SECONDS)
         return response
     await asyncio.sleep(FAIL_DELAY_S)
     left = guard.banned_for(client)
@@ -159,7 +170,7 @@ async def board(request: web.Request) -> web.Response:
         log.warning("board: %s", type(exc).__name__)
         return web.json_response({"error": "База недоступна, повторю позже"}, status=503)
     try:
-        body["counter"] = await data.counter()  # the orders of the current MSK day (D-WEB-3)
+        body["counter"] = await data.counter()  # the orders of the current MSK day (D-WEB-4)
     except (asyncpg.PostgresError, OSError) as exc:
         log.warning("counter: %s", type(exc).__name__)
         body["counter"] = None
@@ -168,8 +179,73 @@ async def board(request: web.Request) -> web.Response:
     return web.json_response(body)
 
 
+async def accounts(request: web.Request) -> web.Response:
+    if not signed_in(request):
+        return web.json_response({"error": "login"}, status=401)
+    try:
+        return web.json_response(await request.app[ACCOUNTS].view())
+    except (asyncpg.PostgresError, OSError) as exc:
+        log.warning("accounts: %s", type(exc).__name__)
+        return web.json_response({"error": "База недоступна, повторю позже"}, status=503)
+    except (AW_templates.TemplateError, ValueError) as exc:
+        return web.json_response({"error": f"Файл настроек испорчен: {exc}"}, status=500)
+
+
+async def change_account(request: web.Request) -> web.Response:
+    """A change of a template. JSON only: a form of another site cannot send it (and the cookie is SameSite=Strict)."""
+    if not signed_in(request):
+        return web.json_response({"error": "login"}, status=401)
+    if request.content_type != "application/json":
+        return web.json_response({"error": "JSON"}, status=415)
+    try:
+        body = json.loads(await request.text())
+    except (ValueError, UnicodeDecodeError):
+        return web.json_response({"error": "JSON"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"error": "JSON"}, status=400)
+    try:
+        await request.app[ACCOUNTS].change(body)
+    except ChangeError as exc:
+        return web.json_response({"error": str(exc)[:300]}, status=400)
+    except OSError as exc:
+        log.warning("away: %s", type(exc).__name__)
+        return web.json_response({"error": "Не записалось, повторите"}, status=503)
+    return await accounts(request)
+
+
+async def sync(request: web.Request) -> web.Response:
+    """The mark of the head bar: «Синхронизировано» / «Не синхронизировано» (roles wait for a restart)."""
+    if not signed_in(request):
+        return web.json_response({"error": "login"}, status=401)
+    return web.json_response(await asyncio.to_thread(request.app[ACCOUNTS].sync))
+
+
+async def restart(request: web.Request) -> web.Response:
+    """Restart Autocash like /rac: a request file the module web_site takes (D-WEB-3). JSON only, like a change."""
+    if not signed_in(request):
+        return web.json_response({"error": "login"}, status=401)
+    if request.content_type != "application/json":
+        return web.json_response({"error": "JSON"}, status=415)
+    try:
+        await asyncio.to_thread(request.app[ACCOUNTS].restart, f"сайт касс ({who(request)})")
+    except OSError as exc:
+        log.warning("restart: %s", type(exc).__name__)
+        return web.json_response({"error": "Не записалось, повторите"}, status=503)
+    return web.json_response(await asyncio.to_thread(request.app[ACCOUNTS].sync))
+
+
+async def support(request: web.Request) -> web.Response:
+    if not signed_in(request):
+        return web.json_response({"error": "login"}, status=401)
+    try:
+        return web.json_response(await request.app[SUPPORT].report())
+    except (asyncpg.PostgresError, OSError) as exc:
+        log.warning("support: %s", type(exc).__name__)
+        return web.json_response({"error": "База недоступна, повторю позже"}, status=503)
+
+
 async def switches(request: web.Request) -> web.Response:
-    """The tab «Переключатели»: every switch of the registry (D-WEB-3)."""
+    """The tab «Переключатели»: every switch of the registry (D-WEB-4)."""
     if not signed_in(request):
         return web.json_response({"error": "login"}, status=401)
     try:
@@ -205,18 +281,28 @@ async def switch(request: web.Request) -> web.Response:
     return web.json_response({"ok": True})
 
 
-def make_app(guard: Guard, data: Any) -> web.Application:
+def make_app(guard: Guard, data: Any, accounts_data: Any = None, support_data: Any = None) -> web.Application:
     app = web.Application(middlewares=[headers], client_max_size=MAX_BODY)
     app[GUARD] = guard
     app[DATA] = data
+    app[ACCOUNTS] = accounts_data
+    app[SUPPORT] = support_data
     app.router.add_get("/", index)
+    app.router.add_get("/autocash/web", index)  # the pages have real addresses: /autocash/web/rucash/deposits, …
+    app.router.add_get("/autocash/web/{tail:.*}", index)
     app.router.add_get("/style.css", style)
     app.router.add_get("/fraktur.woff2", font)
     app.router.add_get("/app.js", script_of("app.js"))
     app.router.add_get("/odometer.js", script_of("odometer.js"))
+    app.router.add_get("/accounts.js", script_of("accounts.js"))
     app.router.add_post("/login", login)
     app.router.add_post("/logout", logout)
     app.router.add_get("/api/board", board)
+    app.router.add_get("/api/accounts", accounts)
+    app.router.add_post("/api/account", change_account)
+    app.router.add_get("/api/sync", sync)
+    app.router.add_post("/api/restart", restart)
+    app.router.add_get("/api/support", support)
     app.router.add_get("/api/switches", switches)
     app.router.add_post("/api/switch", switch)
     return app
@@ -245,7 +331,11 @@ async def until_removed(flag: Path, every_s: float = 1.0) -> None:
 
 async def main(port: int, flag: Path | None = None) -> None:
     pool = await asyncpg.create_pool(dsn(), min_size=1, max_size=3, init=read_only, command_timeout=60)
-    runner = web.AppRunner(make_app(load_guard(), BoardData(pool)), access_log=log)
+    data_dir = flag.parent if flag is not None else ROOT / "data"  # the folder --data of Autocash
+    accounts_data = AccountsData(pool, data_dir, ROOT)
+    guard = load_guard(sessions_file=data_dir / SESSIONS_FILE)  # the logins survive a restart (15 days)
+    runner = web.AppRunner(make_app(guard, BoardData(pool), accounts_data, SupportData(pool, accounts_data)),
+                           access_log=log)
     await runner.setup()
     await web.TCPSite(runner, "127.0.0.1", port).start()
     print(f"kassa_site: http://127.0.0.1:{port}  (Ctrl+C - stop)", flush=True)

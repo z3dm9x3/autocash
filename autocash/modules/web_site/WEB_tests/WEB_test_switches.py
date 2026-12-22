@@ -1,4 +1,4 @@
-"""The switch registry of the core (D-CORE-1) and the data of the kassa site that use it (D-WEB-3), on a real
+"""The switch registry of the core (D-CORE-1) and the data of the kassa site that use it (D-WEB-4), on a real
 PostgreSQL: the default, `set` with its card, a change from outside (the site) read again with the same card, a
 switch the site may not change, the list of the tab «Переключатели», the counter of the orders of the day."""
 

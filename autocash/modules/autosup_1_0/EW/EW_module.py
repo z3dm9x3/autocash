@@ -23,6 +23,7 @@ from __future__ import annotations
 import logging
 import random
 import statistics
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
@@ -98,73 +99,14 @@ class EndworkModule(Module):
             return AS_accounts.DEFAULT
 
     async def day(self, start: datetime, end: datetime) -> Day:
-        pool = self.svc.db.pool
-        not_players = ("(SELECT tg_id FROM rm_v_users WHERE is_bot OR role NOT IN ('user', 'user_vip', 'guest') "
-                       "UNION SELECT account_id FROM accounts)")
-        answered = await pool.fetch(
-            "SELECT DISTINCT account_id, chat_id FROM ("
-            "  SELECT account_id, chat_id FROM messages WHERE chat_id > 0 AND sender_id = account_id "
-            "    AND origin = 'human' AND event = 'new' AND msg_date >= $1 AND msg_date < $2 "
-            "  UNION SELECT coalesce(account_id, dialog_account_id), chat_id FROM outbound_tasks "
-            "    WHERE chat_id > 0 AND module = ANY($3::text[]) AND action IN ('send', 'forward') "
-            "    AND status = 'delivered' AND finished_at >= $1 AND finished_at < $2) x "
-            f"WHERE account_id IS NOT NULL AND chat_id NOT IN {not_players}", start, end, list(OPERATOR_MODULES))
-        wrote = await pool.fetch(
-            "SELECT account_id, chat_id, min(msg_date) AS first_at FROM messages WHERE chat_id > 0 "
-            "AND sender_id = chat_id AND event = 'new' AND msg_date >= $1 AND msg_date < $2 "
-            f"AND chat_id NOT IN {not_players} GROUP BY 1, 2", start, end)
-        pairs = {(int(r["account_id"]), int(r["chat_id"])) for r in answered}
-        first = {(int(r["account_id"]), int(r["chat_id"])): r["first_at"] for r in wrote}
-        out = Day(total=len(pairs))
-        for account, _ in pairs:
-            out.by_account[account] = out.by_account.get(account, 0) + 1
-        schedules: dict[int, Schedule] = {}
-        for pair in pairs:
-            at = first.get(pair)
-            if at is None:
-                continue
-            schedule = schedules.setdefault(pair[0], self._schedule(pair[0]))
-            if not schedule.is_open(at):
-                out.night += 1
-        out.unresolved = len(set(first) - pairs)
-        if await pool.fetchval("SELECT to_regclass('ts_v_appeals') IS NULL"):
-            return out  # no store of appeals: no orders to count
-        # The appeals of Ticket System (TZ-13 part 3; AS 1.0 and the bot): one per order - a merged one counts in the
-        # appeal it was merged into. Debug appeals and «how to» do not count.
-        row = await pool.fetchrow(
-            "SELECT count(*) AS n, count(*) FILTER (WHERE subject_id IS NOT NULL) AS found "
-            "FROM ts_v_appeals WHERE opened_at >= $1 AND opened_at < $2 AND NOT debug AND status <> 'merged' "
-            "AND category IN ('DOP', 'WW') AND coalesce(case_type, '') NOT LIKE 'HOW2%'", start, end)
-        out.orders, out.found = int(row["n"]), int(row["found"])
-        return out
+        return await count_day(self.svc.db.pool, start, end, self._schedule)
 
     async def _names(self) -> dict[int, str]:
-        rows = await self.svc.db.pool.fetch("SELECT account_id, name FROM accounts")
-        out = {}
-        for r in rows:
-            name = str(r["name"] or r["account_id"])
-            parts = name.split(" ", 1)
-            out[int(r["account_id"])] = parts[1] if parts[0].startswith("acc_") and len(parts) > 1 else name
-        return out
+        return await account_names(self.svc.db.pool)
 
     async def report(self, now: datetime | None = None) -> str:
         """The report of the Moscow day up to now, against the previous day up to the same time."""
-        now = now or datetime.now(UTC)
-        local = now.astimezone(MSK)
-        start = datetime.combine(local.date(), time(0), MSK)
-        today = await self.day(start, now)
-        before = await self.day(start - timedelta(days=1), now - timedelta(days=1))
-        names = await self._names()
-        lines = [f"Обращений всего: {today.total} ({_diff(today.total, before.total)})"]
-        for account in sorted(set(today.by_account) | set(before.by_account), key=lambda a: names.get(a, str(a))):
-            now_n, then_n = today.by_account.get(account, 0), before.by_account.get(account, 0)
-            lines.append(f"На {names.get(account, account)}: {now_n} ({_diff(now_n, then_n)})")
-        lines.append(f"Ночных: {today.night} ({_diff(today.night, before.night)})")
-        lines.append(f"Не решено: {today.unresolved} ({_diff(today.unresolved, before.unresolved)})")
-        if today.orders:
-            share = round(100 * today.found / today.orders)
-            lines.append(f"Заявка найдена: {today.found} из {today.orders} ({share}%)")
-        return "\n".join(lines)
+        return await report_text(self.svc.db.pool, self._schedule, now)
 
     async def period(self, first: date, last: date, title: str) -> str:
         """The medians per day of [first, last] (and the sums), against the period of the same length before."""
@@ -256,6 +198,80 @@ class EndworkModule(Module):
             raise RuntimeError("the Outbox is not available to the module")
         await create(OutboundDraft(chat_id=chat, text=text, rule="endwork", kind="notify", via_account=account,
                                    dedup_key=key), NAME)
+
+
+# ---- the counts, for the module and the site (tab Support, autocash/web/kassa_site) -----------------------------
+async def count_day(pool: Any, start: datetime, end: datetime, schedule: Callable[[int], Schedule]) -> Day:
+    """The appeals of [start, end); `schedule(account)` - the working hours of an account (the night ones)."""
+    not_players = ("(SELECT tg_id FROM rm_v_users WHERE is_bot OR role NOT IN ('user', 'user_vip', 'guest') "
+                   "UNION SELECT account_id FROM accounts)")
+    answered = await pool.fetch(
+        "SELECT DISTINCT account_id, chat_id FROM ("
+        "  SELECT account_id, chat_id FROM messages WHERE chat_id > 0 AND sender_id = account_id "
+        "    AND origin = 'human' AND event = 'new' AND msg_date >= $1 AND msg_date < $2 "
+        "  UNION SELECT coalesce(account_id, dialog_account_id), chat_id FROM outbound_tasks "
+        "    WHERE chat_id > 0 AND module = ANY($3::text[]) AND action IN ('send', 'forward') "
+        "    AND status = 'delivered' AND finished_at >= $1 AND finished_at < $2) x "
+        f"WHERE account_id IS NOT NULL AND chat_id NOT IN {not_players}", start, end, list(OPERATOR_MODULES))
+    wrote = await pool.fetch(
+        "SELECT account_id, chat_id, min(msg_date) AS first_at FROM messages WHERE chat_id > 0 "
+        "AND sender_id = chat_id AND event = 'new' AND msg_date >= $1 AND msg_date < $2 "
+        f"AND chat_id NOT IN {not_players} GROUP BY 1, 2", start, end)
+    pairs = {(int(r["account_id"]), int(r["chat_id"])) for r in answered}
+    first = {(int(r["account_id"]), int(r["chat_id"])): r["first_at"] for r in wrote}
+    out = Day(total=len(pairs))
+    for account, _ in pairs:
+        out.by_account[account] = out.by_account.get(account, 0) + 1
+    schedules: dict[int, Schedule] = {}
+    for pair in pairs:
+        at = first.get(pair)
+        if at is None:
+            continue
+        if pair[0] not in schedules:
+            schedules[pair[0]] = schedule(pair[0])
+        if not schedules[pair[0]].is_open(at):
+            out.night += 1
+    out.unresolved = len(set(first) - pairs)
+    if await pool.fetchval("SELECT to_regclass('ts_v_appeals') IS NULL"):
+        return out  # no store of appeals: no orders to count
+    # The appeals of Ticket System (TZ-13 part 3; AS 1.0 and the bot): one per order - a merged one counts in the
+    # appeal it was merged into. Debug appeals and «how to» do not count.
+    row = await pool.fetchrow(
+        "SELECT count(*) AS n, count(*) FILTER (WHERE subject_id IS NOT NULL) AS found "
+        "FROM ts_v_appeals WHERE opened_at >= $1 AND opened_at < $2 AND NOT debug AND status <> 'merged' "
+        "AND category IN ('DOP', 'WW') AND coalesce(case_type, '') NOT LIKE 'HOW2%'", start, end)
+    out.orders, out.found = int(row["n"]), int(row["found"])
+    return out
+
+
+async def account_names(pool: Any) -> dict[int, str]:
+    rows = await pool.fetch("SELECT account_id, name FROM accounts")
+    out = {}
+    for r in rows:
+        name = str(r["name"] or r["account_id"])
+        parts = name.split(" ", 1)
+        out[int(r["account_id"])] = parts[1] if parts[0].startswith("acc_") and len(parts) > 1 else name
+    return out
+
+
+async def report_text(pool: Any, schedule: Callable[[int], Schedule], now: datetime | None = None) -> str:
+    """The text of /endwork: the Moscow day up to `now`, against the previous day up to the same time."""
+    now = now or datetime.now(UTC)
+    local = now.astimezone(MSK)
+    start = datetime.combine(local.date(), time(0), MSK)
+    today = await count_day(pool, start, now, schedule)
+    before = await count_day(pool, start - timedelta(days=1), now - timedelta(days=1), schedule)
+    names = await account_names(pool)
+    lines = [f"Обращений всего: {today.total} ({_diff(today.total, before.total)})"]
+    for account in sorted(set(today.by_account) | set(before.by_account), key=lambda a: names.get(a, str(a))):
+        now_n, then_n = today.by_account.get(account, 0), before.by_account.get(account, 0)
+        lines.append(f"На {names.get(account, account)}: {now_n} ({_diff(now_n, then_n)})")
+    lines.append(f"Ночных: {today.night} ({_diff(today.night, before.night)})")
+    lines.append(f"Не решено: {today.unresolved} ({_diff(today.unresolved, before.unresolved)})")
+    if today.orders:
+        share = round(100 * today.found / today.orders)
+        lines.append(f"Заявка найдена: {today.found} из {today.orders} ({share}%)")
+    return "\n".join(lines)
 
 
 def _num(x: float) -> str:

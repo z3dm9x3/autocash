@@ -5,8 +5,8 @@ The file `account.yaml` in the folder of the account (accounts/acc_<TGID> <name>
     work_hours: "11:00-23:00"                  # Moscow time, the end within the same day (24:00: to midnight)
     work_days: [пн, вт, ср, чт, пт, сб, вс]
 
-No file, or no key: every day 11:00-23:00. Autosup reads the files at start and the file of an account added
-to the running pool (the protocol pool.account_added); never in between.
+No file, or no key: every day 11:00-23:00. The hours set on the site of the kassas (tab Accounts) win over the file:
+`<data>/account_switches.json`, key hours (switches.py, D-POOL-SW-1). Autosup and away read them on every reply.
 """
 
 from __future__ import annotations
@@ -150,8 +150,16 @@ def folder_of(accounts_dir: Path, account_id: int) -> Path | None:
     return None
 
 
-def load(accounts_dir: Path, account_id: int) -> tuple[Schedule, Path | None]:
-    """The schedule of the account and its file (None: no file, the default). ScheduleError: a broken file."""
+def load(accounts_dir: Path, account_id: int, switches_file: Path | None = None) -> tuple[Schedule, Path | None]:
+    """The schedule of the account and its file (None: no file, the default). ScheduleError: a broken file.
+    The hours set on the site (`switches_file`, by default `<data>/account_switches.json`) win."""
+    from autocash import platform
+    from autocash.core.pool import switches
+
+    path_sw = switches_file if switches_file is not None else platform.data_dir() / switches.FILE
+    own = switches.hours_of(path_sw, account_id)
+    if own is not None:
+        return parse(own), path_sw
     folder = folder_of(accounts_dir, account_id)
     path = folder / FILE if folder is not None else None
     if path is None or not path.is_file():

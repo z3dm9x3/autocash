@@ -47,6 +47,7 @@ from typing import Any
 
 import asyncpg
 
+from autocash import platform
 from autocash.core import crashpoints, logcard
 from autocash.core.config.loader import ConfigStore
 from autocash.core.gateway.gateway import OwnMessages
@@ -61,6 +62,8 @@ from autocash.core.pool.limiter import CLIENT_REPLY, COMMAND_REPLY, NOTIFY, READ
 from autocash.core.pool.pool import Account, AccountPool
 from autocash.core.pool.scheduler import SEND, Scheduler
 from autocash.core.pool.state import BLOCKED, CHAT_GONE, WAIT_REASON, WRITE_FORBIDDEN, AccountState
+from autocash.core.pool.switches import FILE as SWITCHES_FILE
+from autocash.core.pool.switches import Switches
 from autocash.core.protocols import emit
 from autocash.core.storage.pg import Database, is_connection_error
 from autocash.core.storage.writer import BatchWriter
@@ -68,6 +71,7 @@ from autocash.core.telegram.api import CLEAR_REACTION, FloodWait, RandomIdDuplic
 from autocash.core.trace.codes import Reason, Status
 
 log = logging.getLogger(__name__)
+MUTED_RECHECK_S = 30.0  # a task bound to an account with the switch «Outbox» off looks again this often
 
 # Methods that write to Telegram: paced by the Outbox queue; every other method is a read (D-OBX-7).
 WRITE_METHODS = frozenset({"send", "pin", "delete", "forward", "edit", "react", "invite", "read", "click"})
@@ -193,6 +197,8 @@ class Outbox:
         self._routing = 0
         self._sending = 0
         self.antiflood = Antiflood()
+        # The switch «Outbox» of an account (the site, tab Accounts, D-POOL-SW-1): off - nothing is sent through it.
+        self.switches = Switches(platform.data_dir() / SWITCHES_FILE)
         # The express lane (D-QK-2): writes that skip the queue and the pacing, e.g. QuickKast.
         self.express = Express(self)
         # The fuse (D-OBX-14): a FloodWait lowers the limits of the account for a window, in steps; back by itself.
@@ -560,10 +566,11 @@ class Outbox:
         acc = self._pool.accounts.get(task.dialog_account_id)
         return acc is not None and acc.kind != task.sender
 
-    def _senders(self, chat_id: int, sender: str = "any") -> list[int]:
+    def _senders(self, chat_id: int, sender: str = "any", muted_too: bool = False) -> list[int]:
+        """The active accounts of the chat that may send; `muted_too` - with the switch «Outbox» off as well."""
         pool = self._pool
         return [a for a, can_send in pool.membership.members(chat_id).items()
-                if can_send and pool.state(a) is AccountState.ACTIVE
+                if can_send and pool.state(a) is AccountState.ACTIVE and (muted_too or self.switches.may_write(a))
                 and (sender == "any" or (a in pool.accounts and pool.accounts[a].kind == sender))]
 
     def _delete_left(self, task: _Task) -> list[int]:
@@ -580,6 +587,8 @@ class Outbox:
             return account_id in self._delete_left(task)
         if (task.bound and task.dialog_account_id is not None and account_id != task.dialog_account_id
                 and not task.resend):
+            return False
+        if not self.switches.may_write(account_id):
             return False
         if task.chat_id > 0 or task.pinned == account_id:
             return True
@@ -621,6 +630,8 @@ class Outbox:
             if fixed is None:
                 return None, Reason.NO_ACCOUNT_IN_CHAT, None
             state = pool.state(fixed)
+            if state is AccountState.ACTIVE and not self.switches.may_write(fixed):
+                return None, Reason.ACCOUNT_PAUSED, time.time() + MUTED_RECHECK_S  # its switch «Outbox» is off
             if state is AccountState.ACTIVE:
                 if task.chat_id < 0 and task.pinned is None and fixed not in self._senders(task.chat_id):
                     return None, Reason.NO_ACCOUNT_IN_CHAT, None
@@ -633,6 +644,8 @@ class Outbox:
                           lambda a: self._queues[a].qsize() if a in self._queues else 0,
                           self._scheduler.account_for(SEND, task.chat_id),
                           share=self._share, limit=partial(self._limit, task.kind), rank=self._rank, skip=skip)
+        if decision is None and self._senders(task.chat_id, task.sender, muted_too=True):
+            return None, Reason.ACCOUNT_PAUSED, time.time() + MUTED_RECHECK_S  # only accounts with «Outbox» off
         if decision is None:
             return None, Reason.NO_ACCOUNT_IN_CHAT, None
         return decision, None, None

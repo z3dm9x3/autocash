@@ -201,6 +201,8 @@ class Services:
     set_reaction_book: Callable[[Any], None] = lambda book: None
     # The switch registry (D-CORE-1): every global `/<name> on|off` - `register` at start, `is_on`, `since`, `set`.
     switches: Switches = field(default_factory=Switches)
+    # Restart Autocash like /rac (who: the author for the card of the next start): the site of the kassas (D-WEB-3).
+    restart: Callable[[str], None] = lambda who: None
 
 
 TraceResolver = Callable[[str], Awaitable[list[str]]]
