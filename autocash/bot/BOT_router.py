@@ -59,6 +59,12 @@ class BotMessage:
         return self.cfg.texts
 
 
+def media_of(media_type: str | None) -> str | None:
+    """What the user attached; the preview of a link (webpage) is a part of a text, not a file (2026-12-23: a text with
+    a link was taken for a text with a picture, the step of the picture was skipped)."""
+    return None if media_type == "webpage" else media_type
+
+
 def is_start(text: str) -> bool:
     words = text.split()
     return bool(words) and words[0].split("@")[0].lower() == "/start"
@@ -102,8 +108,8 @@ class Router:
 
             await BS_debug.command(user, bot_id, words[1:], send)
             return
-        msg = BotMessage(user, text, msg_id, at, send, self.pool, cfg, bot_id, self.services, data, media_type,
-                         file_name)
+        msg = BotMessage(user, text, msg_id, at, send, self.pool, cfg, bot_id, self.services, data,
+                         media_of(media_type), file_name)
         flow = flow_of(user.active_role)
         if flow is not None:
             await flow(msg)

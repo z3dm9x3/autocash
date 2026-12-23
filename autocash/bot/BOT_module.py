@@ -20,7 +20,7 @@ from pydantic import BaseModel
 from autocash.bot import BOT_board, BOT_content, BOT_tasks
 from autocash.bot import BOT_users as users
 from autocash.bot.BOT_config import BotConfig
-from autocash.bot.BOT_router import BotMessage, Router
+from autocash.bot.BOT_router import BotMessage, Router, media_of
 from autocash.bot.botsup import BS_flow
 from autocash.core import logcard
 from autocash.core.outbox.OBX_tasks import OutboundDraft
@@ -173,8 +173,8 @@ class BotModule(Module):
         msg = BotMessage(await users.load(self.svc.db.pool, event.sender_id), text, msg_id,
                          event.date or datetime.now(UTC),
                          self._sender(bot, event.chat_id, f"bot:group:{event.chat_id}:{msg_id}:{uuid.uuid4()}"),
-                         self.svc.db.pool, self.cfg(), bot, self.svc, data, media_type, None, group=event.chat_id,
-                         reader=reader)
+                         self.svc.db.pool, self.cfg(), bot, self.svc, data, media_of(media_type), None,
+                         group=event.chat_id, reader=reader)
         await manager.group_handle(msg)
 
     # ---- a press of a button ---------------------------------------------------------------------------------------

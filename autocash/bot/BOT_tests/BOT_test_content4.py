@@ -53,7 +53,7 @@ async def test_a_named_mailing(app_factory: AppFactory, fake: FakeTelegram, conf
     target = await group_answer(fake, TEXTS.ask_target, n)
     press(fake, target, "tm:promo5")
     await group_answer(fake, TEXTS.ask_text, n)
-    fake.post(GROUP, WRITER, "Забирай бонус")
+    fake.post(GROUP, WRITER, "Забирай бонус", media_type="webpage")  # the preview of a link is no picture
     pic = await group_answer(fake, TEXTS.ask_pic, n)
     assert buttons(fake, GROUP, pic) == ["ct:np", "ct:x"]
     fake.post(GROUP, WRITER, "", media_type="photo")
@@ -178,7 +178,7 @@ async def test_a_mailing_in_private_and_the_morning_message(
     target = await answer(fake, TEXTS.ask_target, n)
     await press_private(fake, target, "tm:rucash_bot")
     await answer(fake, TEXTS.ask_text, n)
-    fake.post(MANAGER, MANAGER, "Заходи в кассу")
+    fake.post(MANAGER, MANAGER, "Заходи в кассу", media_type="webpage")
     pic = await answer(fake, TEXTS.ask_pic, n)
     await press_private(fake, pic, "np")
     link = await answer(fake, TEXTS.ask_link, n)
