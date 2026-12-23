@@ -230,6 +230,7 @@ class ContentTexts(BaseModel):
     chosen_text: str = "📝 Текст №{n}"
     design_item: str = "⚽ {title}"  # «Актуал матч» (D-CBC-19): the newest file of the group cbc_design at every send
     design_line: str = "Пикча: {title} — последняя новая на момент отправки"
+    design_old: str = "В предпросмотре — прошлая пикча ({file}), она уже использована"
     design_none: str = "⚠️ Сейчас новой пикчи нет: без новой публикации в группе дизайна рассылка не уйдёт"
     pic_again: str = "Пришлите картинку (любой файл) или нажмите «Без картинки»"
     ask_text: str = "Введите текст"
@@ -309,7 +310,7 @@ class ContentTexts(BaseModel):
     edit_cancelled: str = "Правка отменена, рассылка №{n} осталась как была"
     edited: str = "✅ Изменена рассылка №{n}"
     board4_title: str = "⭐ Рассылки"
-    board4_hint: str = "/cbc_start, /cbc_stop, /cbc_del — имя или номер рассылки"
+    board4_hint: str = "/cbc_start, /cbc_stop, /cbc_del — имя или номер рассылки\n/cbc send номер — отправить сейчас"
 
 
 class ContentConfig(BaseModel):

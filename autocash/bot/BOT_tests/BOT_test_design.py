@@ -47,15 +47,16 @@ async def card_of(pool: Any, name: str) -> tuple[int, int]:
     return DB, int(await ready())
 
 
-async def mailing(pool: Any, series: str) -> int:
-    """A mailing whose first send is now (the next one - tomorrow)."""
+async def mailing(pool: Any, series: str, at: datetime | None = None) -> int:
+    """A mailing whose first send is now (the next one - tomorrow), or at `at`."""
     tgt = await C.target(pool, "promo5")
     assert tgt is not None
     tomorrow = datetime.now(UTC).astimezone(TZ).date() + timedelta(days=1)
     made = await C.create(pool, author=MANAGER, bot_id=BOT, tgt=tgt, composed=C.compose(tgt, "Матчи дня", [], None),
                           schedule=C.Schedule("once", ("19:00",), on=tomorrow), pic=None, now=datetime.now(UTC),
                           pic_src=series)
-    await pool.execute("UPDATE cbc.runs SET run_at = date_trunc('second', now()) WHERE id = $1", made.run_id)
+    await pool.execute("UPDATE cbc.runs SET run_at = $2 WHERE id = $1", made.run_id,
+                       at or datetime.now(UTC).replace(microsecond=0))
     return made.run_id
 
 
@@ -158,3 +159,65 @@ async def test_the_step_of_the_bot(app_factory: AppFactory, fake: FakeTelegram, 
     run = await pool.fetchrow("SELECT * FROM cbc.runs WHERE how = 'content'")
     assert (run["name"], run["pic_src"], run["pic_id"]) == ("Матчи дня", "RUCASH", None)
     assert await design.fresh(pool, "RUCASH") is not None  # a preview uses nothing
+
+
+async def test_cbc_send_goes_now_and_once(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any],
+                                          tmp_path: Any) -> None:
+    """/cbc send N (D-CBC-21): a mailing goes now, once; its schedule and pause stay."""
+    publish.forget()
+    fake.add_chat(DESIGN, "group", "Content MK l Design", members=(ACCOUNT, BOT))
+    app = await content_app(app_factory, fake, config, tmp_path)
+    pool = app.db.pool
+    app.store.directory.users[MANAGER] = "manager"
+    app.store.directory.set_group(bare_group_id(DESIGN), design.ROLE)
+    file(fake, "1_RU_RUCASH.png")
+    card = await card_of(pool, "1_RU_RUCASH.png")
+    later = datetime.now(UTC).replace(microsecond=0) + timedelta(days=1)
+    run = await mailing(pool, "RUCASH", later)
+    await pool.execute("UPDATE cbc.runs SET state = 'paused' WHERE id = $1", run)
+
+    def told(part: str) -> Any:
+        return lambda: any(part in m.text for m in fake.chats[GROUP].messages)
+
+    fake.post(GROUP, MANAGER, f"/cbc send {run}")
+    await wait_for(told("отправляется сейчас"), what="the answer", timeout=30)
+    copy = await pool.fetchval("SELECT id FROM cbc.runs WHERE command = $1", f"/cbc send {run}")
+    await wait_for(lambda: pool.fetchval("SELECT state = 'done' FROM cbc.runs WHERE id = $1", copy), what="sent",
+                   timeout=30)
+    assert [(m.text, m.media_from) for m in posts(fake)] == [("Матчи дня", card)]
+    row = await pool.fetchrow("SELECT state, run_at, sent, gen FROM cbc.runs WHERE id = $1", run)
+    assert tuple(row) == ("paused", later, 0, 0)
+
+    assert await C.design_card(pool, "RUCASH") is None  # used: no send may take it
+    assert await C.design_last(pool, "RUCASH") == (card, "1_RU_RUCASH.png")  # the preview shows it
+    fake.post(GROUP, MANAGER, f"/cbc send {run}")
+    await wait_for(told("не отправлена: нет новой пикчи"), what="no new picture", timeout=30)
+    fake.post(GROUP, MANAGER, "/cbc send 999")
+    await wait_for(told("рассылки №999 нет среди действующих"), what="no such mailing", timeout=30)
+    assert len(posts(fake)) == 1
+    assert await pool.fetchval("SELECT count(*) FROM cbc.runs WHERE command LIKE '/cbc send%'") == 1
+
+
+async def test_the_preview_shows_the_last_used_picture(app_factory: AppFactory, fake: FakeTelegram,
+                                                       config: dict[str, Any], tmp_path: Any) -> None:
+    publish.forget()
+    fake.add_chat(DESIGN, "group", "Content MK l Design", members=(ACCOUNT, BOT))
+    app = await content_app(app_factory, fake, config, tmp_path)
+    pool = app.db.pool
+    app.store.directory.set_group(bare_group_id(DESIGN), design.ROLE)
+    await app.switches.set("cbcedit", True, MANAGER)
+    file(fake, "1_RU_RUCASH.png")
+    card = await card_of(pool, "1_RU_RUCASH.png")
+    run = await mailing(pool, "RUCASH", datetime.now(UTC) + timedelta(days=1))
+    await pool.execute("UPDATE cbc.design_files SET used_run = 1, used_for = now(), used_at = now()")
+    fake.post(MANAGER, MANAGER, "/start")
+    menu = await answer(fake, TEXTS.manager_menu, 0)
+    await press_private(fake, menu, f"ed:{run}")
+    for step in ("pic", "text", "link"):
+        async def ready(want: str = step) -> Any:
+            return await pool.fetchval("SELECT step = $1 FROM bot_content_drafts", want)
+        await wait_for(ready, what=step)
+        await press_private(fake, menu, "kp")
+    await wait_for(lambda: any(m.media_from == card for m in fake.chats[MANAGER].messages), what="the preview")
+    await wait_for(lambda: any(TEXTS.design_old.format(file="1_RU_RUCASH.png") in m.text and TEXTS.design_none in m.text
+                               for m in fake.chats[MANAGER].messages), what="the note")

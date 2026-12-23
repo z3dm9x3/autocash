@@ -67,6 +67,14 @@ async def fresh(pool: Any, series: str) -> dict[str, Any] | None:
     return dict(row) if row is not None and row["used_run"] is None else None
 
 
+async def latest(pool: Any, series: str) -> dict[str, Any] | None:
+    """The newest file of the series that has a card, used or not: what a preview shows when there is no fresh one."""
+    row = await pool.fetchrow(
+        "SELECT d.*, p.card_chat, p.card_msg FROM cbc.design_files d JOIN cbc.pics p ON p.id = d.pic_id "
+        "WHERE d.series = $1 AND p.card_msg IS NOT NULL ORDER BY d.posted_at DESC, d.id DESC LIMIT 1", series)
+    return dict(row) if row is not None else None
+
+
 async def claim(pool: Any, series: str, run_id: int, at: datetime) -> dict[str, Any] | None:
     """The file for the send of `at`: the one this send has already, else the fresh one, which becomes used. None -
     there is none yet (or its card is not in cbcdb yet)."""

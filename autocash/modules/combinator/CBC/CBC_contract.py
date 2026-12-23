@@ -250,6 +250,12 @@ async def design_card(pool: Any, series: str) -> tuple[int, int] | None:
     return (int(row["card_chat"]), int(row["card_msg"])) if row is not None and row["card_msg"] is not None else None
 
 
+async def design_last(pool: Any, series: str) -> tuple[tuple[int, int], str] | None:
+    """(the card, the file name) of the last picture of the series, a used one too: only to be shown in a preview."""
+    row = await design.latest(pool, series)
+    return ((int(row["card_chat"]), int(row["card_msg"])), str(row["file_name"])) if row is not None else None
+
+
 async def texts(pool: Any, n: int) -> list[Item]:
     rows = await pool.fetch("SELECT id, coalesce(title, plain) AS plain FROM cbc.texts ORDER BY id DESC LIMIT $1", n)
     return [Item(int(r["id"]), first_line(r["plain"] or "")) for r in rows]

@@ -55,6 +55,7 @@ from autocash.modules.combinator.CBC import CBC_design as design
 from autocash.modules.combinator.CBC import CBC_edit as edit
 from autocash.modules.combinator.CBC import CBC_mailings as mailings
 from autocash.modules.combinator.CBC import CBC_publish as publish
+from autocash.modules.combinator.CBC import CBC_send as sending
 from autocash.modules.combinator.CBC import CBC_sources as sources
 from autocash.modules.combinator.CBC.CBC_contest import build as contest_build
 from autocash.modules.combinator.CBC.CBC_contest import first_emoji, pick, winners_of
@@ -77,6 +78,7 @@ from autocash.modules.combinator.CBC.CBC_text import (
     PIC_LIST,
     POST,
     RULE,
+    SEND,
     TEXT,
     TEXT_LIST,
     TIME_LIST,
@@ -121,8 +123,8 @@ CARD_WAIT_S = 120.0  # a send waits this long after its time for the card of its
 MAX_ATTEMPTS = 3  # a post of Content not delivered goes again by another account of the pool, this many in all
 INTAKE_AFTER_S = 5.0  # a message sent to cbcdb waits this long for a /cbc addtext|addpic that takes it
 PERIODIC_S = 0.5
-DESIGN_BACK = timedelta(days=7)  # the files of the group cbc_design posted while Autocash was down (D-CBC-19)
-DESIGN_LIMIT = 500  # messages of that group read at a start
+DESIGN_BACK = timedelta(days=30)  # the files of the group cbc_design posted while Autocash was down (D-CBC-19)
+DESIGN_LIMIT = 3000  # messages of that group read at a start
 DESIGN_RETRY_S = 60.0
 CLEAN_EVERY_S = 3600.0
 NO_RIGHTS = "не удалось удалить сообщение из группы: нет прав на удаление"
@@ -316,6 +318,11 @@ class CBContentModule(Module):
             series = design.series_of(ev.file_name, ev.media_type)
             if series is not None:
                 newest[series] = ev
+        # what was there: files under another name and photos (no name at all) are not pictures of «Актуал матч»
+        log.info("CBC: the design group %s, account %s: %s messages in %s days, media %s, taken %s", chat, account,
+                 len(events), DESIGN_BACK.days,
+                 [ev.file_name or ev.media_type for ev in events if ev.media_type is not None][-10:],
+                 {s: ev.file_name for s, ev in newest.items()})
         for ev in newest.values():
             await self._store_design(ev)
         self._design_read.add(chat)
@@ -403,6 +410,10 @@ class CBContentModule(Module):
                 "INSERT INTO cbc.runs (trace_id, kind, chat_id, cmd_msg_id, cmd_account_id, author, command, state) "
                 "VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, 'wait') ON CONFLICT (trace_id) DO NOTHING",
                 rec.trace_id, order.kind, rec.chat_id, rec.msg_id, rec.account_id, rec.sender_id, rec.text)
+            return
+        if order.kind == SEND:
+            _reply(ctx, f"{PREFIX}: " + await sending.now(self.svc.db.pool, order.run_id or 0, rec.sender_id or 0,
+                                                          rec.trace_id, cfg.timezone))
             return
         text, entities = await self._answer(order, rec.sender_id or 0, cfg)  # staff: always a sender
         _reply(ctx, text, entities, ttl=in_db)

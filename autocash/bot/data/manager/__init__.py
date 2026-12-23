@@ -487,11 +487,16 @@ async def preview(msg: BotMessage) -> None:
     composed = _composed(tgt, draft)
     text, entities = composed.shown()
     stamp = draft["updated_at"].timestamp()
+    shown_old: str | None = None  # the file of a used picture of «Актуал матч»
     media: tuple[int, int] | None = (msg.chat, int(draft["pic_msg"])) if draft["pic_msg"] else None
     if draft["cbc_pic"] is not None:
         media = await C.pic_card(msg.pool, int(draft["cbc_pic"]))  # the card in cbcdb: the bot and the pool are there
     elif draft["pic_src"] is not None:
         media = await C.design_card(msg.pool, draft["pic_src"])
+        if media is None:  # no new one now: the last picture is shown, the send still waits for a new one
+            last = await C.design_last(msg.pool, draft["pic_src"])
+            if last is not None:
+                media, shown_old = last
     from_card = draft["cbc_pic"] is not None or draft["pic_src"] is not None
     reader = draft["src_account"] if msg.group is not None else None
     sees = msg.services.chats().get(media[0], ([], None))[0] if msg.services is not None and media else []
@@ -513,7 +518,9 @@ async def preview(msg: BotMessage) -> None:
     lines = [when, t.address_line.format(target=tgt.title), *link_lines(msg, composed)]
     if draft["pic_src"] is not None:
         lines.append(t.design_line.format(title=C.design.title(draft["pic_src"])))
-        if media is None:
+        if shown_old is not None:
+            lines.append(t.design_old.format(file=shown_old))
+        if media is None or shown_old is not None:
             lines.append(t.design_none)
     if draft["moved"]:
         lines.append(t.moved.format(time=", ".join(draft["clocks"] or []), date=f"{min(draft['dates']):%d.%m}"))

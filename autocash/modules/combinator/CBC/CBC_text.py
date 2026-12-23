@@ -46,6 +46,7 @@ DEL = "del"  # /cbc del N: a run out of the queue
 POST = "post"
 WATCH = "watch"  # /cbc w <channel> <text> [pic] [day] <time> trg="word": a post with the word -> a send (D-CBC-14)
 EDIT = "edit"  # /cbc edit on | off: the buttons of «Лист рассылок» in the bot (D-CBC-20)
+SEND = "send"  # /cbc send N: a mailing of Content now, once more (D-CBC-21)
 FLOW = "flow"  # /cbc 3.0 | 4.0: the flow of Content in the bot (D-CBC-18)
 # What works in the base group cbcdb (D-CBC-12): texts and pictures, no sends, no times.
 DB_KINDS = frozenset({HELP, INFO, ADDTEXT, ADDPIC, TEXT_LIST, TEXT, PIC_LIST, DELTEXT, DELPIC})
@@ -56,7 +57,7 @@ ONCE, WEEKLY, MONTHLY, DAILY = "once", "weekly", "monthly", "daily"
 RULE = "rule"  # the regularity of a mailing of Content 4.0 (CBC_rule, D-CBC-18)
 
 _HEAD = re.compile(r"^\s*/cbc(?:@\w+)?(?:\s+|$)", re.IGNORECASE)
-_NUMBERED = re.compile(r"^(text|deltext|delpic|del)\s+#?(\d+)$")
+_NUMBERED = re.compile(r"^(text|deltext|delpic|del|send)\s+#?(\d+)$")
 _ADDTIME = re.compile(r"^addtime\s+#?(\d+)\s+(.+)$")
 _ONCE = re.compile(r"^(\d{1,2})\.(\d{1,2})(?:\.(\d{2}))?$")
 _MONTHLY = re.compile(r"^(\d{1,2})\.[xх]{2}$")  # Latin x or Russian х (the text is lower-cased)
@@ -91,6 +92,7 @@ HELP_TEXT = """CBC команды:
 /cbc w канал N [picN] [день] время trg="слово"
 /cbc list
 /cbc del N
+/cbc send N — отправить рассылку сейчас
 /cbc 3.0 · /cbc 4.0
 /cbc edit on · /cbc edit off
 /cbc_start · /cbc_stop · /cbc_del имя или номер
@@ -122,7 +124,7 @@ class When:
 class Order:
     kind: str  # HELP | ADDTEXT | TEXT_LIST | TEXT | DELTEXT | ADDTIME | TIME_LIST | LIST | DEL | POST
     text_id: int | None = None  # post, text, deltext: the template
-    run_id: int | None = None  # del: the run
+    run_id: int | None = None  # del, send: the run
     when: When | None = None  # post
     clock: tuple[str, ...] | None = None  # post: hh:mm; addtime: the times
     std: int | None = None  # post: the standard time stN; addtime: N
@@ -185,7 +187,7 @@ def parse(text: str, now: datetime, tz: str) -> Order:
     numbered = _NUMBERED.match(word)
     if numbered is not None:
         kind, number = numbered.group(1), int(numbered.group(2))
-        if kind == DEL:
+        if kind in (DEL, SEND):
             return Order(kind, run_id=number)
         return Order(kind, pic_id=number) if kind == DELPIC else Order(kind, text_id=number)
     addtime = _ADDTIME.match(word)

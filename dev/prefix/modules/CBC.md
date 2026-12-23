@@ -13,6 +13,8 @@
 
 **Правка рассылки, ссылки через эмодзи** (D-CBC-20): `/cbc edit on|off` (`cbcedit`, выключен) — `CBC_edit.py`, `runs.edit_req`; `CBC_links.py`, `runs.elinks`.
 
+**Отправить сейчас** (D-CBC-21): `/cbc send N` — `CBC_send.py`, копия рассылки одним запуском.
+
 **Данные:** схема `cbc`: `texts`, `texts_deleted`, `pics`, `pics_deleted`, `posts`, `inbox`, `runs`, `sends`, `times`, `told`, `contests`, `contest_posts`, `contest_skips`, `links`, `design_files`.
 **Контракт:** `CBC_contract.py` (в папке подмодуля): `targets`, `target`, `compose`, `create`, `cancel`, `content_runs`, `pics`, `texts`, `links`, `add_*`, `address_of`, `channel_ready` и др.; чужое — `rm_v_users`.
 
