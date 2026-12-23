@@ -81,7 +81,7 @@ class CKConfig(BaseModel):
     # Top Pay (D-CK-12, customer 2026-12-09): the result of a deposit -> the reaction on its [ДЕПОЗИТ] card with the
     # receipt; methods by the start of their name, case and spaces ignored; [] - off.
     topay_methods: list[str] = ["Top Pay"]
-    topay_reactions: dict[str, str] = {"success": "👍", "rejected": "👎"}
+    topay_reactions: dict[str, str] = {"success": "💯", "rejected": "👎"}
     topay_priority: int = 8
 
 
@@ -106,6 +106,7 @@ class CashcardModule(Module):
         # The boards are built when the version of the cards moved, something was left waiting, the slot changed, or
         # once in `board_full_s` (D-CK-19).
         self._board_ver: int | None = None
+        self._board_kassas: dict[int, list[str]] | None = None
         self._board_wait = False
         self._board_at = 0.0
         self._board_slot: Any = None
@@ -478,8 +479,9 @@ class CashcardModule(Module):
         slot = T.slot_now(now, cfg.work_from, cfg.work_to, cfg.board_every_h, zone)
         ver = await pool.fetchval("SELECT v FROM ck_version")
         mono = time.monotonic()
-        if (ver == self._board_ver and not self._board_wait and slot == self._board_slot
-                and mono - self._board_at < cfg.board_full_s):
+        kassas = await CK_eyes.sup_kassas(self)  # /grole changed the kassas of a sup: its board at once
+        if (ver == self._board_ver and kassas == self._board_kassas and not self._board_wait
+                and slot == self._board_slot and mono - self._board_at < cfg.board_full_s):
             return
         self._board_wait = False
         self._board_at, self._board_slot = mono, slot
@@ -499,7 +501,7 @@ class CashcardModule(Module):
         for chat in self._groups("failcheck"):
             if await self.enabled(chat, "failcheck"):
                 await self._fboards(chat, cfg, zone, now)
-        self._board_ver = ver
+        self._board_ver, self._board_kassas = ver, kassas
 
     async def _locate_boards(self, chat: int) -> None:
         pool = self.svc.db.pool
@@ -524,22 +526,25 @@ class CashcardModule(Module):
             self._board_wait = True
             return  # its task is on the way: the next text waits for it
         # The common sup shows the cards of every sup; the sup of one kassa - the cards of its kassa (D-CK-11).
-        kassa = (await CK_eyes.sup_kassas(self)).get(int(board["chat_id"]))
+        # A sup of several kassas: one message, a block per kassa (D-CK-23).
+        kassas = (await CK_eyes.sup_kassas(self)).get(int(board["chat_id"]), [])
         rows = await pool.fetch(
             "SELECT c.chat_id, c.kassa, c.deposit_id, c.code, c.amount, c.card_msg_id, "
             "c.src_chat, c.src_msg, c.mel_id, "
             # the age: from the request itself, kept in the card (customer 2026-12-09, D-CK-19)
             "coalesce(c.request_at, c.created_at) AS created_at FROM ck_cards c "
             "WHERE role = 'sup' AND closed_at IS NULL AND removed_at IS NULL "
-            "AND ($1::text IS NULL OR lower(kassa) = lower($1)) ORDER BY created_at, id", kassa)
+            "AND (cardinality($1::text[]) = 0 OR lower(kassa) = ANY($1::text[])) ORDER BY created_at, id",
+            [k.lower() for k in kassas])
         lines = [T.Line(r["kassa"], r["deposit_id"], r["amount"], r["created_at"],
                         T.link(int(r["src_chat"]), r["src_msg"]) if r["src_chat"] is not None else None, r["code"],
                         r["mel_id"])
                  for r in rows]  # the link: the request in the group of the kassa (D-CK-14)
-        text, entities = T.board(lines, now, zone, cfg.board_title, kassa)
+        text, entities = T.board(lines, now, zone, cfg.board_title, kassas)
         # The time in the head and the ages change every minute: compare without them, so an unchanged list is
         # not edited (the text shown is that of its last change).
-        key = json.dumps([[r["chat_id"], r["deposit_id"], r["code"], r["card_msg_id"]] for r in rows])
+        cards = [[r["chat_id"], r["deposit_id"], r["code"], r["card_msg_id"]] for r in rows]
+        key = json.dumps([kassas, cards] if kassas else cards)
         if board["plain"] == key:
             return
         if board["task_id"] is None:

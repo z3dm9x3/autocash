@@ -41,6 +41,7 @@ COMMANDS = ("trace", "stuck", "retry", "cancel", "queue", "accounts", "coverage"
 TECH_ONLY = {"obx": "tech"}  # commands that work only in a group with this role (D-OBX-7)
 RAC_DENIED_ROLES = {"dop", "polygon", "ww"}  # /rac: any group but these; not in private chats (bots included)
 RAC_DELAY_S = 5.0  # time for the reply to go out before the process ends
+RESTARTED = "✅ Autocash перезапущен успешно"
 EMERGENCY = ("status", "accounts")  # served without PostgreSQL (NFT-18)
 _LINK = re.compile(r"(?:https?://)?t\.me/c/(\d+)/(\d+)")
 _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -92,7 +93,9 @@ class SystemCommands(Module):
             if rec.chat_id > 0 or rt.group_role(rec.chat_id) in RAC_DENIED_ROLES:
                 return  # not here: silently ignored
             ctx.reply("Перезапуск Autocash…", rule="command.rac", kind="command_reply")
-            self._spawn(self._restart(f"пользователь {rec.sender_id}, чат {rec.chat_id}"))
+            self._spawn(self._restart(f"пользователь {rec.sender_id}, чат {rec.chat_id}",
+                                      {"chat_id": rec.chat_id, "msg_id": rec.msg_id, "account_id": rec.account_id,
+                                       "trace_id": str(rec.trace_id)}))
             return
         if name in rt.config.commands.heavy:
             # A heavy report: confirm at once, deliver the result when it is ready (FT-12.6).
@@ -128,13 +131,34 @@ class SystemCommands(Module):
         """/rac from elsewhere (the site of the kassas through the module web_site): the same restart."""
         self._spawn(self._restart(who))
 
-    async def _restart(self, who: str) -> None:
+    async def restarted(self, reply: dict[str, Any]) -> None:
+        """The start after /rac: «перезапущен успешно» as an answer to the command, in its group (D-CORE-2). `reply` -
+        what `_restart` left for the runner; sent once the pipeline is ready."""
+        await self.app.ready.wait()
+        rt = self.app.store.current
+        chat_id, msg_id, trace_id = int(reply["chat_id"]), int(reply["msg_id"]), str(reply["trace_id"])
+        draft = OutboundDraft(
+            chat_id=chat_id, text=RESTARTED, rule="command.rac.done", kind="command_reply", reply_to=msg_id,
+            prefer_account=reply.get("account_id"), dedup_key=f"{trace_id}:system:rac:done")
+        ttl = rt.config.outbox.ttl_s.get("command_reply", 300.0)
+
+        async def write(conn: asyncpg.Connection) -> int | None:
+            return await insert_outbound(conn, draft, parent_trace_id=trace_id, module=self.name, ttl_s=ttl,
+                                         config_version=rt.version)
+
+        self.app.writer.submit(write, after=lambda task_id: self.app.outbox.enqueue([task_id]) if task_id else None)
+
+    def restarted_later(self, reply: dict[str, Any]) -> None:
+        self._spawn(self.restarted(reply))
+
+    async def _restart(self, who: str, reply: dict[str, Any] | None = None) -> None:
         await asyncio.sleep(RAC_DELAY_S)
         if self.app.request_restart is None:
             self.app.alerts.logs(logcard.card("Ядро", "Перезапуск не выполнен", logcard.FAIL)
                                  .row("команда", logcard.Code("/rac"))
                                  .row("причина", "процесс запущен не через cli.run"))
             return
+        self.app.restart_reply = reply
         self.app.request_restart(who)
 
     def _spawn(self, coro: Any) -> None:

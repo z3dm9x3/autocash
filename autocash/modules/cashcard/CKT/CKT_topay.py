@@ -1,9 +1,10 @@
-"""CKT (a submodule of Cashcard): 👍 / 👎 on the deposits of Top Pay by their result (D-CK-12).
+"""CKT (a submodule of Cashcard): 💯 / 👎 on the deposits of Top Pay by their result (D-CK-12).
 
 Top Pay writes no «✅ Успех» into its card: the deposit is approved by the separate message «✅ Депозит принят #N»
 and rejected by a cancel of the cashier after the receipt (knowledge/deposits.md §14). orders keeps that result in
-`orders_v_deposits.status` (success / rejected); its own queue reads it and puts the reaction on the [ДЕПОЗИТ]
-card with the receipt, through the Outbox, once per result. Cancels before the receipt and hanging deposits get none.
+`orders_v_deposits.status` (success / rejected); its own queue reads it and puts the reaction on the card
+[ДЕПОЗИТ ТРЕУГОЛЬНИК] (customer 2026-12-23, D-CK-22; before - the receipt card), through
+the Outbox, once per result. Cancels before the receipt and hanging deposits get none.
 
 The queue (D-CK-21, 2026-12-21): one pass at a time in a task of its own, started by the tick of Cashcard; it takes no
 lock of Cashcard, so the cards in sup / failcheck and the reactions never wait for it.
@@ -60,7 +61,7 @@ async def sweep(mod: CashcardModule) -> None:
         "SELECT d.deposit_id, d.status, r.chat_id, r.msg_id FROM orders_v_deposits d "
         "CROSS JOIN ck_topay_since s "
         "JOIN LATERAL (SELECT m.chat_id, m.msg_id FROM orders_v_deposit_messages m WHERE m.deposit_id = d.deposit_id "
-        "  AND m.kind = 'receipt' ORDER BY (m.chat_id = d.chat_id) DESC, m.msg_id DESC LIMIT 1) r ON true "
+        "  AND m.kind = 'request' ORDER BY (m.chat_id = d.chat_id) DESC, m.msg_id DESC LIMIT 1) r ON true "
         "LEFT JOIN ck_topay t ON t.deposit_id = d.deposit_id "
         f"WHERE d.updated_at >= (SELECT mark FROM ck_topay_since) - interval '{OVERLAP}' "
         "AND d.status = ANY($1::text[]) AND d.final_at >= s.since "

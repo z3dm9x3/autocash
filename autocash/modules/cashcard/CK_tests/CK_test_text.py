@@ -93,11 +93,27 @@ def test_board_lines_link_to_the_cards() -> None:
     assert entities[0]["url"] == "https://t.me/c/4456246394/513"
     assert T.board([], now, MSK)[0] == "Висящие тикеты (0)\nнет\nАктуально на 02.12 12:00"
     ww = T.Line("Favorit", None, 900, now, None, "Aa11", "1881400183")
-    text, _ = T.board([ww], now, MSK, kassa="Favorit")
+    text, _ = T.board([ww], now, MSK, kassas=["Favorit"])
     assert text.startswith("Висящие тикеты (1) на Favorit\n")
     assert text.endswith("1. 1881400183 · Заявка Aa11 · 900.00 — <1 мин\nИтого: 1 · 900.00 · выводов 1\n"
                          "Актуально на 02.12 12:00")
     assert T.total([T.Line("A", 1, 100, now, None), ww]) == "Итого: 2 · 1000.00 · депозитов 1 · выводов 1"
+
+
+def test_board_of_several_kassas_is_one_message() -> None:
+    now = datetime(2026, 12, 2, 12, 0, tzinfo=MSK)
+    lines = [T.Line("Blade", 2, 200, now, T.link(-1004456246394, 2), None, "22"),
+             T.Line("MONGI", 1, 100, now, T.link(-1004456246394, 1), None, "11")]
+    text, entities = T.board(lines, now, MSK, kassas=["Mongi", "Monetra", "Blade"])
+    assert text == ("Висящие тикеты (1) на Mongi\n1. 11 · Заявка 1 · 100.00 — <1 мин\n"
+                    "Итого: 1 · 100.00 · депозитов 1\n\n"
+                    "Висящие тикеты (0) на Monetra\nнет\n\n"
+                    "Висящие тикеты (1) на Blade\n1. 22 · Заявка 2 · 200.00 — <1 мин\n"
+                    "Итого: 1 · 200.00 · депозитов 1\n\nАктуально на 02.12 12:00")
+    assert [text[e["offset"]:e["offset"] + e["length"]][:5] for e in entities] == ["1. 11", "1. 22"]
+    many = [T.Line("Blade", n, 200, now, None, None, "22") for n in range(300)]
+    text, _ = T.board([*many, lines[1]], now, MSK, kassas=["Mongi", "Blade"])
+    assert T.units(text) <= T.LIMIT and "на Mongi\n1. 11" in text and "… ещё " in text and "Итого: 300" in text
 
 
 def test_report() -> None:

@@ -168,6 +168,8 @@ class App:
         self.ready = asyncio.Event()
         # Set by the runner (cli/run.py): /rac ends the process through it; the watchdog starts it again.
         self.request_restart: Any = None
+        # Where /rac was written: the runner keeps it for the next start, which answers there (D-CORE-2).
+        self.restart_reply: dict[str, Any] | None = None
         # A dead or hung buffer thread ends the process with this code (TZ-07); tests replace it.
         self.exit: Any = os._exit
         self._dying: asyncio.Task[None] | None = None

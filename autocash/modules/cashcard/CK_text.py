@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import statistics
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -176,17 +177,15 @@ def total(lines: list[Line]) -> str | None:
     return " · ".join(parts)
 
 
-def board(lines: list[Line], now: datetime, zone: ZoneInfo, title: str = "Висящие тикеты",
-          kassa: str | None = None) -> tuple[str, Entities]:
-    """«Висящие тикеты (N) на Favorit Cash» (the sup of a kassa) / «Висящие тикеты (N)», a line per open card (a link to
-    the request), «Итого: …», «Актуально на 09.12 14:05» (D-CK-15)."""
-    head = f"{title} ({len(lines)})" + (f" на {kassa}" if kassa else "")
-    parts = [head]
+def _block(lines: list[Line], now: datetime, title: str, kassa: str | None, shown: int, offset: int
+           ) -> tuple[list[str], Entities]:
+    """The head, the first `shown` cards and the total (of all the cards) of one kassa; `offset` - where it starts."""
+    parts = [f"{title} ({len(lines)})" + (f" на {kassa}" if kassa else "")]
     entities: Entities = []
-    offset = units(head) + 1
+    offset += units(parts[0]) + 1
     if not lines:
         parts.append("нет")
-    for n, ln in enumerate(lines, 1):
+    for n, ln in enumerate(lines[:shown], 1):
         who = (ln.mel_id or '—') if kassa else (ln.kassa or '—')
         text = (f"{n}. {who} · Заявка {ln.code or ln.deposit_id or '—'} · {money(ln.amount)} — "
                 f"{duration((now - ln.created_at).total_seconds())}")
@@ -194,11 +193,39 @@ def board(lines: list[Line], now: datetime, zone: ZoneInfo, title: str = "Вис
             entities.append({"_": TEXT_URL, "offset": offset, "length": units(text), "url": ln.link})
         parts.append(text)
         offset += units(text) + 1
+    if shown < len(lines):
+        parts.append(f"… ещё {len(lines) - shown}")
     end = total(lines)
     if end:
         parts.append(end)
-    parts.append(f"Актуально на {now.astimezone(zone):%d.%m %H:%M}")
-    return "\n".join(parts), entities
+    return parts, entities
+
+
+def board(lines: list[Line], now: datetime, zone: ZoneInfo, title: str = "Висящие тикеты",
+          kassas: Sequence[str] = ()) -> tuple[str, Entities]:
+    """«Висящие тикеты (N) на Favorit Cash» (the sup of a kassa) / «Висящие тикеты (N)», a line per open card (a link to
+    the request), «Итого: …», «Актуально на 09.12 14:05» (D-CK-15). Several kassas - a block of each, one under
+    another, in one message (D-CK-23). Over the limit of a message the longest block is cut: «… ещё N»."""
+    groups: list[tuple[str | None, list[Line]]] = [
+        (k, [ln for ln in lines if (ln.kassa or "").lower() == k.lower()]) for k in kassas] or [(None, lines)]
+    shown = [len(own) for _, own in groups]
+    while True:
+        parts: list[str] = []
+        entities: Entities = []
+        for (kassa, own), n in zip(groups, shown, strict=True):
+            if parts:
+                parts.append("")
+            offset = sum(units(p) + 1 for p in parts)
+            block, links = _block(own, now, title, kassa, n, offset)
+            parts += block
+            entities += links
+        if len(groups) > 1:
+            parts.append("")
+        parts.append(f"Актуально на {now.astimezone(zone):%d.%m %H:%M}")
+        text = "\n".join(parts)
+        if units(text) <= LIMIT or not any(shown):
+            return text, entities
+        shown[shown.index(max(shown))] -= 1
 
 
 def link(chat_id: int, msg_id: int | None) -> str | None:

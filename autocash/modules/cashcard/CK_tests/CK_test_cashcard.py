@@ -231,6 +231,42 @@ async def test_sup_of_a_kassa_gets_its_requests_and_the_common_sup_shows_all(
     assert await pool.fetchval("SELECT count(*) FROM ck_cards WHERE role = 'sup' AND kassa = 'Favorit Cash'") == 1
 
 
+async def test_one_sup_of_several_kassas(app_factory: AppFactory, fake: FakeTelegram,
+                                         config: dict[str, Any]) -> None:
+    """`/grole <ID> sup favorit cash mongi` (D-RM-34, D-CK-23): the requests of both kassas go into the group, its board
+    is one message with a block per kassa; a kassa of another sup is refused."""
+    fake.add_chat(SUP2, "supergroup", "Sup two", members=(ACCOUNT,)).admins.add(ACCOUNT)
+    app = await ck_app(app_factory, fake, config)
+    pool = app.db.pool
+    await pool.execute("INSERT INTO orders_kassas (chat_id, title, kassa, role) VALUES ($1, 'Favorit DOP', "
+                       "'Favorit Cash', 'dop'), ($2, 'Mongi DOP', 'MONGI', 'dop')", DOP, DOP2)
+    fake.post(SUP, DEV, f"/grole {str(SUP2)[4:]} sup favorit cash mongi")
+    await wait_for(lambda: any("кассы Favorit Cash, MONGI" in t for _, t in sent_by(fake, SUP)), timeout=30,
+                   what="the answer")
+    assert [r["kassa"] for r in await pool.fetch("SELECT kassa FROM rm_v_sup_kassas ORDER BY pos")] == [
+        "Favorit Cash", "MONGI"]
+    await wait_for(lambda: app.store.current.group_role(SUP2) == "sup", timeout=30, what="role sup")
+    fake.post(SUP, DEV, "/grole sup mongi")
+    await wait_for(lambda: any("у кассы MONGI уже есть sup" in t for _, t in sent_by(fake, SUP)), timeout=30,
+                   what="the refusal")
+
+    await eyes_card(app, fake, 51)
+    await eyes_card(app, fake, 52, chat=DOP2)
+    await wait_for(lambda: card_of(fake, SUP2, 51) is not None and card_of(fake, SUP2, 52) is not None,
+                   timeout=30, what="the cards")
+
+    def boards() -> list[int]:
+        return [m for _, c, t, m in fake.sent if c == SUP2 and t.startswith("Висящие тикеты")]
+
+    def text() -> str:
+        return current(fake, SUP2, boards()[0]) if boards() else ""
+
+    await wait_for(lambda: "Заявка 51" in text() and "Заявка 52" in text(), timeout=30, what="the board")
+    assert len(boards()) == 1
+    assert text().index("(1) на Favorit Cash") < text().index("Заявка 51") < text().index("(1) на MONGI") \
+        < text().index("Заявка 52")
+
+
 async def test_broken_heart_on_a_deposit_makes_one_failcheck_card(
         app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any]) -> None:
     """💔 on the triangle or the receipt card (anyone's): one failcheck card a deposit, the kassa by orders, the

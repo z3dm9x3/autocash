@@ -17,11 +17,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import signal
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 from autocash import platform
 from autocash.bot.BOT_module import BotModule
@@ -85,13 +87,31 @@ def client_from_session(data: SessionData) -> TelegramClient:
 
 
 RAC_MARK = platform.RAC_MARK
+RAC_REPLY = "rac_reply.json"  # the group of /rac: the next start answers there (D-CORE-2)
 
 
-def restart(stop: asyncio.Event, data: Path, who: str) -> None:
+def restart(stop: asyncio.Event, data: Path, app: App, who: str) -> None:
     """/rac: the platform layer restarts the process (TZ-11): Windows - the watchdog after the exit; Linux - the
     exit, systemd starts it again."""
     log.warning("/rac: restarting (%s)", who)
+    with contextlib.suppress(OSError):
+        if app.restart_reply is None:  # from the site: no group to answer in
+            (data / RAC_REPLY).unlink(missing_ok=True)
+        else:
+            (data / RAC_REPLY).write_text(json.dumps(app.restart_reply), encoding="utf-8")
     platform.restart(stop, who)
+
+
+def take_reply(data: Path) -> dict[str, Any] | None:
+    """The group of the last /rac, once: the file is removed."""
+    path = data / RAC_REPLY
+    try:
+        raw = path.read_text(encoding="utf-8")
+        path.unlink()
+        reply = json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    return reply if isinstance(reply, dict) else None
 
 
 async def run(config: Path, data: Path) -> int:
@@ -118,7 +138,7 @@ async def run(config: Path, data: Path) -> int:
         with contextlib.suppress(NotImplementedError):  # Windows has no loop signal handlers
             loop.add_signal_handler(sig, stop.set)
 
-    app.request_restart = partial(restart, stop, data)
+    app.request_restart = partial(restart, stop, data, app)
     await app.start()
     restarted = data / RAC_MARK
     if restarted.exists():
@@ -128,6 +148,9 @@ async def run(config: Path, data: Path) -> int:
             app.alerts.logs(logcard.card("Ядро", "Autocash перезапущен", logcard.RESTART)
                             .row("команда", logcard.Code("/rac")).row("автор", who)
                             .row("аккаунты", ", ".join(a.name for a in app.pool.live()) or "—"))
+    reply = take_reply(data)
+    if reply is not None:
+        app.commands.restarted_later(reply)
     log.info("intake is running, accounts in the pool: %d", len(app.pool.live()))
     try:
         await stop.wait()

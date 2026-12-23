@@ -208,10 +208,12 @@ async def _order_kassa(mod: CashcardModule, kind: str, key: str) -> str | None:
     return (row["kassa"] if mod.cfg().kassa_from_orders else None) or await kassa_of(pool, row["method"])
 
 
-async def sup_kassas(mod: CashcardModule) -> dict[int, str]:
-    """The groups sup of one kassa (`/grole <ID> sup <КАССА>`, D-RM-29): marked chat id -> the kassa."""
-    rows = await mod.svc.db.pool.fetch("SELECT group_tg_id, sup_kassa FROM rm_v_groups WHERE sup_kassa IS NOT NULL")
-    bound = {int(r["group_tg_id"]): str(r["sup_kassa"]) for r in rows}
+async def sup_kassas(mod: CashcardModule) -> dict[int, list[str]]:
+    """The groups sup of kassas (`/grole <ID> sup <КАССА> …`, D-RM-29, D-RM-34): marked chat id -> its kassas."""
+    rows = await mod.svc.db.pool.fetch("SELECT group_tg_id, kassa FROM rm_v_sup_kassas ORDER BY group_tg_id, pos")
+    bound: dict[int, list[str]] = {}
+    for r in rows:
+        bound.setdefault(int(r["group_tg_id"]), []).append(str(r["kassa"]))
     return {c: bound[bare_group_id(c)] for c in mod._groups(SUP) if bare_group_id(c) in bound}
 
 
@@ -220,7 +222,7 @@ async def _sup_group(mod: CashcardModule, kassa: str | None) -> int | None:
     groups = mod._groups(SUP)
     kassas = await sup_kassas(mod)
     if kassa:
-        own = [c for c, k in kassas.items() if k.lower() == kassa.lower()]
+        own = [c for c, names in kassas.items() if kassa.lower() in (k.lower() for k in names)]
         if own:
             return own[0]
     common = [c for c in groups if c not in kassas]

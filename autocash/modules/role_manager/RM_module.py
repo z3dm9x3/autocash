@@ -69,7 +69,7 @@ BOT = "bot"  # a mark: the user is a bot (a kassa bot that Telegram does not cal
 USAGE = ("Использование:\n"
          "/grole <ID группы> <роль> — роль группы; /grole <ID группы> — показать\n"
          "/grole <роль> | /grole — то же для группы, где введена команда\n"
-         "/grole <ID группы> sup <КАССА> — sup одной кассы: её заявки идут в эту группу\n"
+         "/grole <ID группы> sup <КАССА> [<КАССА> …] — sup одной или нескольких касс: их заявки идут в эту группу\n"
          "/grole <ID группы> manager [имя] — группа задач менеджера (без имени — общая: всё без менеджера)\n"
          "/urole <TGID> <роль> — роль пользователя; /urole <TGID> — показать\n"
          "/urole <TGID> manager <имя> — именной менеджер (имя — код или имя из таблицы: danil, Данил)\n"
@@ -95,6 +95,10 @@ class RMConfig(BaseModel):
     managers: dict[str, list[str]] = {}
 
 
+def kassas_text(kassas: list[str]) -> str:
+    return f"{'касса' if len(kassas) == 1 else 'кассы'} {', '.join(kassas)}"
+
+
 class RoleManagerModule(Module):
     name: ClassVar[str] = "role_manager"
     subscriptions: ClassVar[list[str]] = ["command.grole", "command.urole", "command.rm"]
@@ -110,7 +114,7 @@ class RoleManagerModule(Module):
         # user who is already there is not changed. Production uses RM_cli or /urole.
         self._seed = dict(users or {})
         self._active: active.ActiveCheck | None = None
-        self._kassas: dict[int, str] = {}  # a group sup -> its kassa (D-RM-29)
+        self._kassas: dict[int, list[str]] = {}  # a group sup -> its kassas (D-RM-29, D-RM-34)
         self._managers: dict[int, str] = {}  # a task group of a manager -> his name (D-RM-31)
 
     @property
@@ -211,8 +215,9 @@ class RoleManagerModule(Module):
         roles, permissions, users, groups = await store.load(self.svc.db.pool)
         directory = self.rt().directory
         directory.replace(roles, permissions, users, groups)
-        self._kassas = {int(r["group_tg_id"]): str(r["sup_kassa"]) for r in await self.svc.db.pool.fetch(
-            "SELECT group_tg_id, sup_kassa FROM rm_groups WHERE sup_kassa IS NOT NULL")}
+        self._kassas = {}
+        for r in await self.svc.db.pool.fetch("SELECT group_tg_id, kassa FROM rm_sup_kassas ORDER BY group_tg_id, pos"):
+            self._kassas.setdefault(int(r["group_tg_id"]), []).append(str(r["kassa"]))
         self._managers = {int(r["group_tg_id"]): str(r["manager_name"]) for r in await self.svc.db.pool.fetch(
             "SELECT group_tg_id, manager_name FROM rm_groups WHERE manager_name IS NOT NULL")}
         directory.bots = {int(r["tg_id"]) for r in await self.svc.db.pool.fetch(
@@ -546,8 +551,8 @@ class RoleManagerModule(Module):
             return f"Группа {group}: роль {role} уже установлена."
         before_text = self._group_text(group)
         await store.set_group_role(self.svc.db.pool, group, role, author)
-        await self.svc.db.pool.execute("UPDATE rm_groups SET sup_kassa = NULL, manager_name = NULL "
-                                       "WHERE group_tg_id = $1", group)
+        await self.svc.db.pool.execute("UPDATE rm_groups SET manager_name = NULL WHERE group_tg_id = $1", group)
+        await self.svc.db.pool.execute("DELETE FROM rm_sup_kassas WHERE group_tg_id = $1", group)
         self._kassas.pop(group, None)
         self._managers.pop(group, None)
         directory.set_group(group, role)
@@ -560,39 +565,67 @@ class RoleManagerModule(Module):
     def _group_text(self, group: int) -> str:
         role = self.rt().directory.group_role(group)
         if role == SUP and group in self._kassas:
-            return f"роль sup (касса {self._kassas[group]})"
+            return f"роль sup ({kassas_text(self._kassas[group])})"
         if role == MGR:
             name = self._managers.get(group)
             return f"роль manager ({name})" if name else "роль manager (общая)"
         return f"роль {role}" if role is not None else "роль other (по умолчанию)"
 
-    async def _sup_kassa(self, group_arg: str, name: str, author: int) -> str:
-        """`/grole <ID> sup <КАССА>`: the group sup of one kassa (D-RM-29) - the role sup and the mark of the kassa."""
+    async def _find_kassas(self, names: str) -> list[str]:
+        """The kassas of `sup mongi monetra blade`: a name may have spaces, so the longest run of words that is a kassa
+        is taken first; a comma always ends a name. ValueError - a name that is not a kassa."""
+        found: list[str] = []
+        for part in names.split(","):
+            words = part.split()
+            while words:
+                for n in range(len(words), 0, -1):
+                    try:
+                        kassa, _ = await orders_contract.find_kassa(self.svc.db.pool, " ".join(words[:n]))
+                    except ValueError:
+                        if n == 1:
+                            raise
+                        continue
+                    if kassa not in found:
+                        found.append(kassa)
+                    words = words[n:]
+                    break
+        if not found:
+            raise ValueError("Имя кассы пустое.")
+        return found
+
+    async def _sup_kassa(self, group_arg: str, names: str, author: int) -> str:
+        """`/grole <ID> sup <КАССА> [<КАССА> …]`: the group sup of the kassas (D-RM-29, D-RM-34) - the role sup and the
+        list of its kassas; the command gives the whole list, the former one is replaced."""
         pool = self.svc.db.pool
         try:
             group = resolve(group_arg, await self._known())
         except RMIdError as exc:
             return f"Не выполнено: {exc}"
         try:
-            kassa, _ = await orders_contract.find_kassa(pool, name)
+            kassas = await self._find_kassas(names)
         except ValueError as exc:
             return f"Не выполнено: {exc}"
-        other = await pool.fetchval("SELECT group_tg_id FROM rm_groups WHERE lower(sup_kassa) = lower($1) "
-                                    "AND group_tg_id <> $2", kassa, group)
-        if other is not None:
-            return f"Не выполнено: у кассы {kassa} уже есть sup — группа {other}."
-        if self._kassas.get(group) == kassa:
-            return f"Группа {group}: роль sup, касса {kassa} уже установлены."
+        taken = await pool.fetch("SELECT kassa, group_tg_id FROM rm_sup_kassas WHERE lower(kassa) = ANY($1::text[]) "
+                                 "AND group_tg_id <> $2 ORDER BY pos", [k.lower() for k in kassas], group)
+        if taken:
+            return "Не выполнено: " + "; ".join(
+                f"у кассы {r['kassa']} уже есть sup — группа {r['group_tg_id']}" for r in taken) + "."
+        after = kassas_text(kassas)
+        if self._kassas.get(group) == kassas:
+            return f"Группа {group}: роль sup, {after} уже установлены."
         before_text = self._group_text(group)
         if self.rt().directory.group_role(group) != SUP:
             await store.set_group_role(pool, group, SUP, author)
             self.rt().directory.set_group(group, SUP)
-        await pool.execute("UPDATE rm_groups SET sup_kassa = $2 WHERE group_tg_id = $1", group, kassa)
-        self._kassas[group] = kassa
+        async with pool.acquire() as conn, conn.transaction():
+            await conn.execute("DELETE FROM rm_sup_kassas WHERE group_tg_id = $1", group)
+            await conn.executemany("INSERT INTO rm_sup_kassas (group_tg_id, kassa, pos) VALUES ($1, $2, $3)",
+                                   [(group, k, n) for n, k in enumerate(kassas, 1)])
+        self._kassas[group] = kassas
         self.svc.notify(logcard.card("RM", "Роль группы изменена", logcard.SUCCESS)
-                        .row("группа", logcard.Code(group)).row("роль", f"{before_text} → sup (касса {kassa})")
+                        .row("группа", logcard.Code(group)).row("роль", f"{before_text} → sup ({after})")
                         .row("автор", logcard.User(author or 0)))
-        return f"Группа {group}: роль sup, касса {kassa} (было: {before_text})."
+        return f"Группа {group}: роль sup, {after} (было: {before_text})."
 
     async def _manager_group(self, group_arg: str, name: str, author: int) -> str:
         """`/grole <ID> manager [Имя]` (D-RM-31): the group role mgr and the mark of the manager (none - the common
@@ -617,8 +650,8 @@ class RoleManagerModule(Module):
         if self.rt().directory.group_role(group) != MGR:
             await store.set_group_role(pool, group, MGR, author)
             self.rt().directory.set_group(group, MGR)
-        await pool.execute("UPDATE rm_groups SET manager_name = $2, sup_kassa = NULL WHERE group_tg_id = $1",
-                           group, name or None)
+        await pool.execute("UPDATE rm_groups SET manager_name = $2 WHERE group_tg_id = $1", group, name or None)
+        await pool.execute("DELETE FROM rm_sup_kassas WHERE group_tg_id = $1", group)
         self._kassas.pop(group, None)
         if name:
             self._managers[group] = name
