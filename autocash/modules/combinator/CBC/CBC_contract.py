@@ -21,6 +21,8 @@ cbcdb from the dialog of the bot (`_cards`), «N отмена» in the bot asks 
     create(pool, ...)                        the run (and the picture); its number and first moment
     cancel(pool, run_id, author)             «N отмена»: CBC takes the run off at its next tick
     content_runs(pool)                       the mailings of Content not finished: the list of the bot
+    is_v4(svc) / rule / mailings             Content 4.0 (D-CBC-18): is it on; the regularity (CBC_rule); the named
+                                             mailings and their commands (CBC_mailings)
 """
 
 from __future__ import annotations
@@ -35,12 +37,15 @@ from typing import Any
 
 import asyncpg
 
+from autocash.modules.combinator.CBC import CBC_mailings as mailings
 from autocash.modules.combinator.CBC import CBC_publish as P
+from autocash.modules.combinator.CBC import CBC_rule as rule  # noqa: F401 - a part of the contract
 from autocash.modules.combinator.CBC import CBC_sources as S
 from autocash.modules.combinator.CBC.CBC_text import (
     DAILY,
     NULLINK,
     ONCE,
+    RULE,
     TEXT_URL,
     URL,
     WEEKLY,
@@ -55,7 +60,7 @@ from autocash.modules.combinator.CBC.CBC_text import (
 
 HOW = "content"
 BUTTON = "Участвовать"  # the word that is the link: a button of a channel, a word of the text to the bot
-KINDS = (ONCE, DAILY, WEEKLY)
+KINDS = (ONCE, DAILY, WEEKLY, RULE)
 _WORD = re.compile(BUTTON, re.IGNORECASE)
 Entities = list[dict[str, Any]]
 
@@ -87,13 +92,14 @@ class Composed:
 
 @dataclass(frozen=True, slots=True)
 class Schedule:
-    kind: str  # once | daily | weekly
+    kind: str  # once | daily | weekly | rule
     clock: tuple[str, ...]  # hh:mm
     on: date | None = None  # once
     day: int | None = None  # weekly: 0 (mon) .. 6
+    rule: dict[str, Any] | None = None  # rule: made by CBC_rule.build
 
     def when(self) -> When:
-        return When(self.kind, day=self.day, on=self.on)
+        return When(self.kind, day=self.day, on=self.on, rule=self.rule)
 
     def describe(self) -> str:
         return describe(self.when(), self.clock, None)
@@ -108,6 +114,11 @@ class Created:
 
 def _target(row: Any) -> Target:
     return Target(row["code"], row["title"], row["kind"], row["chat_ref"], row["link"], row["status"] == "ok")
+
+
+def is_v4(svc: Any) -> bool:
+    """The flow 4.0 of Content is on (/cbc 4.0)."""
+    return svc is not None and bool(svc.switches.is_on(mailings.SWITCH))
 
 
 async def channel_ready(pool: Any, svc: Any, code: str) -> tuple[bool, str] | None:
@@ -129,7 +140,7 @@ def db_group(svc: Any) -> int | None:
 
 
 async def add_forwarded_text(pool: Any, *, author: int, plain: str, entities: Entities, chat: int, msg: int,
-                             card: tuple[int, int]) -> int | None:
+                             card: tuple[int, int], title: str | None = None) -> int | None:
     """Content 3.0: a text forwarded to cbcdb as it was written (custom emoji too) is a text of CBC whose card is
     that very message (CBC makes no card of its own); None - no text."""
     if not plain.strip():
@@ -138,8 +149,9 @@ async def add_forwarded_text(pool: Any, *, author: int, plain: str, entities: En
         try:
             return int(await pool.fetchval(
                 "INSERT INTO cbc.texts (id, plain, entities, links, words, chat_id, src_msg, author, how, card_chat, "
-                f"card_msg) SELECT {_free('cbc.texts')}, $1, $2::jsonb, 0, 0, $3, $4, $5, $6, $7, $8 RETURNING id",
-                plain, json.dumps(entities, ensure_ascii=False), chat, msg, author, HOW, card[0], card[1]))
+                f"card_msg, title) SELECT {_free('cbc.texts')}, $1, $2::jsonb, 0, 0, $3, $4, $5, $6, $7, $8, $9 "
+                "RETURNING id",
+                plain, json.dumps(entities, ensure_ascii=False), chat, msg, author, HOW, card[0], card[1], title))
         except asyncpg.UniqueViolationError:
             if attempt == 4:
                 raise
@@ -186,14 +198,15 @@ def compose(tgt: Target, plain: str, entities: Entities, link: str | None) -> Co
 @dataclass(frozen=True, slots=True)
 class Item:
     id: int  # the number of the picture / the text; for a link - the run that has it
-    label: str  # the first line of a text, the media type of a picture, the link
+    label: str  # the name or the first line of a text, the media type of a picture, the link
+    title: str | None = None  # the name of a picture (Content 4.0)
 
 
 async def pics(pool: Any, n: int) -> list[Item]:
     """The pictures with a card in cbcdb (a send takes them from there), the newest first."""
-    rows = await pool.fetch("SELECT id, media_type FROM cbc.pics WHERE card_msg IS NOT NULL ORDER BY id DESC "
+    rows = await pool.fetch("SELECT id, media_type, title FROM cbc.pics WHERE card_msg IS NOT NULL ORDER BY id DESC "
                             "LIMIT $1", n)
-    return [Item(int(r["id"]), r["media_type"] or "") for r in rows]
+    return [Item(int(r["id"]), r["media_type"] or "", r["title"]) for r in rows]
 
 
 async def pic_card(pool: Any, pic_id: int) -> tuple[int, int] | None:
@@ -204,7 +217,7 @@ async def pic_card(pool: Any, pic_id: int) -> tuple[int, int] | None:
 
 
 async def texts(pool: Any, n: int) -> list[Item]:
-    rows = await pool.fetch("SELECT id, plain FROM cbc.texts ORDER BY id DESC LIMIT $1", n)
+    rows = await pool.fetch("SELECT id, coalesce(title, plain) AS plain FROM cbc.texts ORDER BY id DESC LIMIT $1", n)
     return [Item(int(r["id"]), first_line(r["plain"] or "")) for r in rows]
 
 
@@ -229,7 +242,8 @@ async def link(pool: Any, link_id: int) -> str | None:
 
 
 # ---- «Добавить источник» -------------------------------------------------------------------------------------------
-async def add_text(pool: Any, *, author: int, plain: str, entities: Entities, chat: int, msg: int) -> int | None:
+async def add_text(pool: Any, *, author: int, plain: str, entities: Entities, chat: int, msg: int,
+                   title: str | None = None) -> int | None:
     """A text of CB Content as /cbc addtext keeps it (the links are `nullink`, &a part& a link, УЧАСТВОВАТЬ a link
     when there is none); None - there is no text. Its card in cbcdb is made by CBC."""
     prepared = prepare_text(plain, entities)
@@ -239,9 +253,10 @@ async def add_text(pool: Any, *, author: int, plain: str, entities: Entities, ch
     for attempt in range(5):
         try:
             return int(await pool.fetchval(
-                "INSERT INTO cbc.texts (id, plain, entities, links, words, chat_id, src_msg, author, how) "
-                f"SELECT {_free('cbc.texts')}, $1, $2::jsonb, $3, $4, $5, $6, $7, $8 RETURNING id",
-                new_plain, json.dumps(new_entities, ensure_ascii=False), links_count, words, chat, msg, author, HOW))
+                "INSERT INTO cbc.texts (id, plain, entities, links, words, chat_id, src_msg, author, how, title) "
+                f"SELECT {_free('cbc.texts')}, $1, $2::jsonb, $3, $4, $5, $6, $7, $8, $9 RETURNING id",
+                new_plain, json.dumps(new_entities, ensure_ascii=False), links_count, words, chat, msg, author, HOW,
+                title))
         except asyncpg.UniqueViolationError:
             if attempt == 4:
                 raise
@@ -310,7 +325,7 @@ _FREE_PIC = ("coalesce((SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM cbc.pics WHERE 
 
 async def create(pool: Any, *, author: int, bot_id: int, tgt: Target, composed: Composed, schedule: Schedule,
                  pic: tuple[int, int, str] | None, now: datetime, tz: str = "Europe/Moscow",
-                 pic_id: int | None = None) -> Created:
+                 pic_id: int | None = None, name: str | None = None, pic_title: str | None = None) -> Created:
     """The run of a mailing, made confirmed; `pic` - (the dialog, the message, its media type) in the dialog of the
     bot `bot_id`, or `pic_id` - a picture of CBC. The first moment is the nearest of the schedule (the current
     minute counts)."""
@@ -323,17 +338,18 @@ async def create(pool: Any, *, author: int, bot_id: int, tgt: Target, composed: 
                 own = None
                 if pic is not None:
                     own = await conn.fetchval(
-                        "INSERT INTO cbc.pics (id, media_type, chat_id, src_msg, author, how, src_account) "
-                        f"SELECT {_FREE_PIC}, $1, $2, $3, $4, $5, $6 RETURNING id",
-                        pic[2] or "photo", pic[0], pic[1], author, HOW, bot_id)
+                        "INSERT INTO cbc.pics (id, media_type, chat_id, src_msg, author, how, src_account, title) "
+                        f"SELECT {_FREE_PIC}, $1, $2, $3, $4, $5, $6, $7 RETURNING id",
+                        pic[2] or "photo", pic[0], pic[1], author, HOW, bot_id, pic_title)
                 run_id = await conn.fetchval(
                     "INSERT INTO cbc.runs (trace_id, kind, chat_id, cmd_msg_id, cmd_account_id, author, command, "
                     "state, how, sched, sday, son, clock, run_at, plain, entities, pic_id, ctarget, button_url, "
-                    "link, confirmed_by) VALUES ($1::uuid, 'post', $2, 0, $3, $2, '', 'queued', $4, $5, $6, $7, $8, "
-                    "$9, $10, $11::jsonb, $12, $13, $14, $15, $2) RETURNING id",
+                    "link, confirmed_by, name, rule) VALUES ($1::uuid, 'post', $2, 0, $3, $2, '', 'queued', $4, $5, "
+                    "$6, $7, $8, $9, $10, $11::jsonb, $12, $13, $14, $15, $2, $16, $17::jsonb) RETURNING id",
                     str(uuid.uuid4()), author, bot_id, HOW, schedule.kind, schedule.day, schedule.on,
                     list(schedule.clock), moment.at, composed.plain, json.dumps(composed.entities, ensure_ascii=False),
-                    own if own is not None else pic_id, tgt.code, composed.button_url, composed.link)
+                    own if own is not None else pic_id, tgt.code, composed.button_url, composed.link,
+                    name, json.dumps(schedule.rule) if schedule.rule is not None else None)
                 if own is not None:
                     await conn.execute("UPDATE cbc.pics SET run_id = $2 WHERE id = $1", own, run_id)
                 if composed.link:  # the link of a mailing is a link of CB Content
@@ -367,17 +383,23 @@ class ContentRun:
     picture: bool
     first_line: str
     author: int
+    name: str | None = None  # a mailing of Content 4.0
+    paused: bool = False  # /cbc_stop
+    regular: bool = True  # False: once
 
 
 async def content_runs(pool: Any) -> list[ContentRun]:
     rows = await pool.fetch(
         "SELECT r.id, r.sched, r.sday, r.son, r.clock, r.run_at, r.pic_id, r.plain, r.author, "
+        "r.name, r.rule, r.state, r.mail_req, "
         "coalesce(t.title, r.ctarget, 'бот кассы (/cbc)') AS title FROM cbc.runs r "
         "LEFT JOIN cbc.content_targets t ON t.code = r.ctarget "
-        "WHERE (r.how = $1 OR r.kind = 'post') AND r.state = 'queued' AND r.cancel_req IS NULL ORDER BY r.id", HOW)
+        "WHERE (r.how = $1 OR r.kind = 'post') AND r.state IN ('queued', 'paused') AND r.cancel_req IS NULL "
+        "ORDER BY r.id", HOW)
     out = []
     for r in rows:
-        when = When(r["sched"] or ONCE, day=r["sday"], on=r["son"])
+        when = When(r["sched"] or ONCE, day=r["sday"], on=r["son"], rule=json.loads(r["rule"]) if r["rule"] else None)
         out.append(ContentRun(int(r["id"]), r["title"] or "?", describe(when, tuple(r["clock"] or ()), None),
-                              r["run_at"], r["pic_id"] is not None, first_line(r["plain"] or ""), int(r["author"])))
+                              r["run_at"], r["pic_id"] is not None, first_line(r["plain"] or ""), int(r["author"]),
+                              r["name"], mailings.is_paused(r), when.kind != ONCE))
     return out

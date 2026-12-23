@@ -20,6 +20,8 @@ from datetime import date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from autocash.modules.combinator.CBC import CBC_rule
+
 NULLINK = "nullink"
 TEXT_URL = "MessageEntityTextUrl"  # a word that is a link: the address is in `url`
 URL = "MessageEntityUrl"  # a link written as is: the address is the text itself
@@ -43,12 +45,14 @@ LIST = "list"  # the queue of sending
 DEL = "del"  # /cbc del N: a run out of the queue
 POST = "post"
 WATCH = "watch"  # /cbc w <channel> <text> [pic] [day] <time> trg="word": a post with the word -> a send (D-CBC-14)
+FLOW = "flow"  # /cbc 3.0 | 4.0: the flow of Content in the bot (D-CBC-18)
 # What works in the base group cbcdb (D-CBC-12): texts and pictures, no sends, no times.
 DB_KINDS = frozenset({HELP, INFO, ADDTEXT, ADDPIC, TEXT_LIST, TEXT, PIC_LIST, DELTEXT, DELPIC})
 YES, NO = "да", "нет"
 DISPLAY_NULLINK = "http://nullink"  # a link nullink as Telegram takes it in a card or /cbc text N
 # Schedules of a post.
 ONCE, WEEKLY, MONTHLY, DAILY = "once", "weekly", "monthly", "daily"
+RULE = "rule"  # the regularity of a mailing of Content 4.0 (CBC_rule, D-CBC-18)
 
 _HEAD = re.compile(r"^\s*/cbc(?:@\w+)?(?:\s+|$)", re.IGNORECASE)
 _NUMBERED = re.compile(r"^(text|deltext|delpic|del)\s+#?(\d+)$")
@@ -86,6 +90,9 @@ HELP_TEXT = """CBC команды:
 /cbc w канал N [picN] [день] время trg="слово"
 /cbc list
 /cbc del N
+/cbc 3.0 · /cbc 4.0
+/cbc_start · /cbc_stop · /cbc_del имя или номер
+/cbc_time_help
 
 дата: 15.07 · 5.07.27 · mon…sun · 5.хх · everyday
 время: hh:mm · stN · w: now · 30m · 2h"""
@@ -106,6 +113,7 @@ class When:
     day: int | None = None
     on: date | None = None  # once: the date (with the year when given, else the current year)
     year_given: bool = True
+    rule: dict[str, Any] | None = None  # RULE: the regularity (CBC_rule)
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +174,8 @@ def parse(text: str, now: datetime, tz: str) -> Order:
         if " " in topic:
             raise CommandError(USAGE)
         return Order(INFO, topic=topic or None)
+    if word in ("3.0", "4.0", "4.0 on", "4.0 off"):  # on / off - as the card of the switch in logs names it
+        return Order(FLOW, topic="3.0" if word in ("3.0", "4.0 off") else "4.0")
     if word in (ADDTEXT, ADDPIC, TEXT_LIST, PIC_LIST, TIME_LIST, LIST):
         return Order(word)
     numbered = _NUMBERED.match(word)
@@ -326,6 +336,9 @@ def _matches(when: When, d: date) -> tuple[bool, bool]:
 
 def next_moment(when: When, clocks: tuple[str, ...], after: datetime, tz: str) -> Moment | None:
     """The first moment of the schedule later than `after` (UTC); None: there is none (a past once)."""
+    if when.kind == RULE:
+        at_rule = CBC_rule.next_moment(when.rule or {}, clocks, after, tz)
+        return Moment(at_rule) if at_rule is not None else None
     zone = ZoneInfo(tz)
     start = after.astimezone(zone).date()
     times = sorted(time(int(c[:2]), int(c[3:])) for c in clocks)
@@ -365,6 +378,8 @@ def first_moment(when: When, clocks: tuple[str, ...], now: datetime, tz: str) ->
 
 def describe(when: When, clocks: tuple[str, ...] | None, std: int | None) -> str:
     """The schedule in a report: `26.11 15:00`, `каждый пн 15:00`, `каждое 28 число st1 (10:00, 15:00)`."""
+    if when.kind == RULE:
+        return CBC_rule.describe(when.rule or {}, tuple(clocks or ()))
     times = ", ".join(clocks or ())
     clock = f"st{std} ({times})" if std is not None else times
     if when.kind == ONCE:

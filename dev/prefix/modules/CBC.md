@@ -7,9 +7,10 @@
 **Жизнь отправки:** ask (без картинки?) → wait (пост) → confirm → queued → done/failed/cancelled.
 **Конкурсы** (D-CBC-17): пост рукеш 5 → через 2 мин в рукеш 4 → боту `/mailing`.
 **Content из бота** (D-BOT-10/12): «⭐ Content» бота работает через `CBC_contract.py`; адреса — `cbc.content_targets`.
+**Content 4.0** (D-CBC-18): `/cbc 4.0|3.0` (переключатель `cbc4`, выключен); именованные рассылки — `runs.name`, `rule` (`CBC_rule.py`), `/cbc_start|stop|del|time_help` (`CBC_mailings.py`), утренний список 9:00 (`CBC_digest.py`).
 
 **Данные:** схема `cbc`: `texts`, `texts_deleted`, `pics`, `pics_deleted`, `posts`, `inbox`, `runs`, `sends`, `times`, `told`, `contests`, `contest_posts`, `contest_skips`, `links`.
 **Контракт:** `CBC_contract.py` (в папке подмодуля): `targets`, `target`, `compose`, `create`, `cancel`, `content_runs`, `pics`, `texts`, `links`, `add_*`, `address_of`, `channel_ready` и др.; чужое — `rm_v_users`.
 
-**Решения:** D-CBC-1…17, D-BOT-10/12.
+**Решения:** D-CBC-1…18, D-BOT-10/12/16.
 **Подводные камни:** картинка шлётся по свежему file reference карточки в cbcdb (D-CBC-5) — карточки не удалять; правки постов не видны; все `nullink` — одна ссылка; `CBC_readme.md` 48 КБ — читать по разделу.

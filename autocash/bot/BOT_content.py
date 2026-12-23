@@ -165,7 +165,9 @@ async def raw_text(pool: Any, chat_id: int, msg_id: int, text: str) -> tuple[str
 
 
 # ---- the list ----------------------------------------------------------------------------------------------------
-async def board_text(pool: Any, cfg: BotConfig) -> str:
+async def board_text(pool: Any, cfg: BotConfig, v4: bool = False) -> str:
+    if v4:
+        return _board4(await C.content_runs(pool), cfg)
     t, zone = cfg.content.texts, ZoneInfo(cfg.content.timezone)
     runs = await C.content_runs(pool)
     lines = [f"{t.board_title} ({len(runs)})"]
@@ -173,7 +175,8 @@ async def board_text(pool: Any, cfg: BotConfig) -> str:
         lines.append(t.board_empty)
     for r in runs:
         line = (f"№{r.run_id} · {r.target} · {r.schedule} · ⏭ {r.run_at.astimezone(zone):%d.%m %H:%M}"
-                + (" · 🖼" if r.picture else "") + (f" · «{r.first_line}»" if r.first_line else ""))
+                + (" · ⏸" if r.paused else "") + (" · 🖼" if r.picture else "")
+                + (f" · «{r.first_line}»" if r.first_line else ""))
         if sum(len(x) + 1 for x in lines) + len(line) > LIMIT:
             lines.append("…")
             break
@@ -181,6 +184,21 @@ async def board_text(pool: Any, cfg: BotConfig) -> str:
     if runs:
         lines.append(t.board_hint)
     return "\n".join(lines)
+
+
+def _board4(runs: list[C.ContentRun], cfg: BotConfig) -> str:
+    """Content 4.0: the number and the name; a mailing without a name (3.0, «Один раз») - where, when and its text."""
+    t, zone = cfg.content.texts, ZoneInfo(cfg.content.timezone)
+    lines = [f"{t.board4_title} ({len(runs)})"]
+    for r in runs:
+        when = r.schedule if r.regular else f"{r.run_at.astimezone(zone):%d.%m %H:%M}"
+        name = r.name or f"{r.target} · {when}" + (f" · «{r.first_line}»" if r.first_line else "")
+        line = f"№{r.run_id} · {name}" + (" ⏸" if r.paused else "")
+        if sum(len(x) + 1 for x in lines) + len(line) > LIMIT - len(t.board4_hint):
+            lines.append("…")
+            break
+        lines.append(line)
+    return "\n".join([*lines, t.board4_hint if runs else t.board_empty])
 
 
 async def watch(pool: Any, chat_id: int) -> None:
@@ -208,7 +226,7 @@ async def tick(svc: Any, cfg: BotConfig, outbox: Any, bot_id: int | None) -> Non
     boards = await pool.fetch("SELECT * FROM bot_content_boards ORDER BY chat_id")
     if not boards:
         return
-    text = await board_text(pool, cfg)
+    text = await board_text(pool, cfg, C.is_v4(svc))
     for b in map(dict, boards):
         chat = int(b["chat_id"])
         if b["task_id"] is not None:

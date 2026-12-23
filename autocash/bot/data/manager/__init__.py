@@ -22,6 +22,8 @@ check of the role; the typed text is forwarded to cbcdb by the user account of t
 forward keeps custom emoji), and is a text of CBC with that card. A channel chosen - the rights of the pool there are
 checked (a bot publishes, a user account edits): none - a warning, the dialog goes on.
 
+Content 4.0 (D-BOT-16): «Создать рассылку» → «Рассылка» | «Один раз» - `BOT_mailing.py`.
+
 «N отмена» - the mailing N is taken off. The list is pinned (BOT_content.tick). Data of the buttons: `ct:…`.
 """
 
@@ -35,6 +37,7 @@ from zoneinfo import ZoneInfo
 from autocash.bot import BOT_board as board
 from autocash.bot import BOT_content as content
 from autocash.bot import BOT_informator as informator
+from autocash.bot import BOT_mailing as mailing
 from autocash.bot import BOT_users as users
 from autocash.bot.BOT_router import BotMessage, is_start
 from autocash.core.outbox.OBX_tasks import OutboundDraft
@@ -71,6 +74,9 @@ async def handle(msg: BotMessage) -> None:
         await press(msg, msg.data)
         return
     text = msg.text.strip()
+    if C.mailings.split(text) is not None:  # /cbc_time_help, /cbc_start, … (D-CBC-18): the draft stays as it is
+        await msg.send(await C.mailings.command(msg.pool, text, msg.user.tg_id), rule="bot.content.command")
+        return
     m = content.CANCEL.match(text)
     if m is not None:
         await content.watch(msg.pool, msg.user.tg_id)
@@ -121,7 +127,7 @@ async def content_menu(msg: BotMessage, fresh: bool = False) -> None:
 
 async def show_list(msg: BotMessage) -> None:
     await content.watch(msg.pool, msg.chat)
-    await msg.send(await content.board_text(msg.pool, msg.cfg), rule="bot.content.list")
+    await msg.send(await content.board_text(msg.pool, msg.cfg, C.is_v4(msg.services)), rule="bot.content.list")
 
 
 # ---- the draft -----------------------------------------------------------------------------------------------------
@@ -154,11 +160,41 @@ def _abort_row(msg: BotMessage) -> list[dict[str, str]]:
 
 
 # ---- the steps -----------------------------------------------------------------------------------------------------
-async def ask_target(msg: BotMessage) -> None:
+async def ask_target(msg: BotMessage, edit: int | None, press: str = "t", abort: bool = False) -> None:
+    """`press` - the button of an address: t - 3.0, to / tm - «Один раз» / «Рассылка» of 4.0."""
     t = msg.cfg.content.texts
-    rows = [[_b(tgt.title, f"t:{tgt.code}")] for tgt in await C.targets(msg.pool)]
-    await msg.send(t.ask_target, markup={"inline": [*rows, [_b(t.back, "c")]]}, edit=msg.msg_id,
-                   rule="bot.content.target")
+    rows = [[_b(tgt.title, f"{press}:{tgt.code}")] for tgt in await C.targets(msg.pool)]
+    await msg.send(t.ask_target, markup={"inline": [*rows, _abort_row(msg) if abort else [_b(t.back, "c")]]},
+                   edit=edit, rule="bot.content.target")
+
+
+async def pick_target(msg: BotMessage, code: str, flow: str | None) -> None:
+    """The address is chosen: a new draft (of «Рассылка» - the draft with the name goes on)."""
+    t = msg.cfg.content.texts
+    mail = flow == mailing.MAIL
+    picked = await C.target(msg.pool, code)
+    if picked is None:
+        await ask_target(msg, msg.msg_id, {None: "t", mailing.ONCE: "to"}.get(flow, "tm"), abort=mail)
+        return
+    if not picked.ready:  # added in the bot, not found yet (⚠️)
+        await msg.send(t.pending_pick, rule="bot.content.pending")
+        return
+    if mail:
+        await _set(msg, target=code, step="text")
+    else:
+        await msg.pool.execute(
+            "INSERT INTO bot_content_drafts (tg_id, step, target, chat_id, flow) VALUES ($1, 'pic', $2, $3, $4) "
+            "ON CONFLICT (tg_id) DO UPDATE "
+            "SET step = 'pic', target = EXCLUDED.target, pic_msg = NULL, pic_type = NULL, cbc_pic = NULL, "
+            "plain = NULL, entities = NULL, link = NULL, link_set = false, freq = NULL, day = NULL, clock = NULL, "
+            "on_date = NULL, moved = false, chat_id = $3, src_account = NULL, text_msg = NULL, fwd_key = NULL, "
+            "dates = '{}', days = '{}', clocks = '{}', flow = $4, name = NULL, rule = NULL, cbc_text = NULL, "
+            "updated_at = now()", msg.user.tg_id, code, msg.group, flow)
+    if msg.services is not None:  # Content 3.0: a bot publishes and a user account edits in a channel
+        ready = await C.channel_ready(msg.pool, msg.services, code)
+        if ready is not None and not ready[0]:
+            await msg.send(t.no_admins.format(channel=ready[1]), rule="bot.content.no_admins")
+    await (ask_text if mail else ask_pic)(msg, msg.msg_id)
 
 
 def _rows(buttons: list[dict[str, str]], per_row: int) -> list[list[dict[str, str]]]:
@@ -167,8 +203,10 @@ def _rows(buttons: list[dict[str, str]], per_row: int) -> list[list[dict[str, st
 
 async def ask_pic(msg: BotMessage, edit: int | None) -> None:
     t = msg.cfg.content.texts
-    pics = [_b(t.pic_item.format(n=p.id), f"p:{p.id}") for p in await C.pics(msg.pool, msg.cfg.content.pick)]
-    await msg.send(t.ask_pic, markup={"inline": [*_rows(pics, 5), [_b(t.no_pic, "np")], _abort_row(msg)]},
+    items = await C.pics(msg.pool, msg.cfg.content.pick)
+    named = [[_b(t.named_pic_item.format(n=p.id, name=p.title)[:60], f"p:{p.id}")] for p in items if p.title]
+    pics = [_b(t.pic_item.format(n=p.id), f"p:{p.id}") for p in items if not p.title]
+    await msg.send(t.ask_pic, markup={"inline": [*named, *_rows(pics, 5), [_b(t.no_pic, "np")], _abort_row(msg)]},
                    edit=edit, rule="bot.content.pic")
 
 
@@ -188,6 +226,19 @@ async def ask_link(msg: BotMessage, edit: int | None, again: bool = False) -> No
     default = [[_b(t.default_link, "dl")]] if tgt is not None and tgt.link else []  # a new address has none yet
     await msg.send(t.bad_link if again else t.ask_link,
                    markup={"inline": [*default, *links, _abort_row(msg)]}, edit=edit, rule="bot.content.link")
+
+
+async def after_link(msg: BotMessage, draft: dict[str, Any], edit: int | None) -> None:
+    """The link is given: 3.0 asks how often, «Один раз» - the dates, «Рассылка» - the regularity."""
+    if draft["flow"] == mailing.MAIL:
+        await _set(msg, step="every")
+        await mailing.ask_every(msg, edit)
+    elif draft["flow"] == mailing.ONCE:
+        await _set(msg, freq="once", step="date", dates=[], clocks=[])
+        await ask_date(msg, edit)
+    else:
+        await _set(msg, step="freq")
+        await ask_freq(msg, edit)
 
 
 async def ask_freq(msg: BotMessage, edit: int | None) -> None:
@@ -224,13 +275,19 @@ async def ask_time(msg: BotMessage, edit: int | None, again: bool = False, chose
 async def typed(msg: BotMessage, draft: dict[str, Any]) -> bool:
     """A message of the user at a step: True - taken by the draft."""
     step, text = draft["step"], msg.text.strip()
+    mail = draft["flow"] == mailing.MAIL
+    if mail and await mailing.typed(msg, draft):
+        return True
     if step == "pic":
         if msg.media_type is None:
             await msg.send(msg.cfg.content.texts.pic_again, rule="bot.content.pic")
             return True
         plain, entities = await content.raw_text(msg.pool, msg.chat, msg.msg_id, msg.text)
         await _set(msg, pic_msg=msg.msg_id, pic_type=msg.media_type, cbc_pic=None, src_account=msg.reader)
-        if plain.strip():  # a picture with a caption: the caption is the text
+        if mail:  # the text is there already
+            await _set(msg, step="link")
+            await ask_link(msg, None)
+        elif plain.strip():  # a picture with a caption: the caption is the text
             await _set(msg, plain=plain, entities=_json(entities), step="link")
             await _forward(msg)
             await ask_link(msg, None)
@@ -245,6 +302,12 @@ async def typed(msg: BotMessage, draft: dict[str, Any]) -> bool:
             return True
         await _set(msg, plain=plain, entities=_json(entities), step="link")
         await _forward(msg)
+        if mail and msg.media_type is not None:  # a text with a picture is both
+            await _set(msg, pic_msg=msg.msg_id, pic_type=msg.media_type, cbc_pic=None, src_account=msg.reader)
+        elif mail:
+            await _set(msg, step="pic")
+            await ask_pic(msg, None)
+            return True
         await ask_link(msg, None)
         return True
     if step == "date":
@@ -260,8 +323,8 @@ async def typed(msg: BotMessage, draft: dict[str, Any]) -> bool:
         if not ok:
             await ask_link(msg, None, again=True)
             return True
-        await _set(msg, link=link, link_set=True, step="freq")
-        await ask_freq(msg, None)
+        await _set(msg, link=link, link_set=True)
+        await after_link(msg, draft, None)
         return True
     if step == "source":
         await add_source(msg)
@@ -358,8 +421,11 @@ async def add_source(msg: BotMessage) -> None:
 
 
 def schedules_of(msg: BotMessage, draft: dict[str, Any]) -> list[C.Schedule]:
-    """A run of CBC per date (once) or per day (weekly), all at the chosen times; the presets - one, every day."""
+    """A run of CBC per date (once) or per day (weekly), all at the chosen times; the presets - one, every day; a
+    mailing of 4.0 - one, by its rule."""
     freq, clocks = draft["freq"], tuple(draft["clocks"] or ())
+    if draft["flow"] == mailing.MAIL:
+        return [C.Schedule("rule", clocks, rule=mailing.rule_of(draft))]
     if freq == "once":
         return [C.Schedule("once", clocks, on=d) for d in draft["dates"] or []]
     if freq == "week":
@@ -368,6 +434,8 @@ def schedules_of(msg: BotMessage, draft: dict[str, Any]) -> list[C.Schedule]:
 
 
 def when_of(msg: BotMessage, draft: dict[str, Any]) -> str:
+    if draft["flow"] == mailing.MAIL:
+        return "\n".join(mailing.when_lines(msg, draft))
     freq = draft["freq"]
     clocks = list(draft["clocks"] or []) if freq in ("once", "week") else list(msg.cfg.content.presets[freq])
     return content.when_text(freq, list(draft["dates"] or []), list(draft["days"] or []), clocks)
@@ -439,7 +507,15 @@ async def approve(msg: BotMessage) -> None:
         await _drop(msg)
         await msg.send(t.expired, rule="bot.content.expired")
         return
-    author = msg.user.tg_id
+    author, name = msg.user.tg_id, draft["name"]
+    if name is not None:
+        if await C.mailings.named(msg.pool, name):  # taken since the first step
+            await _drop(msg)
+            await msg.send(t.name_taken, rule="bot.content.name_taken")
+            return
+        if await mailing.stale(msg, draft):
+            return
+    text_title = t.new_text_name.format(name=name) if name is not None else None
     if draft["fwd_key"] is not None:  # Content 3.0: the text is a text of CBC, its card - the forward in cbcdb
         card = await _forwarded(msg, draft)
         if card is None:
@@ -451,7 +527,10 @@ async def approve(msg: BotMessage) -> None:
             return
         await C.add_forwarded_text(msg.pool, author=author, plain=draft["plain"] or "",
                                    entities=_entities(draft["entities"]), chat=msg.chat, msg=int(draft["text_msg"]),
-                                   card=card)
+                                   card=card, title=text_title)
+    elif name is not None and draft["cbc_text"] is None:  # the dialog with the bot: a new text is kept with its name
+        await C.add_text(msg.pool, author=author, plain=draft["plain"] or "", entities=_entities(draft["entities"]),
+                         chat=msg.chat, msg=msg.msg_id, title=text_title)
     composed = C.compose(tgt, draft["plain"] or "", _entities(draft["entities"]), draft["link"])
     source = int(draft["src_account"]) if msg.group is not None and draft["src_account"] else msg.bot_id
     pic = (msg.chat, int(draft["pic_msg"]), draft["pic_type"] or "photo") if draft["pic_msg"] else None
@@ -461,7 +540,8 @@ async def approve(msg: BotMessage) -> None:
         try:
             created = await C.create(msg.pool, author=author, bot_id=source, tgt=tgt, composed=composed,
                                      schedule=schedule, pic=pic, now=datetime.now(UTC), tz=msg.cfg.content.timezone,
-                                     pic_id=draft["cbc_pic"])
+                                     pic_id=draft["cbc_pic"], name=name,
+                                     pic_title=t.new_pic_name.format(name=name) if name is not None else None)
         except ValueError as exc:  # CommandError: the time of a once mailing is gone meanwhile
             errors.append(str(exc))
             continue
@@ -476,7 +556,7 @@ async def approve(msg: BotMessage) -> None:
         return
     await _drop(msg)
     await content.watch(msg.pool, msg.chat)
-    await msg.send(t.approved + "\n" + ", ".join(f"№{n}" for n in made)
+    await msg.send(t.approved + "\n" + ", ".join(f"№{n}" for n in made) + (f" «{name}»" if name is not None else "")
                    + (("\n" + t.failed.format(error="; ".join(errors))) if errors else ""), rule="bot.content.approved")
     if draft["moved"] and msg.services is not None:
         group = content.work_group(msg.services, msg.cfg)
@@ -515,28 +595,15 @@ async def press(msg: BotMessage, data: str) -> None:
         return
     if what == "n":
         await _drop(msg)
-        await ask_target(msg)
+        if C.is_v4(msg.services):
+            await mailing.kind_menu(msg)
+        else:
+            await ask_target(msg, msg.msg_id)
+        return
+    if await mailing.press_menu(msg, what, parts):
         return
     if what == "t" and len(parts) == 2:
-        picked = await C.target(msg.pool, parts[1])
-        if picked is None:
-            await ask_target(msg)
-            return
-        if not picked.ready:  # added in the bot, not found yet (⚠️)
-            await msg.send(t.pending_pick, rule="bot.content.pending")
-            return
-        await msg.pool.execute(
-            "INSERT INTO bot_content_drafts (tg_id, step, target, chat_id) VALUES ($1, 'pic', $2, $3) "
-            "ON CONFLICT (tg_id) DO UPDATE "
-            "SET step = 'pic', target = EXCLUDED.target, pic_msg = NULL, pic_type = NULL, cbc_pic = NULL, "
-            "plain = NULL, entities = NULL, link = NULL, link_set = false, freq = NULL, day = NULL, clock = NULL, "
-            "on_date = NULL, moved = false, chat_id = $3, src_account = NULL, text_msg = NULL, fwd_key = NULL, "
-            "dates = '{}', days = '{}', clocks = '{}', updated_at = now()", msg.user.tg_id, parts[1], msg.group)
-        if msg.services is not None:  # Content 3.0: a bot publishes and a user account edits in a channel
-            ready = await C.channel_ready(msg.pool, msg.services, parts[1])
-            if ready is not None and not ready[0]:
-                await msg.send(t.no_admins.format(channel=ready[1]), rule="bot.content.no_admins")
-        await ask_pic(msg, msg.msg_id)
+        await pick_target(msg, parts[1], None)
         return
     if what == "x":
         await _drop(msg)
@@ -553,38 +620,41 @@ async def press(msg: BotMessage, data: str) -> None:
     if what == "ok":
         await approve(msg)
         return
-    step = draft["step"]
+    if await mailing.press(msg, draft, what, parts):
+        return
+    step, mail = draft["step"], draft["flow"] == mailing.MAIL
     if what == "np" and step == "pic":
-        await _set(msg, step="text", pic_msg=None, cbc_pic=None)
-        await ask_text(msg, msg.msg_id)
+        await _set(msg, step="link" if mail else "text", pic_msg=None, cbc_pic=None)
+        await (ask_link if mail else ask_text)(msg, msg.msg_id)
     elif what == "p" and step == "pic" and len(parts) == 2 and parts[1].isdigit():
         n = int(parts[1])
         if await C.pic_card(msg.pool, n) is None:
             await ask_pic(msg, msg.msg_id)
             return
-        await _set(msg, step="text", pic_msg=None, cbc_pic=n)
+        await _set(msg, step="link" if mail else "text", pic_msg=None, cbc_pic=n)
         await msg.send(t.chosen_pic.format(n=n), edit=msg.msg_id, rule="bot.content.chosen")
-        await ask_text(msg, None)
+        await (ask_link if mail else ask_text)(msg, None)
     elif what == "tx" and step == "text" and len(parts) == 2 and parts[1].isdigit():
         found = await C.text(msg.pool, int(parts[1]))
         if found is None or not found[0].strip():
             await ask_text(msg, msg.msg_id)
             return
-        await _set(msg, plain=found[0], entities=_json(found[1]), step="link")
+        await _set(msg, plain=found[0], entities=_json(found[1]), cbc_text=int(parts[1]),
+                   step="pic" if mail else "link")
         await msg.send(t.chosen_text.format(n=int(parts[1])), edit=msg.msg_id, rule="bot.content.chosen")
-        await ask_link(msg, None)
+        await (ask_pic if mail else ask_link)(msg, None)
     elif what == "ln" and step == "link" and len(parts) == 2 and parts[1].isdigit():
         chosen = await C.link(msg.pool, int(parts[1]))
         if chosen is None:
             await ask_link(msg, msg.msg_id)
             return
-        await _set(msg, link=chosen, link_set=True, step="freq")
+        await _set(msg, link=chosen, link_set=True)
         await msg.send(t.link_item.format(link=chosen), edit=msg.msg_id, rule="bot.content.chosen")
-        await ask_freq(msg, None)
+        await after_link(msg, draft, None)
     elif what == "dl" and step == "link":
         tgt = await C.target(msg.pool, draft["target"])
-        await _set(msg, link=tgt.link if tgt is not None else None, link_set=True, step="freq")
-        await ask_freq(msg, msg.msg_id)
+        await _set(msg, link=tgt.link if tgt is not None else None, link_set=True)
+        await after_link(msg, draft, msg.msg_id)
     elif what == "f" and step == "freq" and len(parts) == 2 and parts[1] in t.freq:
         freq = parts[1]
         if freq == "once":

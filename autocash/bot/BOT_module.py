@@ -162,6 +162,8 @@ class BotModule(Module):
         from autocash.bot.data import manager  # the flow of Content
 
         assert event.chat_id is not None and event.sender_id is not None
+        if data is None and text.lstrip().lower().startswith("/cbc"):
+            return  # a command of CBC, not an answer of a step: the draft stays (D-BOT-16)
         if data is None and not (text.strip() and (text.split()[0].split("@")[0].lower() == "/start"
                                                      or BOT_content.CANCEL.match(text.strip()))):
             draft = await self.svc.db.pool.fetchval(

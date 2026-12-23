@@ -54,7 +54,7 @@ Definition of Done (AGENTS.md, правило 7); сторож сам наход
 | orders | `orders_contract.py` | `cashiers`, `find_kassa`, `media_name`, `settle_cards` | AS 1.0, RM, SS |
 | players | `players_contract.py` | `add_link`, `note_name`, `idents`, `resolve`, `heal` | orders, AS 1.0 |
 | role_manager | `RM_contract.py` | `bare`, `SERVICE_USERS` | AS 1.0, AW, бот |
-| combinator/CBC | `CBC_contract.py` (в папке подмодуля; сторож понимает контракт подмодуля) | `targets`, `target`, `compose`, `create`, `cancel`, `content_runs`, `pics`, `pic_card`, `texts`, `text`, `links`, `link`, `add_text`, `add_pic`, `add_link`, `add_source`, `address_of`, `channel_ready`, `db_group`, `add_forwarded_text` (Content, D-BOT-10, D-BOT-12) | бот |
+| combinator/CBC | `CBC_contract.py` (в папке подмодуля; сторож понимает контракт подмодуля) | `targets`, `target`, `compose`, `create`, `cancel`, `content_runs`, `pics`, `pic_card`, `texts`, `text`, `links`, `link`, `add_text`, `add_pic`, `add_link`, `add_source`, `address_of`, `channel_ready`, `db_group`, `add_forwarded_text`, `is_v4`, `rule` (`CBC_rule`), `mailings` (`CBC_mailings`) (Content, D-BOT-10, D-BOT-12, D-CBC-18) | бот |
 | informator | `IF_contract.py` | `store` (черновик, группы, `create`), `players` (разбор списка игроков), `text`, `Group`; разовая отправка одному игроку: `send_to_user`, `cancel_send`, `PENDING`, `DELIVERED` | бот (`BOT_informator.py`); orders (реквесты, D-ORDERS-28) |
 | quickkast | `QK_contract.py` | `Catalog`, `Resolved`, `shared` | QK2 |
 | pdf_reader | `PDFR_contract.py` | `to_text`, `to_document`, `PdfDocument`, `PdfError` | AS 1.0, Check Reader |

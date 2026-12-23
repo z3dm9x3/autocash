@@ -269,12 +269,38 @@ class ContentTexts(BaseModel):
     cancel_ok: str = "Рассылка №{n} отменена ♻️"
     cancel_missing: str = "Рассылки Content №{n} нет"
     cancel_closed: str = "Рассылка №{n} уже завершена"
+    # Content 4.0 (D-BOT-16)
+    kind_mail: str = "Рассылка"
+    kind_once: str = "Один раз"
+    add_mail: str = "Добавить рассылку"
+    ask_name: str = "Введите название"
+    name_taken: str = "Рассылка с таким названием уже есть, введите другое"
+    ask_every: str = "Выберете регулярность (/cbc_time_help)"
+    every: dict[str, str] = {"day": "Каждый день", "week": "Каждую неделю", "weekend": "Все выходные",
+                             "month": "Раз в месяц"}
+    ask_times: str = "Выберете время рассылки"
+    ask_times_first: str = "Выберете время первой отправки"
+    day_times: dict[str, str] = {"1": "Однократно", "2": "Два раза в день", "3": "Три раза в день",
+                                 "4": "Четыре раза в день"}
+    own_time: str = "Свое время"
+    ask_own_time: str = "Введите время через запятую: 15, 16, 1 или 15:35, 17:38, 24:00"
+    name_line: str = "Рассылка «{name}»"
+    nearest_line: str = "Ближайшие отправки: {dates}"
+    recounted: str = "Пока вы думали, первая отправка прошла — расписание пересчитано, проверьте ещё раз"
+    new_text_name: str = "{name}: текст"
+    new_pic_name: str = "{name} пикча"
+    named_pic_item: str = "🖼 №{n} {name}"
+    board4_title: str = "⭐ Рассылки"
+    board4_hint: str = "/cbc_start, /cbc_stop, /cbc_del — имя или номер рассылки"
 
 
 class ContentConfig(BaseModel):
     timezone: str = "Europe/Moscow"
     # the frequencies with fixed times (customer 2026-12-15): every day
     presets: dict[str, list[str]] = {"me": ["10:00", "19:00"], "mid": ["15:30"], "three": ["10:00", "15:30", "19:00"]}
+    # Content 4.0: «Однократно … Четыре раза в день»
+    day_presets: dict[str, list[str]] = {"1": ["15:30"], "2": ["10:00", "19:00"], "3": ["10:00", "15:30", "19:00"],
+                                         "4": ["10:00", "13:00", "16:00", "19:00"]}
     pick: int = 10  # the pictures, texts, links of CBC offered as buttons at their steps (the newest)
     group_role: str = "cbc"  # the work group of CB Content: the list is duplicated there, «время прошло» goes there
     texts: ContentTexts = ContentTexts()
