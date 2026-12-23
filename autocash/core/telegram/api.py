@@ -122,13 +122,14 @@ class TelegramClient(Protocol):
                            clear_draft: bool = False, entities: list[dict[str, Any]] | None = None,
                            media_from: tuple[int, int] | None = None,
                            file: tuple[str, str] | None = None, markup: dict[str, Any] | None = None,
-                           path: str | None = None) -> int:
+                           path: str | None = None, as_photo: bool = False) -> int:
         """`clear_draft`: Telegram also empties the cloud draft of the chat (QuickCast2, D-QK2-2).
         `entities` (D-CBC-3): `text` is plain and goes with this formatting as is (no markdown).
         `media_from` (chat, message): the picture / file of that message goes with `text` as its caption.
         `file` (name, UTF-8 text): a text document with this name goes with `text` as its caption (D-SS-13).
         `markup` (D-BOT-2, bot accounts only): buttons, see OutboundDraft.markup.
-        `path` (D-SVS-1): the file at this path of the machine goes as a document with its name, `text` - caption."""
+        `path` (D-SVS-1): the file at this path of the machine goes as a document with its name, `text` - caption.
+        `as_photo` (D-OBX-21): the media of `media_from` is a picture sent as a file, it goes as a photo."""
         ...
 
     async def pin_message(self, chat_id: int, msg_id: int) -> None:

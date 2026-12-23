@@ -9,6 +9,8 @@ cbcdb from the dialog of the bot (`_cards`), «N отмена» in the bot asks 
     compose(target, plain, entities, link)   the text as it goes: to the bot - the link on «Участвовать» (added at the
                                              end if the text has none); to a channel - the button «Участвовать»
     pics(pool, n) / pic_card(pool, id)       the pictures of CBC to choose from; the card of one (for a preview)
+    design_series(svc) / design_card(pool, series)  «Актуал матч» (D-CBC-19): the series to choose from; the card of
+                                             the picture a send would take now
     texts(pool, n) / text(pool, id)          the texts of CBC to choose from; one with its formatting
     links(pool, n) / link(pool, run_id)      the links of the mailings of CBC (the newest, no repeats); one of them
     add_text / add_pic / add_link            «Добавить источник»: a text, a picture, a link of CB Content
@@ -37,6 +39,7 @@ from typing import Any
 
 import asyncpg
 
+from autocash.modules.combinator.CBC import CBC_design as design
 from autocash.modules.combinator.CBC import CBC_mailings as mailings
 from autocash.modules.combinator.CBC import CBC_publish as P
 from autocash.modules.combinator.CBC import CBC_rule as rule  # noqa: F401 - a part of the contract
@@ -204,8 +207,8 @@ class Item:
 
 async def pics(pool: Any, n: int) -> list[Item]:
     """The pictures with a card in cbcdb (a send takes them from there), the newest first."""
-    rows = await pool.fetch("SELECT id, media_type, title FROM cbc.pics WHERE card_msg IS NOT NULL ORDER BY id DESC "
-                            "LIMIT $1", n)
+    rows = await pool.fetch("SELECT id, media_type, title FROM cbc.pics WHERE card_msg IS NOT NULL AND how <> $2 "
+                            "ORDER BY id DESC LIMIT $1", n, design.HOW)
     return [Item(int(r["id"]), r["media_type"] or "", r["title"]) for r in rows]
 
 
@@ -214,6 +217,22 @@ async def pic_card(pool: Any, pic_id: int) -> tuple[int, int] | None:
     row = await pool.fetchrow("SELECT card_chat, card_msg FROM cbc.pics WHERE id = $1 AND card_msg IS NOT NULL",
                               pic_id)
     return (int(row["card_chat"]), int(row["card_msg"])) if row is not None else None
+
+
+def design_series(svc: Any) -> list[str]:
+    """«Актуал матч»: the series, when the pool is in a group with the role cbc_design; else none."""
+    if svc is None:
+        return []
+    rt = svc.runtime()
+    if not any(chat < 0 and rt.group_role(chat) == design.ROLE for chat in svc.chats()):
+        return []
+    return sorted(design.SERIES)
+
+
+async def design_card(pool: Any, series: str) -> tuple[int, int] | None:
+    """(the chat, the message) of the card of the picture a send would take now; None - the next one is waited for."""
+    row = await design.fresh(pool, series)
+    return (int(row["card_chat"]), int(row["card_msg"])) if row is not None and row["card_msg"] is not None else None
 
 
 async def texts(pool: Any, n: int) -> list[Item]:
@@ -325,10 +344,11 @@ _FREE_PIC = ("coalesce((SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM cbc.pics WHERE 
 
 async def create(pool: Any, *, author: int, bot_id: int, tgt: Target, composed: Composed, schedule: Schedule,
                  pic: tuple[int, int, str] | None, now: datetime, tz: str = "Europe/Moscow",
-                 pic_id: int | None = None, name: str | None = None, pic_title: str | None = None) -> Created:
+                 pic_id: int | None = None, name: str | None = None, pic_title: str | None = None,
+                 pic_src: str | None = None) -> Created:
     """The run of a mailing, made confirmed; `pic` - (the dialog, the message, its media type) in the dialog of the
-    bot `bot_id`, or `pic_id` - a picture of CBC. The first moment is the nearest of the schedule (the current
-    minute counts)."""
+    bot `bot_id`, or `pic_id` - a picture of CBC, or `pic_src` - a series of «Актуал матч» (D-CBC-19). The first
+    moment is the nearest of the schedule (the current minute counts)."""
     if schedule.kind not in KINDS:
         raise ValueError(f"unknown schedule {schedule.kind!r}")
     _, moment = first_moment(schedule.when(), schedule.clock, now, tz)
@@ -344,12 +364,13 @@ async def create(pool: Any, *, author: int, bot_id: int, tgt: Target, composed: 
                 run_id = await conn.fetchval(
                     "INSERT INTO cbc.runs (trace_id, kind, chat_id, cmd_msg_id, cmd_account_id, author, command, "
                     "state, how, sched, sday, son, clock, run_at, plain, entities, pic_id, ctarget, button_url, "
-                    "link, confirmed_by, name, rule) VALUES ($1::uuid, 'post', $2, 0, $3, $2, '', 'queued', $4, $5, "
-                    "$6, $7, $8, $9, $10, $11::jsonb, $12, $13, $14, $15, $2, $16, $17::jsonb) RETURNING id",
+                    "link, confirmed_by, name, rule, pic_src) VALUES ($1::uuid, 'post', $2, 0, $3, $2, '', "
+                    "'queued', $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13, $14, $15, $2, $16, $17::jsonb, $18) "
+                    "RETURNING id",
                     str(uuid.uuid4()), author, bot_id, HOW, schedule.kind, schedule.day, schedule.on,
                     list(schedule.clock), moment.at, composed.plain, json.dumps(composed.entities, ensure_ascii=False),
                     own if own is not None else pic_id, tgt.code, composed.button_url, composed.link,
-                    name, json.dumps(schedule.rule) if schedule.rule is not None else None)
+                    name, json.dumps(schedule.rule) if schedule.rule is not None else None, pic_src)
                 if own is not None:
                     await conn.execute("UPDATE cbc.pics SET run_id = $2 WHERE id = $1", own, run_id)
                 if composed.link:  # the link of a mailing is a link of CB Content
@@ -390,7 +411,7 @@ class ContentRun:
 
 async def content_runs(pool: Any) -> list[ContentRun]:
     rows = await pool.fetch(
-        "SELECT r.id, r.sched, r.sday, r.son, r.clock, r.run_at, r.pic_id, r.plain, r.author, "
+        "SELECT r.id, r.sched, r.sday, r.son, r.clock, r.run_at, r.pic_id, r.pic_src, r.plain, r.author, "
         "r.name, r.rule, r.state, r.mail_req, "
         "coalesce(t.title, r.ctarget, 'бот кассы (/cbc)') AS title FROM cbc.runs r "
         "LEFT JOIN cbc.content_targets t ON t.code = r.ctarget "
@@ -400,6 +421,7 @@ async def content_runs(pool: Any) -> list[ContentRun]:
     for r in rows:
         when = When(r["sched"] or ONCE, day=r["sday"], on=r["son"], rule=json.loads(r["rule"]) if r["rule"] else None)
         out.append(ContentRun(int(r["id"]), r["title"] or "?", describe(when, tuple(r["clock"] or ()), None),
-                              r["run_at"], r["pic_id"] is not None, first_line(r["plain"] or ""), int(r["author"]),
+                              r["run_at"], r["pic_id"] is not None or r["pic_src"] is not None,
+                              first_line(r["plain"] or ""), int(r["author"]),
                               r["name"], mailings.is_paused(r), when.kind != ONCE))
     return out

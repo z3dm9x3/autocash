@@ -189,7 +189,7 @@ async def pick_target(msg: BotMessage, code: str, flow: str | None) -> None:
             "plain = NULL, entities = NULL, link = NULL, link_set = false, freq = NULL, day = NULL, clock = NULL, "
             "on_date = NULL, moved = false, chat_id = $3, src_account = NULL, text_msg = NULL, fwd_key = NULL, "
             "dates = '{}', days = '{}', clocks = '{}', flow = $4, name = NULL, rule = NULL, cbc_text = NULL, "
-            "updated_at = now()", msg.user.tg_id, code, msg.group, flow)
+            "pic_src = NULL, updated_at = now()", msg.user.tg_id, code, msg.group, flow)
     if msg.services is not None:  # Content 3.0: a bot publishes and a user account edits in a channel
         ready = await C.channel_ready(msg.pool, msg.services, code)
         if ready is not None and not ready[0]:
@@ -204,9 +204,11 @@ def _rows(buttons: list[dict[str, str]], per_row: int) -> list[list[dict[str, st
 async def ask_pic(msg: BotMessage, edit: int | None) -> None:
     t = msg.cfg.content.texts
     items = await C.pics(msg.pool, msg.cfg.content.pick)
+    design = [[_b(t.design_item.format(title=C.design.title(s)), f"am:{s}")] for s in C.design_series(msg.services)]
     named = [[_b(t.named_pic_item.format(n=p.id, name=p.title)[:60], f"p:{p.id}")] for p in items if p.title]
     pics = [_b(t.pic_item.format(n=p.id), f"p:{p.id}") for p in items if not p.title]
-    await msg.send(t.ask_pic, markup={"inline": [*named, *_rows(pics, 5), [_b(t.no_pic, "np")], _abort_row(msg)]},
+    await msg.send(t.ask_pic, markup={"inline": [*design, *named, *_rows(pics, 5), [_b(t.no_pic, "np")],
+                                                 _abort_row(msg)]},
                    edit=edit, rule="bot.content.pic")
 
 
@@ -460,9 +462,12 @@ async def preview(msg: BotMessage) -> None:
     media: tuple[int, int] | None = (msg.chat, int(draft["pic_msg"])) if draft["pic_msg"] else None
     if draft["cbc_pic"] is not None:
         media = await C.pic_card(msg.pool, int(draft["cbc_pic"]))  # the card in cbcdb: the bot and the pool are there
+    elif draft["pic_src"] is not None:
+        media = await C.design_card(msg.pool, draft["pic_src"])
+    from_card = draft["cbc_pic"] is not None or draft["pic_src"] is not None
     reader = draft["src_account"] if msg.group is not None else None
     sees = msg.services.chats().get(media[0], ([], None))[0] if msg.services is not None and media else []
-    if reader is not None and (draft["cbc_pic"] is None or media is None or reader in sees):
+    if reader is not None and (not from_card or media is None or reader in sees):
         post = OutboundDraft(chat_id=msg.chat, text=text, entities=entities or None, rule="bot.content.preview",
                              kind="notify", via_account=int(reader), sender="user", priority=4,
                              media_chat_id=media[0] if media else None, media_msg_id=media[1] if media else None,
@@ -479,6 +484,10 @@ async def preview(msg: BotMessage) -> None:
     lines = [when_of(msg, draft), t.address_line.format(target=tgt.title)]
     if composed.button_url:
         lines.append(t.button_line.format(link=composed.button_url))
+    if draft["pic_src"] is not None:
+        lines.append(t.design_line.format(title=C.design.title(draft["pic_src"])))
+        if media is None:
+            lines.append(t.design_none)
     if draft["moved"]:
         lines.append(t.moved.format(time=", ".join(draft["clocks"] or []), date=f"{min(draft['dates']):%d.%m}"))
     await msg.send("\n".join(lines), markup={"inline": [[_b(t.approve, "ok"), _b(t.cancel, "no")]]},
@@ -541,7 +550,8 @@ async def approve(msg: BotMessage) -> None:
             created = await C.create(msg.pool, author=author, bot_id=source, tgt=tgt, composed=composed,
                                      schedule=schedule, pic=pic, now=datetime.now(UTC), tz=msg.cfg.content.timezone,
                                      pic_id=draft["cbc_pic"], name=name,
-                                     pic_title=t.new_pic_name.format(name=name) if name is not None else None)
+                                     pic_title=t.new_pic_name.format(name=name) if name is not None else None,
+                                     pic_src=draft["pic_src"])
         except ValueError as exc:  # CommandError: the time of a once mailing is gone meanwhile
             errors.append(str(exc))
             continue
@@ -626,6 +636,11 @@ async def press(msg: BotMessage, data: str) -> None:
     if what == "np" and step == "pic":
         await _set(msg, step="link" if mail else "text", pic_msg=None, cbc_pic=None)
         await (ask_link if mail else ask_text)(msg, msg.msg_id)
+    elif what == "am" and step == "pic" and len(parts) == 2 and parts[1] in C.design_series(msg.services):
+        await _set(msg, step="link" if mail else "text", pic_msg=None, cbc_pic=None, pic_src=parts[1])
+        await msg.send(t.design_item.format(title=C.design.title(parts[1])), edit=msg.msg_id,
+                       rule="bot.content.chosen")
+        await (ask_link if mail else ask_text)(msg, None)
     elif what == "p" and step == "pic" and len(parts) == 2 and parts[1].isdigit():
         n = int(parts[1])
         if await C.pic_card(msg.pool, n) is None:

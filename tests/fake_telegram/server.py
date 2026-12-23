@@ -255,7 +255,7 @@ class FakeTelegram:
 
     def send(self, account_id: int, chat_id: int, text: str, random_id: int, reply_to: int | None,
              entities: list[dict[str, Any]] | None = None, media_from: tuple[int, int] | None = None,
-             file: tuple[str, str] | None = None) -> int:
+             file: tuple[str, str] | None = None, as_photo: bool = False) -> int:
         self._api_call(account_id, "send")
         if (account_id, random_id) in self.random_ids:
             raise RandomIdDuplicate()
@@ -280,7 +280,7 @@ class FakeTelegram:
             original = self._message(account_id, source, media_from[1]) if source is not None and seen else None
             if original is None or original.media_type is None:
                 raise TelegramError("MEDIA_EMPTY")
-            media_type = original.media_type
+            media_type = "photo" if as_photo else original.media_type
         msg = self.post(chat_id, account_id, text, reply_to=reply_to, entities=entities, media_type=media_type,
                         media_from=media_from)
         msg_id = msg.id_for(account_id)
@@ -519,7 +519,7 @@ class FakeClient:
                            clear_draft: bool = False, entities: list[dict[str, Any]] | None = None,
                            media_from: tuple[int, int] | None = None,
                            file: tuple[str, str] | None = None, markup: dict[str, Any] | None = None,
-                           path: str | None = None) -> int:
+                           path: str | None = None, as_photo: bool = False) -> int:
         await asyncio.sleep(0)
         if markup is not None and self.kind != "bot":
             raise TelegramError("BOT_ONLY", "buttons are for bots")
@@ -528,7 +528,8 @@ class FakeClient:
                 raise TelegramError("FILE_GONE", f"no file {path}")
             content = await asyncio.to_thread(Path(path).read_bytes)
             file = (os.path.basename(path), content.decode("latin-1"))
-        msg_id = self.server.send(self.account_id, chat_id, text, random_id, reply_to, entities, media_from, file)
+        msg_id = self.server.send(self.account_id, chat_id, text, random_id, reply_to, entities, media_from, file,
+                                  as_photo)
         if markup is not None:
             self.server.markups[(self.account_id, chat_id, msg_id)] = markup
         if clear_draft and self.server.drafts.get((self.account_id, chat_id)):

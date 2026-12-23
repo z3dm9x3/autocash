@@ -51,6 +51,7 @@ from autocash.core.outbox.OBX_tasks import OutboundDraft, chain_step
 from autocash.core.telegram.api import FloodWait, RawEvent, TelegramError
 from autocash.core.trace.codes import Reason, Status
 from autocash.modules.api import Context, Event, Module, Services
+from autocash.modules.combinator.CBC import CBC_design as design
 from autocash.modules.combinator.CBC import CBC_mailings as mailings
 from autocash.modules.combinator.CBC import CBC_publish as publish
 from autocash.modules.combinator.CBC import CBC_sources as sources
@@ -118,6 +119,9 @@ CARD_WAIT_S = 120.0  # a send waits this long after its time for the card of its
 MAX_ATTEMPTS = 3  # a post of Content not delivered goes again by another account of the pool, this many in all
 INTAKE_AFTER_S = 5.0  # a message sent to cbcdb waits this long for a /cbc addtext|addpic that takes it
 PERIODIC_S = 0.5
+DESIGN_BACK = timedelta(days=7)  # the files of the group cbc_design posted while Autocash was down (D-CBC-19)
+DESIGN_LIMIT = 500  # messages of that group read at a start
+DESIGN_RETRY_S = 60.0
 CLEAN_EVERY_S = 3600.0
 NO_RIGHTS = "не удалось удалить сообщение из группы: нет прав на удаление"
 PICTURES = ("photo",)  # what /cbc addpic takes
@@ -184,6 +188,9 @@ class CBContentModule(Module):
         # Watchers that watch (D-CBC-14): the marked id of a channel -> their runs; renewed every tick.
         self._watches: dict[int, list[dict[str, Any]]] = {}
         self._digested: date | None = None  # the day whose morning message is made
+        self._design_read: set[int] = set()  # the groups cbc_design whose last days are read since the start
+        self._design_next = 0.0  # a read that failed is tried again after this moment
+        self._design_task: asyncio.Task[None] | None = None
 
     @property
     def svc(self) -> Services:
@@ -225,6 +232,8 @@ class CBContentModule(Module):
         cfg = self.cfg()
         if cfg.contest is not None and event.chat_id == cfg.contest.source:
             self._spawn(self._contest_post(event, cfg.contest))
+        if event.chat_id < 0 and self._role(event.chat_id) == design.ROLE:
+            self._spawn(self._store_design(event))
         if event.chat_id in self._watches:
             self._spawn(self._hit(event))
         if event.chat_id == self._channel_id(cfg):
@@ -257,6 +266,75 @@ class CBContentModule(Module):
                 ev.forwarded, ev.fwd_chat_id, ev.fwd_msg_id, ev.media_type, ev.reply_to)
         except Exception:
             log.exception("CBC: message %s of chat %s is not stored", ev.msg_id, ev.chat_id)
+
+    # ---- «Актуал матч»: the files of the group cbc_design (D-CBC-19) ----------------------------------------
+    async def _store_design(self, ev: RawEvent) -> None:
+        """A picture posted there as a file becomes a picture of CBC; `_cards` puts it into cbcdb as a photo."""
+        series = design.series_of(ev.file_name, ev.media_type)
+        if series is None:
+            return
+        db = self._db_group()
+        if db is None or ev.account_id not in db[1]:
+            return  # the account that reads the file makes the card: another account of the pool sees it too
+        try:
+            async with self._lock:
+                pic_id = await design.store(self.svc.db.pool, ev, series)
+            if pic_id is not None:
+                log.info("CBC: %s of the design group is picture %s (%s)", ev.file_name, pic_id, series)
+        except Exception:
+            log.exception("CBC: the file %s of the design group is not stored", ev.file_name)
+
+    async def _design(self) -> None:
+        """Once after a start (or after the group got its role): the newest file of every series of the last days."""
+        if (self._design_task is not None and not self._design_task.done()) or time.time() < self._design_next:
+            return
+        db, accounts = self._db_group(), self.svc.accounts()
+        if db is None or self.svc.read_dialog is None:
+            return
+        for chat, (members, _) in sorted(self.svc.chats().items()):
+            if chat >= 0 or chat in self._design_read or self._role(chat) != design.ROLE:
+                continue
+            reader = next((a for a in members if a in db[1] and accounts.get(a) == "user"), None)
+            if reader is not None:
+                self._design_task = asyncio.create_task(self._read_design(reader, chat), name="cbc-design")
+                return
+
+    async def _read_design(self, account: int, chat: int) -> None:
+        assert self.svc.read_dialog is not None
+        try:
+            events = await self.svc.read_dialog(account, chat, _now() - DESIGN_BACK, DESIGN_LIMIT)
+        except (FloodWait, TelegramError, OSError, TimeoutError) as exc:
+            log.warning("CBC: the design group %s is not read: %r", chat, exc)
+            self._design_next = time.time() + DESIGN_RETRY_S
+            return
+        newest: dict[str, RawEvent] = {}
+        for ev in events:  # oldest first
+            series = design.series_of(ev.file_name, ev.media_type)
+            if series is not None:
+                newest[series] = ev
+        for ev in newest.values():
+            await self._store_design(ev)
+        self._design_read.add(chat)
+
+    def _design_keys(self, run: dict[str, Any], at: datetime) -> list[str]:
+        return [f"{_send_key(_rid(run), at, n)}:0" for n in range(MAX_ATTEMPTS)]
+
+    async def _design_release(self, run: dict[str, Any]) -> None:
+        """The current send of the run did not go: its file is free again."""
+        if run["pic_src"] is not None and run["run_at"] is not None:
+            await design.release(self.svc.db.pool, run["id"], run["run_at"], self._design_keys(run, run["run_at"]))
+
+    async def _design_pic(self, run: dict[str, Any], cfg: CBCConfig) -> dict[str, Any] | None:
+        """The file of this send; None - it is waited for (`run_timeout_s`), the group cbc is told once."""
+        found = await design.claim(self.svc.db.pool, run["pic_src"], run["id"], run["run_at"])
+        if found is not None and found["card_msg"] is not None:
+            return found
+        local = run["run_at"].astimezone(ZoneInfo(cfg.timezone))
+        await self._content_told(
+            run, f"{PREFIX} ⚠️ Content #{run['id']} · {local:%d.%m %H:%M}: нет новой пикчи "
+                 f"«{design.title(run['pic_src'])}» — жду публикацию {cfg.run_timeout_s / 60:.0f} мин",
+            f"design:{int(run['run_at'].timestamp())}")
+        return None
 
     # ---- /cbc ----------------------------------------------------------------------------------------------
     async def handle(self, event: Event, ctx: Context) -> None:
@@ -571,6 +649,7 @@ class CBContentModule(Module):
                 return f"{PREFIX}: #{run_id} сейчас отправляется, повторите через минуту"
         if run["state"] == "confirm":
             await self._close_confirm(dict(run), f"{_head(run)} 🚫 снято: /cbc del")
+        await self._design_release(dict(run))
         await pool.execute(
             "UPDATE cbc.runs SET state = 'cancelled', error = $2, finished_at = now() WHERE id = $1",
             run_id, "снято из очереди: /cbc del")
@@ -636,8 +715,8 @@ class CBContentModule(Module):
                                         "AND watch_chat IS NOT NULL ORDER BY id", WATCH):
                 watches.setdefault(row["watch_chat"], []).append(dict(row))
             self._watches = watches
-            for step in (self._intake, self._cards, self._sources, self._source_cards, self._told, self._contests,
-                         self._digest):
+            for step in (self._intake, self._design, self._cards, self._sources, self._source_cards, self._told,
+                         self._contests, self._digest):
                 try:
                     await step()
                 except Exception:
@@ -810,7 +889,8 @@ class CBContentModule(Module):
         else:
             assert media is not None
             card = OutboundDraft(chat_id=chat, text="", rule="cbc.card", via_account=account, dedup_key=key,
-                                 media_chat_id=media[0], media_msg_id=media[1])
+                                 media_chat_id=media[0], media_msg_id=media[1],
+                                 media_as_photo=row["how"] == design.HOW)
         card.chain = [chain_step(info, reply_prev=True)]  # the info answers its card (D-CBC-13)
         await self._outbox(card)
 
@@ -943,6 +1023,7 @@ class CBContentModule(Module):
         who = f"@{name} (TGID {row['author']})" if name else f"TGID {row['author']}"
         title = self.svc.chats().get(row.get("chat_id") or 0, ([], None))[1] or str(row.get("chat_id"))
         how = {"command": f"/cbc add{'text' if kind == 'text' else 'pic'} в «{title}»", CONTENT: "бот, Content",
+               design.HOW: f"файл из «{title}», Актуал матч",
                "forward": "переслано в CBC DB", "sent": "отправлено в CBC DB",
                "earlier": "добавлен до карточек"}.get(row["how"], row["how"])
         names = {"text": "текст", "link": "ссылка"}
@@ -1512,6 +1593,8 @@ class CBContentModule(Module):
         late = time.time() - at.timestamp()
         if run["sched"] == RULE and late < -mailings.AHEAD_S:
             return  # a rule may be years ahead: its send goes to the Outbox a day before
+        if run["pic_src"] is not None and not run["missing"] and late < 0:
+            return  # «Актуал матч»: the newest file at the very time of the send (D-CBC-19)
         if run["missing"]:
             if late >= 0:
                 local = at.astimezone(ZoneInfo(cfg.timezone))
@@ -1538,7 +1621,9 @@ class CBContentModule(Module):
         first = rows.get(f"{key}:0")
         if first is None:
             if late > cfg.run_timeout_s:
-                await self._done_send(run, False, "пропущено: в это время Autocash не работал", cfg)
+                why = ("пропущено: в это время Autocash не работал" if run["pic_src"] is None else
+                       f"не отправлено: нет новой пикчи «{design.title(run['pic_src'])}»")
+                await self._done_send(run, False, why, cfg)
             else:
                 await self._queue_send(run, key, cfg)
             return
@@ -1656,7 +1741,12 @@ class CBContentModule(Module):
         if tgt is None:
             raise Refused(f"адреса {run['ctarget']} нет")
         media: tuple[int | None, int | None] = (None, None)
-        if run["pic_id"] is not None:
+        if run["pic_src"] is not None:
+            found = await self._design_pic(run, cfg)
+            if found is None:
+                return
+            media = (found["card_chat"], found["card_msg"])
+        elif run["pic_id"] is not None:
             pic = await pool.fetchrow("SELECT card_chat, card_msg FROM cbc.pics WHERE id = $1", run["pic_id"])
             if pic is None:
                 raise Refused(f"изображения №{run['pic_id']} нет")
@@ -1721,6 +1811,7 @@ class CBContentModule(Module):
             if task is not None and task["finished_at"] is None and (
                     task["stage"] == "sending" or not await _cancel(self.svc.db.pool, key, run["cancel_req"])):
                 return
+        await self._design_release(run)
         await self._set(run, state="cancelled", error="отменено в боте", finished_at=_now())
         log.info("CBC: content run %s cancelled by %s", run["id"], run["cancel_req"])
         self.svc.notify(as_card(f"{PREFIX}: Content #{run['id']} отменён в боте ({run['cancel_req']})",
@@ -1740,6 +1831,7 @@ class CBContentModule(Module):
                         return
                 elif task["status"] == "delivered":
                     return  # the command or the edit of this post is still to come: the next tick
+            await self._design_release(run)
             await self._set(run, state="paused", mail_req=None)
             log.info("CBC: mailing %s stopped", run["id"])
         elif run["mail_req"] == "start" and run["state"] == "paused":
@@ -1784,11 +1876,13 @@ class CBContentModule(Module):
         start = first_line(run["plain"] or "")
         local = at.astimezone(ZoneInfo(cfg.timezone))
         name = f" «{run['name']}»" if run["name"] else ""
+        file = await design.used_name(pool, run["id"], at) if run["pic_src"] is not None else None
         card = (logcard.card(PREFIX, f"📤 Рассылка №{run['id']}{name} отправлена", logcard.SUCCESS)
                 .row("куда", where or self.cfg().bot or "бот")
                 .row("когда", f"{local:%d.%m %H:%M}")
                 .row("пост", logcard.Msg("открыть", int(run["target"]), int(post)) if post and run["target"] else "")
-                .row("текст", f"«{start}»" if start else "без текста"))
+                .row("текст", f"«{start}»" if start else "без текста")
+                .row("пикча", file or ""))
         text, entities = card.render()
         await self._outbox(OutboundDraft(chat_id=group, text=text, entities=entities, rule="cbc.sent", kind="notify",
                                          dedup_key=f"{NAME}:{run['id']}:sent:{int(at.timestamp())}"))
@@ -1807,6 +1901,8 @@ class CBContentModule(Module):
                          important: bool = False) -> None:
         """A send is over: it is counted, and the run goes to the next moment of its schedule, if any."""
         at: datetime = run["run_at"]
+        if not ok:
+            await self._design_release(run)
         if run["how"] == CONTENT and not ok:
             local = at.astimezone(ZoneInfo(cfg.timezone))
             head = f"{PREFIX} ⚠️ ВАЖНО" if important else f"{PREFIX} ❌"

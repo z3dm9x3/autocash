@@ -57,6 +57,7 @@ PlayerID (D-RM-21); **бот** — `rm_users.is_bot` (`/urole <TGID> bot`), ег
 | `wwlogs` | presence | журнал закрытых выводов | orders | только запись |
 | `cbc` | presence | рабочая группа CB Content | CBC | сообщения берёт сам CBC |
 | `cbcdb` | presence | база текстов и изображений CB Content | CBC | карточки текстов/картинок |
+| `cbc_design` | presence | файлы дизайнеров для «Актуал матч» (RUCASH, VIP) | CBC | файлы берёт сам CBC, D-CBC-19 |
 | `botincome` | full | хранилище заявок, входящая линия бота поддержки | bot | карточки обращений бота (D-BOT-2); бот должен состоять в группе; D-RM-27 |
 | `bothold` | full | хранилище обращений в работе | — (пока метка) | D-RM-27 |
 | `botsup` | full | рабочий чат оператора | — (пока метка) | D-RM-27 |

@@ -80,6 +80,7 @@ WRITE_METHODS = frozenset({"send", "pin", "delete", "forward", "edit", "react", 
 
 # Task kind -> API budget class of the pool limiter (FT-10.2).
 _BUDGET = {"command_reply": COMMAND_REPLY, "client_reply": CLIENT_REPLY}
+AS_PHOTO_S = 60.0  # more time for a file read and uploaded again as a photo (D-OBX-21)
 UPLOAD_BPS = 100_000  # a pessimistic upload speed: a file from the disk gets this much more time to go (D-SVS-1)
 
 
@@ -857,7 +858,8 @@ class Outbox:
         row = await self._db.pool.fetchrow(
             "SELECT text, random_id, reply_to, finished_at, pin_msg_id, pin_after_send, target_msg_id, "
             "delete_after_s, fwd_chat_id, fwd_msg_id, chain, entities, media_chat_id, media_msg_id, "
-            "file_name, file_text, file_path, markup, relay_chat, relay_msg, relay_reacted, read_after, simplified, "
+            "media_as_photo, file_name, file_text, file_path, markup, relay_chat, relay_msg, relay_reacted, "
+            "read_after, simplified, "
             "(expires_at IS NOT NULL AND expires_at < now()) AS expired FROM outbound_tasks "
             "WHERE id = $1", task.id,
         )
@@ -929,6 +931,9 @@ class Outbox:
                 extra["entities"] = json.loads(raw) if isinstance(raw, str) else raw
             if row["media_chat_id"] is not None:  # the media of another message (D-CBC-5)
                 extra["media_from"] = (int(row["media_chat_id"]), int(row["media_msg_id"]))
+                if row["media_as_photo"]:  # downloaded and uploaded again (D-OBX-21): it takes longer
+                    extra["as_photo"] = True
+                    timeout_s = cfg.confirm_timeout_s + AS_PHOTO_S
             if row["file_name"] is not None:  # a text document, `text` is the caption (D-SS-13)
                 extra["file"] = (str(row["file_name"]), str(row["file_text"]))
             if row["file_path"] is not None:  # a file from the disk (D-SVS-1): the upload takes longer

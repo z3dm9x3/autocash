@@ -9,7 +9,7 @@
 **Команды:** `/urole <TGID> [роль|scamer|-scamer|bot|-bot|content|-content]`, `/urole add <код>`; `/grole [<ID>] [роль|-роль]` (без ID — текущая группа, D-RM-28), `/grole add <код> [политика]`; `/grole <ID> sup <КАССА> [<КАССА> …]` (D-RM-29, D-RM-34); `/grole … manager <код>` (D-RM-32); `/rm set|?|id`.
 
 **Роли пользователей:** `user` (по умолчанию, `source` dm/cards), `user_vip`, `casher`, `casher_polygon`, `support`, `manager`, `admin`, `dev`. Плеер — не роль, а PlayerID (players, D-RM-18). Метки: `scamer` (D-RM-21), `is_bot` (D-AS-16), `content` (D-BOT-10).
-**Роли групп:** other, tech, dop, ww, polygon, cbc, cbcdb, focus, command, ts, sup, info, failcheck, bufferbox, wwlogs, index, asdebug, bot*.
+**Роли групп:** other, tech, dop, ww, polygon, cbc, cbcdb, cbc_design, focus, command, ts, sup, info, failcheck, bufferbox, wwlogs, index, asdebug, bot*.
 
 **Решения:** D-RM-7 (PG — единственный источник), D-RM-8 (отказ в logs), D-RM-18, D-RM-25 (active групп по заявкам 14 дней), D-RM-26 (все DOP-группы касс — dop), D-RM-30 (протоколы контакта упразднены), D-RM-31/32 (менеджеры по коду).
 

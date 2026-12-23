@@ -500,16 +500,16 @@ class TelethonClient:
                            clear_draft: bool = False, entities: list[dict[str, Any]] | None = None,
                            media_from: tuple[int, int] | None = None,
                            file: tuple[str, str] | None = None, markup: dict[str, Any] | None = None,
-                           path: str | None = None) -> int:
+                           path: str | None = None, as_photo: bool = False) -> int:
         method = "messages.sendMedia" if media_from or file or path else "messages.sendMessage"
         result = await self._call(method, self._send(chat_id, text, random_id, reply_to, clear_draft, entities,
-                                                     media_from, file, markup, path))
+                                                     media_from, file, markup, path, as_photo))
         return sent_message_id(result, random_id)
 
     async def _send(self, chat_id: int, text: str, random_id: int, reply_to: int | None, clear_draft: bool,
                     raw: list[dict[str, Any]] | None = None, media_from: tuple[int, int] | None = None,
                     file: tuple[str, str] | None = None, markup: dict[str, Any] | None = None,
-                    path: str | None = None) -> Any:
+                    path: str | None = None, as_photo: bool = False) -> Any:
         client = self._client
         peer = await self._peer(chat_id)
         reply_markup = reply_markup_of(markup)
@@ -549,8 +549,16 @@ class TelethonClient:
             source = await client.get_messages(await self._peer(media_from[0]), ids=media_from[1])
             if source is None or getattr(source, "media", None) is None:
                 raise TelegramError("MEDIA_EMPTY", f"message {media_from} has no media")
+            media = utils.get_input_media(source.media)
+            if as_photo and isinstance(source.media, types.MessageMediaDocument):
+                # A document has no file reference of a photo: the picture is read and uploaded again (D-OBX-21).
+                data = await client.download_media(source, file=bytes)
+                if not data:
+                    raise TelegramError("MEDIA_EMPTY", f"the file of message {media_from} is not read")
+                media = types.InputMediaUploadedPhoto(
+                    file=await client.upload_file(data, file_name=file_name(source) or "photo.jpg"))
             return await client(functions.messages.SendMediaRequest(
-                peer=peer, media=utils.get_input_media(source.media), message=plain, entities=entities or None,
+                peer=peer, media=media, message=plain, entities=entities or None,
                 random_id=random_id, reply_to=reply, clear_draft=clear_draft or None, reply_markup=reply_markup))
         return await client(functions.messages.SendMessageRequest(
             peer=peer, message=plain, entities=entities or None, random_id=random_id, no_webpage=True,

@@ -63,6 +63,8 @@
 
 Роль группы `cbc` (миграция `RM_migrations/006_rm_cbc_role.sql`, D-CBC-1) — рабочая группа подмодуля CB Content: политика `presence`, ядро её не читает, команду `/cbc` и нужные ей сообщения берёт сам CBC (`combinator/CBC/CBC_readme.md`). Выдаётся как любая роль группы: `/grole <ID группы> cbc`. Роль `cbcdb` (миграция `007_rm_cbcdb_role.sql`, D-CBC-12) — база текстов и изображений CB Content, тоже `presence`: `/grole <ID группы> cbcdb`.
 
+Роль группы `cbc_design` (миграция `034_rm_cbc_design.sql`, D-RM-35) — группа дизайнеров, файлы для «Актуал матч» CB Content, `presence`: `/grole <ID группы> cbc_design`.
+
 Роли групп `ts` и `bufferbox` (миграция `009_rm_ts_bufferbox_roles.sql`, 2026-12-01):
 - `ts` — группа тикетов выводов (D-TS-8): Autosup публикует туда тикеты, политика `full` — ответ с TicketID на сообщение в ней делает его пруфом;
 - `bufferbox` — буфер Outbox (D-OBX-10): через неё аккаунт получает сообщение группы, в которой не состоит; политика `presence`, не читается.

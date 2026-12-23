@@ -60,7 +60,8 @@ async def test_tables_roles_and_the_seed(app_factory: AppFactory, fake: FakeTele
     assert {c for c, s in roles if s == "group"} == {"other", "tech", "dop", "ww", "cbc", "cbcdb", "focus", "ts",
                                                            "bufferbox", "index", "polygon", "sup",
                                                            "failcheck", "wwlogs", "command", "asdebug",
-                                                           "botincome", "bothold", "botsup", "botlog", "mgr", "info"}
+                                                           "botincome", "bothold", "botsup", "botlog", "mgr", "info",
+                                                           "cbc_design"}
     users = {r["tg_id"]: r["role"] for r in await app.db.pool.fetch("SELECT tg_id, role FROM rm_users")}
     assert users == {ADMIN: "admin", DEV: "dev", MANAGER: "manager"}
     rights = await app.db.pool.fetch("SELECT role, command FROM rm_permissions")
@@ -312,3 +313,20 @@ async def test_the_roles_of_the_site_are_applied_at_the_start(app_factory: AppFa
     assert not (tmp_path / RM_site.FILE).exists()
     await wait_for(lambda: any("Роль пользователя изменена" in t and "сайт касс" in t for _, t in sent_by(fake, LOGS)),
                    timeout=30, what="the card of the change")
+
+
+async def test_the_design_group_gets_its_role(app_factory: AppFactory, fake: FakeTelegram,
+                                              cfg: dict[str, Any]) -> None:
+    """D-RM-35: the migration gives the role only in the base that knows the group, and never takes another role."""
+    app = await rm_app(app_factory, fake, cfg)
+    pool = app.db.pool
+    sql = (Path(__file__).parents[1] / "RM_migrations" / "034_rm_cbc_design.sql").read_text(encoding="utf-8")
+    role = "SELECT role FROM rm_groups WHERE group_tg_id = 5076808339"
+    assert await pool.fetchval(role) is None
+    await pool.execute("INSERT INTO chat_membership (chat_id, account_id, can_send) VALUES (-5076808339, $1, true)",
+                       ACCOUNT)
+    await pool.execute(sql)
+    assert await pool.fetchval(role) == "cbc_design"
+    await pool.execute("UPDATE rm_groups SET role = 'cbc' WHERE group_tg_id = 5076808339")
+    await pool.execute(sql)
+    assert await pool.fetchval(role) == "cbc"
