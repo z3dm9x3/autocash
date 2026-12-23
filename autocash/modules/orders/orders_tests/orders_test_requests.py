@@ -24,8 +24,18 @@ from autocash.core.telegram.api import CLEAR_REACTION, RawEvent
 from autocash.modules.api import Services
 from autocash.modules.cashcard import CK_ok
 from autocash.modules.orders import orders_requests as R
+from autocash.modules.orders.orders_contract import find_orders
 from autocash.modules.orders.orders_module import OrdersModule
-from autocash.modules.orders.orders_tests.orders_test_live import BOT, DEV, DOP, WW, live_cfg, request, withdrawal
+from autocash.modules.orders.orders_tests.orders_test_live import (
+    BOT,
+    DEV,
+    DOP,
+    WW,
+    live_cfg,
+    receipt,
+    request,
+    withdrawal,
+)
 from autocash.modules.players import players_contract
 from autocash.modules.players.players_module import PlayersModule
 from autocash.modules.role_manager.RM_module import RoleManagerModule
@@ -459,3 +469,144 @@ async def test_rq_takes_no_request_from_a_bot_or_an_account_of_the_pool(
     fake.post(DOP, CASHIER, "реквизиты", reply_to=mid)  # a human of the staff
     await wait_for(lambda: _eq(lambda: count_requests(app), 1), timeout=30, what="the request of the cashier")
     assert await pool.fetchval("SELECT requested_by FROM orders_requests") == CASHIER
+
+
+# ---- /rq <type> <number> (D-ORDERS-30) ----------------------------------------------------------------------------
+def test_the_type_of_the_command_is_first_or_last() -> None:
+    assert R.command(["видео", "156839"], WORDS) == ("video", ["156839"])
+    assert R.command(["156839", "Видео"], WORDS) == ("video", ["156839"])
+    assert R.command(["разделение", "чека", "sj6q"], WORDS) == ("split_receipt", ["sj6q"])
+    assert R.command(["sj6q", "5551", "разделить", "чек"], WORDS) == ("split_receipt", ["sj6q", "5551"])
+    assert R.command(["sj6q", "чек"], WORDS) == ("receipt", ["sj6q"])
+    assert R.command(["видео"], WORDS) is None  # no number
+    assert R.command(["156839"], WORDS) is None
+    assert R.command(["фото", "156839"], WORDS) is None
+    assert R.command([], WORDS) is None
+
+
+async def take(app: App, chat: int, msg: int, text: str, at: datetime) -> None:
+    assert await app.db.pool.fetchval(
+        "SELECT orders_take_card($1, $2, $3, NULL, $4, NULL, NULL, NULL, $5, 'scan', NULL)",
+        chat, msg, BOT, at, text) is not None
+
+
+async def test_rq_by_hand_sends_while_the_switch_is_off(
+        app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any]) -> None:
+    app, mod = await req_app(app_factory, fake, config)
+    pool = app.db.pool
+    card = fake.post(DOP, BOT, request(DEP, P1, 5551))
+    await wait_for(lambda: pool.fetchval("SELECT count(*) FROM orders_deposit_messages WHERE deposit_id = $1", DEP),
+                   timeout=30, what="the deposit")
+    auto = await new_request(app, kind="mail")  # left by the time /rq was on: must not go now
+    assert not app.switches.is_on("rq")
+
+    fake.post(LOGS, CASHIER, f"/rq видео {DEP}")  # no rights
+    await ask_rq(fake, "/rq видео 999999", "❌ Заявка 999999 не найдена")
+    await ask_rq(fake, "/rq фото 999999", "/rq <тип> <номер>")
+    assert await count_requests(app) == 1
+
+    await ask_rq(fake, f"/rq видео {DEP}", f"✅ Реквест видео отправляется, итог — в logs. Депозит {DEP}")
+    r = await pool.fetchrow("SELECT * FROM orders_requests WHERE type = 'video'")
+    assert (r["kind"], r["order_id"], r["requested_by"], r["chat_id"], r["msg_id"], r["seen_by"], r["tg_id"],
+            r["manual"]) == ("dep", str(DEP), DEV, DOP, card.id_for(ACCOUNT), ACCOUNT, P1, True)
+    await wait_for(lambda: any(t.startswith("[Orders] ⚠️ Реквест видео") for _, t in sent_by(fake, LOGS)),
+                   timeout=30, what="the card of the request")
+    # the other order of the words, the same request: nothing new
+    await ask_rq(fake, f"/rq {DEP} видео", "⚠️ Реквест видео уже отправляется")
+    assert await count_requests(app) == 2
+
+    svc, drafts = stub(app, mod, {ACCOUNT: "user"})
+    mod.services = svc
+    await mod.periodic()  # the switch is off: only the one by hand
+    assert (await row(app, r["id"]))["status"] == "sending"
+    assert (await row(app, auto))["status"] == "requested"
+    assert {d.text for d in drafts if (d.dedup_key or "").startswith("orq:")} == {"реквест видео"}
+    # asked by hand, the one left before goes too
+    await ask_rq(fake, f"/rq почта {DEP}", "✅ Реквест почта отправляется")
+    await mod.periodic()
+    assert (await row(app, auto))["status"] == "sending"
+    await pool.execute("UPDATE orders_requests SET status = 'waiting' WHERE id = $1", auto)
+    await ask_rq(fake, f"/rq почта {DEP}", "⚠️ Реквест почта уже отправлен, ждёт ответа")
+
+
+async def test_rq_by_the_code_of_a_withdrawal_asks_when_it_is_not_the_only_one(
+        app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any]) -> None:
+    app, _ = await req_app(app_factory, fake, config)
+    pool = app.db.pool
+    now = datetime.now(UTC).replace(microsecond=0)
+    await take(app, WW, 11, withdrawal(P1, 5551), now - timedelta(days=2))
+    await take(app, WW, 12, withdrawal(P1, 5551), now - timedelta(days=1))  # the code typed again: the latest card
+    await ask_rq(fake, "/rq реквизиты aB1C", "✅ Реквест реквизиты отправляется")  # the case aside
+    r = await pool.fetchrow("SELECT * FROM orders_requests")
+    assert (r["kind"], r["order_id"], r["type"], r["tg_id"]) == ("ww", f"{WW}:12", "requisites", P1)
+
+    await take(app, WW, 13, withdrawal(P2, 7772), now)  # the same code of another player
+    text = await ask_rq(fake, "/rq видео Ab1c", "подходит заявок — 2")
+    assert "MelID 7772" in text and "MelID 5551" in text and "/rq видео Ab1c 7772" in text
+    assert await count_requests(app) == 1  # nothing is sent by a guess
+    await ask_rq(fake, "/rq Ab1c 5551 видео", "✅ Реквест видео отправляется")
+    await ask_rq(fake, f"/rq видео Ab1c {P2}", "✅ Реквест видео отправляется")
+    await ask_rq(fake, "/rq видео Ab1c 1234", "❌ Заявка Ab1c не найдена у игрока 1234")
+    assert {(r["order_id"], r["tg_id"]) for r in await pool.fetch(
+        "SELECT * FROM orders_requests WHERE type = 'video'")} == {(f"{WW}:12", P1), (f"{WW}:13", P2)}
+
+
+async def test_search_one_format_for_deposits_and_withdrawals(
+        app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any]) -> None:
+    app, _ = await req_app(app_factory, fake, config)
+    pool = app.db.pool
+    now = datetime.now(UTC).replace(microsecond=0)
+    await take(app, DOP, 21, request(DEP, P1, 5551), now - timedelta(hours=2))
+    await take(app, DOP, 22, receipt(DEP, P1, 5551), now - timedelta(hours=1))
+    await take(app, WW, 23, withdrawal(P2, 7772).replace("Ab1c", str(DEP)), now)  # digits typed as a code
+    ww, dep = await find_orders(pool, f"#{DEP}")
+    assert (dep.kind, dep.number, dep.order_id, dep.msg_id, dep.tg_id, dep.mel_id, float(dep.amount)) == \
+        ("dep", str(DEP), str(DEP), 22, P1, "5551", 442.64)  # the last card
+    assert (ww.kind, ww.order_id, ww.mel_id, float(ww.amount), ww.status) == ("ww", f"{WW}:23", "7772", 7000.0, "none")
+    assert await find_orders(pool, str(DEP), kind="dep") == [dep]
+    assert await find_orders(pool, str(DEP), player="7772") == [ww]
+    assert await find_orders(pool, f"https://t.me/c/{str(DOP)[4:]}/21") == [dep]
+    assert await find_orders(pool, f"t.me/c/{str(WW)[4:]}/23") == [ww]
+    for nothing in ("", "нет", "9" * 30, "²", "t.me/c/1/2"):
+        assert await find_orders(pool, nothing) == []
+    await ask_rq(fake, f"/rq чек {DEP}", "подходит заявок — 2")
+    await ask_rq(fake, f"/rq чек депозит {DEP}", "✅ Реквест чек отправляется")
+
+
+async def test_the_card_of_a_basic_group_and_a_request_without_a_dove(
+        app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any]) -> None:
+    app, mod = await req_app(app_factory, fake, config)
+    pool = app.db.pool
+    basic = -4001
+    at = datetime.now(UTC).replace(microsecond=0)
+    for msg in (31, 45):  # one card, a number per account
+        await take(app, basic, msg, withdrawal(P1, 5551), at)
+    svc, drafts = stub(app, mod, {ACCOUNT: "user", ACC2: "user"})
+    svc = dataclasses.replace(svc, chats=lambda: {basic: ([ACCOUNT, ACC2], "ww"),
+                                                     INFO: ([ACCOUNT], "info")})
+    order, = await find_orders(pool, "Ab1c")
+    assert order.msg_id == 31
+    assert await R.card_of(svc, order) == (31, None)  # nobody of the pool is known to have it
+    async with app.db.pool.acquire() as conn:
+        await app.db.ensure_partitions(conn, [at.timestamp()])
+        for account, msg, date in ((ACCOUNT, 31, at - timedelta(minutes=5)), (ACC2, 45, at)):
+            # ACCOUNT has another message under the number 31
+            await conn.execute(
+                "INSERT INTO messages (scope_id, chat_id, msg_id, version, msg_date, trace_id, account_id, event, "
+                "policy, origin, sender_id, received_at) VALUES ($1, $2, $3, 1, $4, gen_random_uuid(), $1, 'new', "
+                "'full', 'external', $5, now())", account, basic, msg, date, BOT)
+    assert await R.card_of(svc, order) == (45, ACC2)
+
+    async with pool.acquire() as conn:
+        rid, state = await R.ask(svc, conn, order, "video", DEV, (31, None))
+    assert state == "new"
+    await R.tick(svc, R.RequestsConfig(), manual_only=True)
+    await deliver(app, f"orq:{rid}:info:text", 900)
+    await R.tick(svc, R.RequestsConfig(), manual_only=True)
+    r = await row(app, rid)
+    if r["status"] == "sending":
+        await deliver(app, f"orq:{rid}:info:cmd", 901)
+        await R.tick(svc, R.RequestsConfig(), manual_only=True)
+        r = await row(app, rid)
+    assert (r["status"], r["sent_via"]) == ("done", "info") and r["closed_at"] is not None
+    assert not any(d.action == "react" for d in drafts)

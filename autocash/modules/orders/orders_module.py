@@ -21,6 +21,7 @@ from pydantic import BaseModel
 
 from autocash.core.commands import render
 from autocash.core.commands.rights import can_run, deny
+from autocash.core.logcard import msg_url
 from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.core.record import MessageRecord
 from autocash.core.telegram.api import RawEvent
@@ -33,6 +34,7 @@ from autocash.modules.orders import (
     orders_paid,
     orders_reactions,
     orders_requests,
+    orders_search,
     orders_sheet,
     orders_store,
 )
@@ -46,7 +48,9 @@ NAME = "orders"
 COMMAND = "dev"
 ORDERS_COMMAND = "orders"  # /orders banklist (D-ORDERS-13)
 STAT_COMMANDS = ["ors", "stat"]  # the statistics of a kassa (ORS, D-ORDERS-18): both names give the same card
-RQ_COMMAND = orders_requests.SWITCH  # /rq on | off | (state): the requests to players (D-ORDERS-29)
+# /rq on | off | (state): the requests to players (D-ORDERS-29); /rq <type> <number>: one by hand (D-ORDERS-30)
+RQ_COMMAND = orders_requests.SWITCH
+RQ_LIST = 5  # orders shown when the number fits several
 RQ_ROLES = frozenset({"admin", "dev"})
 RQ_TITLE = "Реквесты игрокам"
 ORDERS_HELP = "Команды:\n/orders banklist — банки, которые указывали игроки в выводах (без алиасов)"
@@ -158,9 +162,9 @@ class OrdersModule(Module):
 
     async def periodic(self) -> None:
         cfg = self.cfg()
-        if cfg.requests.enabled and self.svc.switches.is_on(RQ_COMMAND):  # off: the watchdog sends nothing
+        if cfg.requests.enabled:  # /rq off: only the requests made by hand are sent (D-ORDERS-30)
             try:
-                await orders_requests.tick(self.svc, cfg.requests)
+                await orders_requests.tick(self.svc, cfg.requests, manual_only=not self.svc.switches.is_on(RQ_COMMAND))
             except Exception as exc:  # the sweeps below go on
                 log.exception("orders: the requests to players")
                 self.svc.error("orders.requests", exc=exc)
@@ -272,22 +276,70 @@ class OrdersModule(Module):
                 prefer_account=rec.account_id))
 
     async def _rq(self, rec: MessageRecord, ctx: Context) -> None:
-        """/rq on | off | (state): the switch of the requests to players, admin and dev (D-ORDERS-29)."""
+        """/rq on | off | (state): the switch of the requests to players (D-ORDERS-29); /rq <type> <number> - one by
+        hand (D-ORDERS-30). Admin and dev."""
         rt = self.svc.runtime()
         if rt.directory.user_role(rec.sender_id) not in RQ_ROLES:
             deny(self.svc.notify, rt, rec.sender_id, rec.chat_id, RQ_COMMAND)  # the chat gets nothing (D-RM-8)
             ctx.finish(Status.CANCELLED, Reason.ACCESS_DENIED)
             return
-        args = [str(a).lower() for a in rec.fields.get("args") or []]
-        word = args[0] if args else ""
+        args = [str(a) for a in rec.fields.get("args") or []]
+        word = args[0].lower() if args else ""
         if word in ("on", "off"):
             changed = await self.svc.switches.set(RQ_COMMAND, word == "on", rec.sender_id)  # the card: the registry's
             text = rq_state(self.svc, "" if changed else "уже ")
         elif word == "":
             text = rq_state(self.svc)
         else:
-            text = RQ_HELP
+            await self._rq_ask(rec, ctx, args)
+            return
         ctx.reply(text, rule=f"command.{RQ_COMMAND}", kind="command_reply")
+
+    async def _rq_ask(self, rec: MessageRecord, ctx: Context, args: list[str]) -> None:
+        """/rq <type> <number> [MelID | TGID] [депозит | вывод], the type first or last (D-ORDERS-30)."""
+        cfg = self.cfg()
+        rule = f"command.{RQ_COMMAND}"
+
+        def answer(text: str, private: bool = False) -> None:
+            reply = ctx.reply(render.clip(text), rule=rule, kind="command_reply")
+            if private and cfg.delete_after_s > 0:  # players' data, as /dev (D-ORDERS-7)
+                reply.delete_after_s = cfg.delete_after_s
+
+        parsed = orders_requests.command(args, cfg.requests.aliases)
+        if parsed is None:
+            answer(RQ_HELP)
+            return
+        kind, rest = parsed
+        sides = {RQ_KINDS[a.lower()] for a in rest if a.lower() in RQ_KINDS}
+        rest = [a for a in rest if a.lower() not in RQ_KINDS]
+        player = rest[1] if len(rest) == 2 else None
+        if not 1 <= len(rest) <= 2 or len(sides) > 1 or (player is not None and not player.isdigit()):
+            answer(RQ_HELP)
+            return
+        if not cfg.requests.enabled:
+            answer("❌ Реквесты выключены в конфигурации (requests.enabled).")
+            return
+        number, pool = rest[0], self.svc.db.pool
+        found = orders_search.distinct(await orders_search.find(pool, number, player=player,
+                                                                kind=next(iter(sides), None)))
+        if not found:
+            answer(f"❌ Заявка {number} не найдена" + (f" у игрока {player}" if player else ""))
+            return
+        if len(found) > 1:
+            answer(_rq_choice(number, orders_requests.NAMES[kind], found), private=True)
+            return
+        order = found[0]
+        if order.tg_id is None:
+            answer(f"❌ {_order_name(order)}: на карточке нет TGID игрока, отправить некому")
+            return
+        card = await orders_requests.card_of(self.svc, order)
+        assert rec.sender_id is not None  # an admin or a dev
+        async with ctx.tx() as conn:
+            rid, state = await orders_requests.ask(self.svc, conn, order, kind, rec.sender_id, card)
+            answer(_rq_answer(order, orders_requests.NAMES[kind], state, dove=card[1] is not None))
+        if ctx.tx_state == "committed" and state == "new":
+            orders_requests.announce(self.svc, rid, kind, order.kind, order.order_id, rec.sender_id, order.chat_id,
+                                     card[0])
 
     async def _stat_prepare(self, rec: MessageRecord, args: list[str], cfg: OrdersConfig) -> None:
         """«Подготавливаю отчёт по КАССА...» goes out at once, before the card is counted (ORS, D-ORDERS-18)."""
@@ -363,7 +415,48 @@ def _period(found: Found) -> str:
 
 
 RQ_HELP = ("/rq on — включить реквесты игрокам (только заявки, появившиеся после включения)\n"
-           "/rq off — выключить\n/rq — состояние")
+           "/rq off — выключить\n/rq — состояние\n"
+           "/rq <тип> <номер> — отправить реквест по одной заявке, работает и при выключенных "
+           "(можно и /rq <номер> <тип>)\n"
+           "Тип: видео, выписка, чек, почта, разделение чека, реквизиты\n"
+           "Номер: Deposit ID, код вывода или ссылка на карточку\n"
+           "Подошло несколько заявок — добавьте MelID или TGID игрока: /rq видео sj6q 5550001234; "
+           "или слово депозит / вывод")
+RQ_KINDS = {"депозит": orders_search.DEPOSIT, "вывод": orders_search.WITHDRAWAL}
+
+
+def _order_name(o: orders_search.Order) -> str:
+    return f"{'Депозит' if o.kind == orders_search.DEPOSIT else 'Вывод'} {o.number}"
+
+
+def _order_line(o: orders_search.Order) -> str:
+    marks = DEPOSIT_MARK if o.kind == orders_search.DEPOSIT else WITHDRAWAL_MARK
+    parts = [_order_name(o), _when(o.at), f"{_money(o.amount)} ₽", marks.get(o.status, o.status),
+             f"MelID {o.mel_id or '—'}", f"TGID {o.tg_id or '—'}", o.kassa or "", msg_url(o.chat_id, o.msg_id) or ""]
+    return " · ".join(p for p in parts if p)
+
+
+def _rq_choice(number: str, name: str, found: list[orders_search.Order]) -> str:
+    lines = [f"⚠️ {number}: подходит заявок — {len(found)}. Реквест не отправлен, уточните:"]
+    lines += [f"{n}. {_order_line(o)}" for n, o in enumerate(found[:RQ_LIST], 1)]
+    if len(found) > RQ_LIST:
+        lines.append(f"… и ещё {len(found) - RQ_LIST}, показаны последние")
+    top = found[0]
+    if len({o.kind for o in found}) > 1 and len({o.mel_id for o in found}) == 1:
+        lines.append(f"Например: /rq {name} {number} вывод")
+    else:
+        lines.append(f"Например: /rq {name} {number} {top.mel_id or top.tg_id or '<MelID>'}")
+    return "\n".join(lines)
+
+
+def _rq_answer(o: orders_search.Order, name: str, state: str, dove: bool) -> str:
+    order = f"{_order_name(o)} от {_when(o.at)}" + (f", {o.kassa}" if o.kassa else "")
+    if state == "waiting":
+        return f"⚠️ Реквест {name} уже отправлен, ждёт ответа. {order}"
+    if state in ("requested", "sending"):
+        return f"⚠️ Реквест {name} уже отправляется. {order}"
+    tail = "" if dove else "\n🕊 не будет: карточки нет у аккаунтов пула, после отправки реквест закроется сам"
+    return f"✅ Реквест {name} отправляется, итог — в logs. {order}{tail}"
 
 
 def rq_state(svc: Services, already: str = "") -> str:

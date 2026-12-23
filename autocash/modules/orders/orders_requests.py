@@ -18,6 +18,10 @@ kept. The 🕊 taken away from that message closes the request (`on_reaction`): 
 The switch `/rq on|off` (D-ORDERS-29, the registry of the core D-CORE-1), off by default: off - no capture and the
 watchdog sends nothing (the rows stay). On - only orders first seen (their earliest stored message) at or after the
 moment it was last turned on; the author must be a human of the staff, never a bot or an account of the pool.
+
+`/rq <type> <number>` (D-ORDERS-30, `ask`): a request by hand on any order found by orders_search; it is `manual` - sent
+with the switch off too. The 🕊 goes on the card of the order by an account that has it (`card_of`); no such account -
+the request is closed (`done`) as soon as it is sent.
 """
 
 from __future__ import annotations
@@ -39,6 +43,7 @@ from autocash.core.record import MessageRecord
 from autocash.core.telegram.api import RawEvent
 from autocash.modules.autosup_1_0 import AS_contract
 from autocash.modules.informator import IF_contract
+from autocash.modules.orders.orders_search import Order
 
 log = logging.getLogger(__name__)
 
@@ -115,6 +120,17 @@ def match(text: str, aliases: dict[str, list[str]]) -> list[str]:
     return found
 
 
+def command(args: list[str], aliases: dict[str, list[str]]) -> tuple[str, list[str]] | None:
+    """«/rq <type> <rest>» or «/rq <rest> <type>»: (type, rest); None - no type at either end or nothing besides it."""
+    word = dict(_pairs(aliases))
+    for size in range(len(args) - 1, 0, -1):  # the longest words first: «разделение чека»
+        for head, rest in ((args[:size], args[size:]), (args[-size:], args[:-size])):
+            kind = word.get(normalize(" ".join(head)))
+            if kind is not None:
+                return kind, rest
+    return None
+
+
 def wants(record: MessageRecord, cfg: RequestsConfig) -> bool:
     """A live new answer in a group with a request word (the role and the order are looked at in `capture`)."""
     return (cfg.enabled and record.chat_id < 0 and record.reply_to is not None and record.event == "new"
@@ -187,12 +203,61 @@ async def capture(svc: Any, rec: MessageRecord, ctx: Any, cfg: RequestsConfig,
     if ctx.tx_state != "committed":
         return []
     for rid, t in made:
-        svc.notify(logcard.card(MODULE, f"Реквест {NAMES[t]}", logcard.NOTICE)
-                   .row("заявка", _order_text(kind, order))
-                   .row("кто", User(rec.sender_id))
-                   .row("сообщение", Msg("сообщение", rec.chat_id, rec.reply_to)),
-                   dedup_key=f"orq:{rid}:new")
+        announce(svc, rid, t, kind, order, rec.sender_id, rec.chat_id, rec.reply_to)
     return [rid for rid, _ in made]
+
+
+def announce(svc: Any, rid: int, kind: str, side: str, order: str, who: int, chat_id: int, msg_id: int) -> None:
+    """The card of a new request in logs."""
+    svc.notify(logcard.card(MODULE, f"Реквест {NAMES[kind]}", logcard.NOTICE)
+               .row("заявка", _order_text(side, order))
+               .row("кто", User(who))
+               .row("сообщение", Msg("сообщение", chat_id, msg_id)),
+               dedup_key=f"orq:{rid}:new")
+
+
+async def card_of(svc: Any, order: Order) -> tuple[int, int | None]:
+    """(message, account): the card of the order as an account of the pool sees it, the 🕊 goes there. A basic group
+    numbers its messages per account, so the account is the one that got that very message (its number and its date);
+    none - (the card, None). In a supergroup any member will do."""
+    users = {a for a, k in svc.accounts().items() if k == "user"}
+    members = [a for a in (svc.chats().get(order.chat_id) or ([], None))[0] if a in users]
+    if str(order.chat_id).startswith("-100"):
+        return order.msg_id, (min(members) if members else None)
+    if not members:
+        return order.msg_id, None
+    cards = ("SELECT chat_id, msg_id, message_date FROM orders_deposit_messages WHERE deposit_id = $1::text::bigint "
+             "AND chat_id = $2 AND kind IN ('request', 'receipt')" if order.kind == "dep" else
+             "SELECT chat_id, msg_id, message_date FROM orders_withdrawals WHERE chat_id = $2 "
+             "AND orders_ww_main(chat_id, msg_id) = $1::text::bigint AND message_date = "
+             "(SELECT message_date FROM orders_withdrawals WHERE chat_id = $2 AND msg_id = $1::text::bigint)")
+    row = await svc.db.pool.fetchrow(
+        f"SELECT c.msg_id, m.account_id FROM ({cards}) c JOIN messages m ON m.chat_id = c.chat_id "
+        "AND m.msg_id = c.msg_id AND m.msg_date = c.message_date AND m.account_id = ANY($3::bigint[]) "
+        "ORDER BY c.message_date DESC, m.account_id LIMIT 1",
+        order.number if order.kind == "dep" else str(order.msg_id), order.chat_id, members)
+    return (int(row["msg_id"]), int(row["account_id"])) if row is not None else (order.msg_id, None)
+
+
+async def ask(svc: Any, conn: Any, order: Order, kind: str, who: int, card: tuple[int, int | None]) -> tuple[int, str]:
+    """A request by hand, in the transaction of the command: (its id, "new" | "taken" | the status of the active one).
+    An active one not sent yet becomes `manual` ("taken"): with /rq off it would lie there."""
+    msg, seen_by = card
+    rid = await conn.fetchval(
+        "INSERT INTO orders_requests (kind, order_id, type, requested_by, chat_id, msg_id, seen_by, tg_id, manual) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true) ON CONFLICT DO NOTHING RETURNING id",
+        order.kind, order.order_id, kind, who, order.chat_id, msg, seen_by, order.tg_id)
+    if rid is not None:
+        return int(rid), "new"
+    row = await conn.fetchrow(
+        "SELECT id, status, manual FROM orders_requests WHERE kind = $1 AND order_id = $2 AND type = $3 "
+        "AND status IN ('requested', 'sending', 'waiting') FOR UPDATE", order.kind, order.order_id, kind)
+    if row is None:
+        raise RuntimeError("the active request was closed at this moment")  # the queue repeats the command
+    if row["status"] != "waiting" and not row["manual"]:
+        await conn.execute("UPDATE orders_requests SET manual = true WHERE id = $1", row["id"])
+        return int(row["id"]), "taken"
+    return int(row["id"]), str(row["status"])
 
 
 def _order_text(kind: str, order: str) -> Any:
@@ -203,10 +268,12 @@ def _order_text(kind: str, order: str) -> Any:
 
 
 # ---- the watchdog ------------------------------------------------------------------------------------------------
-async def tick(svc: Any, cfg: RequestsConfig) -> None:
-    """One pass over the requests being sent, then the 🕊 of the sent ones."""
+async def tick(svc: Any, cfg: RequestsConfig, *, manual_only: bool = False) -> None:
+    """One pass over the requests being sent, then the 🕊 of the sent ones. `manual_only`: /rq is off - only the
+    requests of «/rq <type> <number>» go."""
     pool = svc.db.pool
-    for row in await pool.fetch("SELECT * FROM orders_requests WHERE status IN ('requested', 'sending') ORDER BY id"):
+    for row in await pool.fetch("SELECT * FROM orders_requests WHERE status IN ('requested', 'sending') "
+                                "AND (manual OR NOT $1) ORDER BY id", manual_only):
         try:
             await _step(svc, cfg, dict(row))
         except Exception as exc:
@@ -339,11 +406,12 @@ async def _bot(svc: Any, cfg: RequestsConfig, r: dict[str, Any], text: str) -> b
 
 async def _success(svc: Any, cfg: RequestsConfig, r: dict[str, Any], via: str, to: int) -> None:
     done = await svc.db.pool.fetchval(
-        "UPDATE orders_requests SET status = 'waiting', sent_via = $2, sent_to = $3, sent_at = now(), "
+        "UPDATE orders_requests SET status = CASE WHEN seen_by IS NULL THEN 'done' ELSE 'waiting' END, "
+        "closed_at = CASE WHEN seen_by IS NULL THEN now() END, sent_via = $2, sent_to = $3, sent_at = now(), "
         "try_key = NULL WHERE id = $1 AND status = 'sending' RETURNING id", r["id"], via, to)
     if done is None:
         return
-    if svc.outbox is not None:
+    if svc.outbox is not None and r["seen_by"] is not None:
         await svc.outbox(OutboundDraft(
             chat_id=int(r["chat_id"]), text=cfg.reaction, rule="orders.request.dove", kind="notify", action="react",
             target_msg_id=int(r["msg_id"]), via_account=int(r["seen_by"]), priority=cfg.priority,
@@ -353,6 +421,8 @@ async def _success(svc: Any, cfg: RequestsConfig, r: dict[str, Any], via: str, t
             .row("реквест", f"{NAMES[r['type']]} · ", _order_text(r["kind"], r["order_id"])))
     card.row("канал", *(channel if isinstance(channel, list) else [channel]))
     card.row("кому", User(to)).row("бот", "да" if r["bot"] else "нет")
+    if r["seen_by"] is None:
+        card.row("🕊", "не поставить: карточки нет у аккаунтов пула, реквест закрыт")
     svc.notify(card, dedup_key=f"orq:{r['id']}:sent")
 
 

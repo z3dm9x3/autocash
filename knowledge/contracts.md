@@ -51,7 +51,7 @@ Definition of Done (AGENTS.md, правило 7); сторож сам наход
 |---|---|---|---|
 | ticket_system | `TS_contract.py` | `find_open`, `open`, `take`, `said`, `update`, `close`, `merge`; `mark`, `AUTO`, `MANUAL`, `deposit_key`, `withdrawal_key`; `find`, `Withdrawal`, `code_candidates` | AS 1.0 (`AS_engine`), Cashcard (`CK_eyes`) |
 | autosup_1_0 | `AS_contract.py` | обращения бота, движок для botsup (`bound`, `CHANNELS`, `fields_of`), стек «Назад», debug, `drive`, `pick`; шаблон в ЛС: `send_template` (под замком диалога D-AS-47), `template_state`, `cancel_template` | бот, botsup; orders (реквесты, D-ORDERS-28) |
-| orders | `orders_contract.py` | `cashiers`, `find_kassa`, `media_name`, `settle_cards` | AS 1.0, RM, SS |
+| orders | `orders_contract.py` | `cashiers`, `find_kassa`, `media_name`, `settle_cards`; поиск заявки: `find_orders`, `distinct_orders`, `Order` (D-ORDERS-30) | AS 1.0, RM, SS |
 | players | `players_contract.py` | `add_link`, `note_name`, `idents`, `resolve`, `heal` | orders, AS 1.0 |
 | role_manager | `RM_contract.py` | `bare`, `SERVICE_USERS` | AS 1.0, AW, бот |
 | combinator/CBC | `CBC_contract.py` (в папке подмодуля; сторож понимает контракт подмодуля) | `targets`, `target`, `compose`, `create`, `cancel`, `content_runs`, `pics`, `pic_card`, `texts`, `text`, `links`, `link`, `add_text`, `add_pic`, `add_link`, `add_source`, `address_of`, `channel_ready`, `db_group`, `add_forwarded_text`, `is_v4`, `rule` (`CBC_rule`), `mailings` (`CBC_mailings`) (Content, D-BOT-10, D-BOT-12, D-CBC-18) | бот |
