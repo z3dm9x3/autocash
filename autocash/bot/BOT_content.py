@@ -24,6 +24,7 @@ log = logging.getLogger(__name__)
 CANCEL = re.compile(r"^\s*[№#]?\s*(\d+)\s+отмена\s*$", re.IGNORECASE)
 _CLOCK = re.compile(r"^\s*(\d{1,2})(?::(\d{2}))?\s*$")
 _LINK = re.compile(r"^(?:https?://\S+|t\.me/\S+|@[A-Za-z]\w{3,})$", re.IGNORECASE)
+_DOMAIN = re.compile(r"^(?:[\w-]+\.)+[^\W\d_]{2,}(?::\d+)?(?:[/?#]\S*)?$")
 LIMIT = 4000  # the list in one message of Telegram
 INBOX_KEEP = timedelta(days=7)
 
@@ -48,6 +49,38 @@ def link_of(text: str) -> tuple[bool, str | None]:
     if text.startswith("@"):
         return True, f"https://t.me/{text[1:]}"
     return True, text if text.lower().startswith("http") else f"https://{text}"
+
+
+def links_of(text: str) -> tuple[bool, str | None, list[dict[str, str]]]:
+    """The answer to «Пришлите ссылку» (D-BOT-17): (it is an answer, the link, the links by emoji). A line is
+    «👀 link.com» (an emoji once) or a link with no emoji (one at most); «-» - no links."""
+    ok, link = link_of(text)
+    if ok:
+        return True, link, []
+    link = None
+    by_emoji: list[dict[str, str]] = []
+    for line in filter(None, map(str.strip, text.splitlines())):
+        head = C.links_by_emoji.leading(line)
+        url = _url_of(head[1] if head is not None else line)
+        if url is None:
+            return False, None, []
+        if head is None:
+            if link is not None:
+                return False, None, []
+            link = url
+            continue
+        if any(C.links_by_emoji.bracket_of(x["e"]) == C.links_by_emoji.bracket_of(head[0]) for x in by_emoji):
+            return False, None, []
+        by_emoji.append({"e": head[0], "url": url})
+    return link is not None or bool(by_emoji), link, by_emoji
+
+
+def _url_of(text: str) -> str | None:
+    """A link; «link.com» with no https:// is one here."""
+    ok, link = link_of(text)
+    if ok:
+        return link
+    return f"https://{text}" if _DOMAIN.match(text) else None
 
 
 def source_of(text: str, media_type: str | None) -> tuple[str, str | None]:

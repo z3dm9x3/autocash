@@ -6,8 +6,9 @@ post) that is made confirmed (state queued): CBC sends it as any post (`CBC_modu
 cbcdb from the dialog of the bot (`_cards`), «N отмена» in the bot asks CBC to take it off (`cancel_req`).
 
     targets(pool) / target(pool, code)       the addresses, in their order
-    compose(target, plain, entities, link)   the text as it goes: to the bot - the link on «Участвовать» (added at the
-                                             end if the text has none); to a channel - the button «Участвовать»
+    compose(target, plain, entities, link)   the text as it goes: to the bot - the link on «Участвовать» if the text
+                                             has it; to a channel - the button «Участвовать»; the links by emoji
+                                             (`links_by_emoji`, CBC_links) are parts of the text anywhere
     pics(pool, n) / pic_card(pool, id)       the pictures of CBC to choose from; the card of one (for a preview)
     design_series(svc) / design_card(pool, series)  «Актуал матч» (D-CBC-19): the series to choose from; the card of
                                              the picture a send would take now
@@ -25,6 +26,7 @@ cbcdb from the dialog of the bot (`_cards`), «N отмена» in the bot asks 
     content_runs(pool)                       the mailings of Content not finished: the list of the bot
     is_v4(svc) / rule / mailings             Content 4.0 (D-CBC-18): is it on; the regularity (CBC_rule); the named
                                              mailings and their commands (CBC_mailings)
+    edit / change(pool, ...)                 a mailing edited in the bot (CBC_edit, D-CBC-20)
 """
 
 from __future__ import annotations
@@ -33,13 +35,15 @@ import asyncio
 import json
 import re
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any
 
 import asyncpg
 
 from autocash.modules.combinator.CBC import CBC_design as design
+from autocash.modules.combinator.CBC import CBC_edit as edit
+from autocash.modules.combinator.CBC import CBC_links as links_by_emoji
 from autocash.modules.combinator.CBC import CBC_mailings as mailings
 from autocash.modules.combinator.CBC import CBC_publish as P
 from autocash.modules.combinator.CBC import CBC_rule as rule  # noqa: F401 - a part of the contract
@@ -84,6 +88,8 @@ class Composed:
     entities: Entities
     link: str | None  # the link put into the text (to the bot)
     button_url: str | None  # the link of the button (to a channel)
+    src_entities: Entities = field(default_factory=list)  # as typed, before the links
+    elinks: links_by_emoji.ELinks = field(default_factory=list)  # the links by emoji, in `entities` already
 
     def shown(self) -> tuple[str, Entities]:
         """The text exactly as it goes out."""
@@ -176,25 +182,34 @@ async def target(pool: Any, code: str) -> Target | None:
     return _target(row) if row is not None else None
 
 
-def compose(tgt: Target, plain: str, entities: Entities, link: str | None) -> Composed:
-    """The text of a mailing (customer 2026-12-15): no link («-») - as it is; to a channel - a button with the link;
-    to the bot - «Участвовать» of the text becomes the link (a link already on it goes), none - added at the end.
-    The links of a text of CBC (`nullink`) get the link too; with no link they are words."""
+def compose(tgt: Target, plain: str, entities: Entities, link: str | None,
+            elinks: links_by_emoji.ELinks | None = None) -> Composed:
+    """The text of a mailing (customer 2026-12-15, 2026-12-23): no link («-») - as it is; to a channel or a group - a
+    button with the link; to the bot - no button and nothing added: «Участвовать» of the text, if it is there, becomes
+    the link (a link already on it goes). The links of a text of CBC (`nullink`) get the link too; with no link they
+    are words. The links by emoji (`elinks`) are put on their parts of the text and give no button."""
+    src, by_emoji = [dict(e) for e in entities], list(elinks or [])
     ents = [dict(e) for e in entities]
+
+    def made(ents: Entities, button: str | None) -> Composed:
+        return Composed(plain, links_by_emoji.apply(plain, ents, by_emoji), link, button, src, by_emoji)
+
     if link is None:
-        return Composed(plain, [e for e in ents if not (e.get("_") == TEXT_URL and e.get("url") == NULLINK)],
-                        None, None)
+        return made([e for e in ents if not (e.get("_") == TEXT_URL and e.get("url") == NULLINK)], None)
     if tgt.kind == "channel":
-        return Composed(plain, ents, link, link)
-    if not _WORD.search(plain):
-        plain = plain.rstrip() + "\n\n" + BUTTON
+        return made(ents, link)
     for m in _WORD.finditer(plain):
         start, length = units(plain[:m.start()]), units(m.group(0))
         ents = [e for e in ents if not (e.get("_") in (TEXT_URL, URL) and int(e["offset"]) < start + length
                                         and int(e["offset"]) + int(e["length"]) > start)]
         ents.append({"_": TEXT_URL, "offset": start, "length": length, "url": "nullink"})
-    ents.sort(key=lambda e: (int(e["offset"]), -int(e["length"])))
-    return Composed(plain, ents, link, None)
+    return made(ents, None)
+
+
+def link_has_place(composed: Composed) -> bool:
+    """False: the link goes nowhere - no button (a bot) and no word of the text for it."""
+    return composed.link is None or composed.button_url is not None or fill(
+        composed.plain, composed.entities, composed.link)[2] > 0
 
 
 # ---- what CBC has: the choice of the steps ------------------------------------------------------------------------
@@ -342,6 +357,44 @@ _FREE_PIC = ("coalesce((SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM cbc.pics WHERE 
              "WHERE NOT EXISTS (SELECT 1 FROM cbc.pics u WHERE u.id = t.id + 1)))")
 
 
+async def _own_pic(conn: Any, pic: tuple[int, int, str], author: int, bot_id: int, title: str | None) -> int:
+    return int(await conn.fetchval(
+        "INSERT INTO cbc.pics (id, media_type, chat_id, src_msg, author, how, src_account, title) "
+        f"SELECT {_FREE_PIC}, $1, $2, $3, $4, $5, $6, $7 RETURNING id",
+        pic[2] or "photo", pic[0], pic[1], author, HOW, bot_id, title))
+
+
+async def _keep_link(conn: Any, url: str | None, author: int) -> None:
+    """The link of a mailing is a link of CB Content."""
+    if url:
+        await conn.execute("INSERT INTO cbc.links (url, author, how) VALUES ($1, $2, $3) "
+                           "ON CONFLICT (url) DO NOTHING", url, author, HOW)
+
+
+async def change(pool: Any, run_id: int, *, author: int, bot_id: int, composed: Composed,
+                 pic: tuple[int, int, str] | None, pic_id: int | None, pic_src: str | None,
+                 pic_title: str | None = None) -> bool:
+    """A mailing gets a new picture, text and links (as in `create`) at the next tick of CBC; False - it is over."""
+    for attempt in range(5):
+        try:
+            async with pool.acquire() as conn, conn.transaction():
+                values = {"plain": composed.plain, "entities": composed.entities, "link": composed.link,
+                          "src_entities": composed.src_entities, "elinks": composed.elinks,
+                          "button_url": composed.button_url, "pic_id": pic_id, "pic_src": pic_src}
+                if not await edit.ask(conn, run_id, author, values):
+                    return False
+                if pic is not None:
+                    values["pic_id"] = own = await _own_pic(conn, pic, author, bot_id, pic_title)
+                    await conn.execute("UPDATE cbc.pics SET run_id = $2 WHERE id = $1", own, run_id)
+                    await edit.ask(conn, run_id, author, values)
+                await _keep_link(conn, composed.link, author)
+                return True
+        except asyncpg.UniqueViolationError:
+            if attempt == 4:
+                raise
+    raise AssertionError("unreachable")
+
+
 async def create(pool: Any, *, author: int, bot_id: int, tgt: Target, composed: Composed, schedule: Schedule,
                  pic: tuple[int, int, str] | None, now: datetime, tz: str = "Europe/Moscow",
                  pic_id: int | None = None, name: str | None = None, pic_title: str | None = None,
@@ -357,25 +410,24 @@ async def create(pool: Any, *, author: int, bot_id: int, tgt: Target, composed: 
             async with pool.acquire() as conn, conn.transaction():
                 own = None
                 if pic is not None:
-                    own = await conn.fetchval(
-                        "INSERT INTO cbc.pics (id, media_type, chat_id, src_msg, author, how, src_account, title) "
-                        f"SELECT {_FREE_PIC}, $1, $2, $3, $4, $5, $6, $7 RETURNING id",
-                        pic[2] or "photo", pic[0], pic[1], author, HOW, bot_id, pic_title)
+                    own = await _own_pic(conn, pic, author, bot_id, pic_title)
                 run_id = await conn.fetchval(
                     "INSERT INTO cbc.runs (trace_id, kind, chat_id, cmd_msg_id, cmd_account_id, author, command, "
                     "state, how, sched, sday, son, clock, run_at, plain, entities, pic_id, ctarget, button_url, "
-                    "link, confirmed_by, name, rule, pic_src) VALUES ($1::uuid, 'post', $2, 0, $3, $2, '', "
-                    "'queued', $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13, $14, $15, $2, $16, $17::jsonb, $18) "
+                    "link, confirmed_by, name, rule, pic_src, src_entities, elinks) "
+                    "VALUES ($1::uuid, 'post', $2, 0, $3, $2, '', 'queued', "
+                    "$4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13, $14, $15, $2, $16, $17::jsonb, $18, "
+                    "$19::jsonb, $20::jsonb) "
                     "RETURNING id",
                     str(uuid.uuid4()), author, bot_id, HOW, schedule.kind, schedule.day, schedule.on,
                     list(schedule.clock), moment.at, composed.plain, json.dumps(composed.entities, ensure_ascii=False),
                     own if own is not None else pic_id, tgt.code, composed.button_url, composed.link,
-                    name, json.dumps(schedule.rule) if schedule.rule is not None else None, pic_src)
+                    name, json.dumps(schedule.rule) if schedule.rule is not None else None, pic_src,
+                    json.dumps(composed.src_entities, ensure_ascii=False),
+                    json.dumps(composed.elinks, ensure_ascii=False))
                 if own is not None:
                     await conn.execute("UPDATE cbc.pics SET run_id = $2 WHERE id = $1", own, run_id)
-                if composed.link:  # the link of a mailing is a link of CB Content
-                    await conn.execute("INSERT INTO cbc.links (url, author, how) VALUES ($1, $2, $3) "
-                                       "ON CONFLICT (url) DO NOTHING", composed.link, author, HOW)
+                await _keep_link(conn, composed.link, author)
                 return Created(int(run_id), moment.at, own if own is not None else pic_id)
         except asyncpg.UniqueViolationError:
             if attempt == 4:
@@ -407,12 +459,13 @@ class ContentRun:
     name: str | None = None  # a mailing of Content 4.0
     paused: bool = False  # /cbc_stop
     regular: bool = True  # False: once
+    editable: bool = True  # False: made by /cbc, not in the bot
 
 
 async def content_runs(pool: Any) -> list[ContentRun]:
     rows = await pool.fetch(
         "SELECT r.id, r.sched, r.sday, r.son, r.clock, r.run_at, r.pic_id, r.pic_src, r.plain, r.author, "
-        "r.name, r.rule, r.state, r.mail_req, "
+        "r.name, r.rule, r.state, r.mail_req, r.how, "
         "coalesce(t.title, r.ctarget, 'бот кассы (/cbc)') AS title FROM cbc.runs r "
         "LEFT JOIN cbc.content_targets t ON t.code = r.ctarget "
         "WHERE (r.how = $1 OR r.kind = 'post') AND r.state IN ('queued', 'paused') AND r.cancel_req IS NULL "
@@ -423,5 +476,5 @@ async def content_runs(pool: Any) -> list[ContentRun]:
         out.append(ContentRun(int(r["id"]), r["title"] or "?", describe(when, tuple(r["clock"] or ()), None),
                               r["run_at"], r["pic_id"] is not None or r["pic_src"] is not None,
                               first_line(r["plain"] or ""), int(r["author"]),
-                              r["name"], mailings.is_paused(r), when.kind != ONCE))
+                              r["name"], mailings.is_paused(r), when.kind != ONCE, r["how"] == HOW))
     return out

@@ -96,3 +96,21 @@ async def test_polygon_and_not_kassa_groups_have_no_kassa_and_a_new_main_name_re
     await pool.execute("UPDATE orders_cassa_names SET name = 'Blade Pay' WHERE cassa_id = $1 AND pos = 1", blade)
     assert await pool.fetchval("SELECT kassa FROM orders_kassas WHERE chat_id = $1", OTHER) == "Blade Pay"
     assert await pool.fetchval("SELECT active FROM orders_cassa_card WHERE cassa_id = $1", blade) is False
+
+
+async def test_a_prefix_name_takes_the_dop_groups_with_an_addition(
+        app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any]) -> None:
+    app = await orders_app(app_factory, fake, config)
+    pool = app.db.pool
+    favorit = await cassa(pool, "Favorit", "Favorit Cash")
+    await pool.execute("UPDATE orders_cassa_names SET prefix = true WHERE key = 'favorit'")
+    vip = await cassa(pool, "Favorit VIP")  # an exact name of another kassa wins
+    for chat, title, role in ((DOP, "Favorit-4 DOP", "dop"), (POLY, "FAVORIT night dop", "dop"),
+                              (OTHER, "Favorit VIP DOP", "dop"), (WW, "Favorit Cash WW", "ww"),
+                              (SUPPORT, "Favorit-4 WW", "ww")):
+        await group(pool, chat, title, role)
+    rows = {r["chat_id"]: (r["cassa_id"], r["kassa"]) for r in await pool.fetch(
+        "SELECT chat_id, cassa_id, kassa FROM orders_kassas")}
+    assert rows[DOP] == rows[POLY] == rows[WW] == (favorit, "Favorit")
+    assert rows[OTHER] == (vip, "Favorit VIP")
+    assert rows[SUPPORT][0] not in (favorit, vip)  # a WW group: by an exact name only

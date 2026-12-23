@@ -1,9 +1,9 @@
 """«⭐ Content» of the role manager (D-BOT-10) end to end on the fake Telegram: a mailing of the bot is a run of CBC.
 
 A manager with the mark content → «Меню менеджера» → ⭐ Content → «Создать рассылку» → the address → a picture with a
-caption → «Стандартная ссылка» → «В середине дня» → the preview → «Утверждаем» → the run; its picture gets a card in
+caption → a link → «В середине дня» → the preview → «Утверждаем» → the run; its picture gets a card in
 cbcdb, the send goes to the channel from the bot with the button «Участвовать»; the list is pinned in the dialog and
-in the cbc group; «N отмена» takes it off. To the bot of the kassa: a user account sends, the link on «Участвовать».
+in the cbc group; «N отмена» takes it off. To the bot of the kassa: a user account sends, nothing is added (D-BOT-17).
 """
 
 from __future__ import annotations
@@ -116,8 +116,9 @@ async def test_channel_mailing_with_picture(app_factory: AppFactory, fake: FakeT
     bold = [{"_": "MessageEntityBold", "offset": 0, "length": 6}]
     fake.post(MANAGER, MANAGER, "Акция! Забирай бонус", media_type="photo", entities=bold)
     link_msg = await answer(fake, T.ask_link, n)  # a caption is the text: straight to the link
-    await press(fake, link_msg, "dl")
-    await answer(fake, T.ask_freq, n)
+    assert buttons(fake, MANAGER, link_msg) == ["ct:nl", "ct:x"]
+    fake.post(MANAGER, MANAGER, "https://t.me/mbkassa_rucash_bot")
+    link_msg = await answer(fake, T.ask_freq, n)
     await press(fake, link_msg, "f:mid")
     # two messages: the post as it goes, then the schedule in words with the buttons (Content 3.0)
     confirm = await answer(fake, "Каждый день, в 15:30\nАдрес: TESTCASH Promo #5\n"
@@ -208,9 +209,10 @@ async def test_bot_mailing_once_and_rights(app_factory: AppFactory, fake: FakeTe
     fake.post(MANAGER, MANAGER, f"{gone:%d.%m}")
     await answer(fake, T.ask_time, n)
     fake.post(MANAGER, MANAGER, f"{gone:%H:%M}")
-    await answer(fake, "Раздача бонусов\n\nУчаствовать", n)
+    await answer(fake, "Раздача бонусов", n)  # to a bot: no «Участвовать» (customer 2026-12-23)
     await wait_for(lambda: any(t.startswith("Однократно, ") for t, _ in bot_sent(fake, MANAGER)), what="the schedule")
-    confirm = next(m for t, m in bot_sent(fake, MANAGER) if t.startswith("Однократно, "))
+    said, confirm = next((t, m) for t, m in bot_sent(fake, MANAGER) if t.startswith("Однократно, "))
+    assert T.link_no_place.format(link="https://t.me/promo_link") in said
     assert buttons(fake, MANAGER, confirm) == ["ct:ok", "ct:no"]
     await press(fake, confirm, "ok")
     await answer(fake, T.approved + "\n№1", n)
@@ -221,14 +223,12 @@ async def test_bot_mailing_once_and_rights(app_factory: AppFactory, fake: FakeTe
         assert run["son"] == local.date() + timedelta(days=1)
         await wait_for(lambda: any("уже прошло" in t for t, _ in bot_sent(fake, GROUP)), what="told in the group")
 
-    # The send: a user account writes to the bot of the kassa, the link on «Участвовать», then the command.
+    # The send: a user account writes to the bot of the kassa, then the command.
     await pool.execute("UPDATE cbc.runs SET run_at = now() WHERE id = $1", run["id"])
     await wait_for(lambda: len([m for m in fake.chats[KASSA].messages if m.sender_id == ACCOUNT]) == 2,
                    what="the post and the command")
     post, command = [m for m in fake.chats[KASSA].messages if m.sender_id == ACCOUNT]
-    assert post.text == "Раздача бонусов\n\nУчаствовать"
-    assert post.entities == [{"_": "MessageEntityTextUrl", "offset": 17, "length": 11,
-                              "url": "https://t.me/promo_link"}]
+    assert post.text == "Раздача бонусов" and not post.entities
     assert command.text == "/mailing" and command.reply_to == post.id_for(ACCOUNT)
     await wait_for(lambda: pool.fetchval("SELECT sent = 1 FROM cbc.runs WHERE id = $1", run["id"]), what="counted")
 
@@ -261,7 +261,7 @@ async def test_picture_text_link_of_cbc(app_factory: AppFactory, fake: FakeTeleg
     assert buttons(fake, MANAGER, text_msg) == ["ct:tx:3", "ct:x"]
     await press(fake, text_msg, "tx:3")
     link_msg = await answer(fake, T.ask_link, n)
-    assert buttons(fake, MANAGER, link_msg) == ["ct:dl", f"ct:ln:{link_id}", "ct:x"]
+    assert buttons(fake, MANAGER, link_msg) == ["ct:nl", f"ct:ln:{link_id}", "ct:x"]
     await press(fake, link_msg, f"ln:{link_id}")
     freq = await answer(fake, T.ask_freq, n)
     await press(fake, freq, "f:mid")

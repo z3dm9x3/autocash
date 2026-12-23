@@ -11,8 +11,10 @@
 
 **Актуал матч** (D-CBC-19): файлы группы `cbc_design` (RUCASH / VIP в имени) — `CBC_design.py`, `runs.pic_src`; имя файла — одна отправка.
 
+**Правка рассылки, ссылки через эмодзи** (D-CBC-20): `/cbc edit on|off` (`cbcedit`, выключен) — `CBC_edit.py`, `runs.edit_req`; `CBC_links.py`, `runs.elinks`.
+
 **Данные:** схема `cbc`: `texts`, `texts_deleted`, `pics`, `pics_deleted`, `posts`, `inbox`, `runs`, `sends`, `times`, `told`, `contests`, `contest_posts`, `contest_skips`, `links`, `design_files`.
 **Контракт:** `CBC_contract.py` (в папке подмодуля): `targets`, `target`, `compose`, `create`, `cancel`, `content_runs`, `pics`, `texts`, `links`, `add_*`, `address_of`, `channel_ready` и др.; чужое — `rm_v_users`.
 
-**Решения:** D-CBC-1…19, D-BOT-10/12/16.
+**Решения:** D-CBC-1…20, D-BOT-10/12/16/17.
 **Подводные камни:** картинка шлётся по свежему file reference карточки в cbcdb (D-CBC-5) — карточки не удалять; правки постов не видны; все `nullink` — одна ссылка; `CBC_readme.md` 48 КБ — читать по разделу.

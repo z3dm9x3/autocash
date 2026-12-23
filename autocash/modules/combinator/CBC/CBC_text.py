@@ -45,6 +45,7 @@ LIST = "list"  # the queue of sending
 DEL = "del"  # /cbc del N: a run out of the queue
 POST = "post"
 WATCH = "watch"  # /cbc w <channel> <text> [pic] [day] <time> trg="word": a post with the word -> a send (D-CBC-14)
+EDIT = "edit"  # /cbc edit on | off: the buttons of «Лист рассылок» in the bot (D-CBC-20)
 FLOW = "flow"  # /cbc 3.0 | 4.0: the flow of Content in the bot (D-CBC-18)
 # What works in the base group cbcdb (D-CBC-12): texts and pictures, no sends, no times.
 DB_KINDS = frozenset({HELP, INFO, ADDTEXT, ADDPIC, TEXT_LIST, TEXT, PIC_LIST, DELTEXT, DELPIC})
@@ -91,6 +92,7 @@ HELP_TEXT = """CBC команды:
 /cbc list
 /cbc del N
 /cbc 3.0 · /cbc 4.0
+/cbc edit on · /cbc edit off
 /cbc_start · /cbc_stop · /cbc_del имя или номер
 /cbc_time_help
 
@@ -176,6 +178,8 @@ def parse(text: str, now: datetime, tz: str) -> Order:
         return Order(INFO, topic=topic or None)
     if word in ("3.0", "4.0", "4.0 on", "4.0 off"):  # on / off - as the card of the switch in logs names it
         return Order(FLOW, topic="3.0" if word in ("3.0", "4.0 off") else "4.0")
+    if word in ("edit on", "edit off"):
+        return Order(EDIT, topic=word.split(" ")[1])
     if word in (ADDTEXT, ADDPIC, TEXT_LIST, PIC_LIST, TIME_LIST, LIST):
         return Order(word)
     numbered = _NUMBERED.match(word)

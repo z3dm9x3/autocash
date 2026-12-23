@@ -52,6 +52,7 @@ from autocash.core.telegram.api import FloodWait, RawEvent, TelegramError
 from autocash.core.trace.codes import Reason, Status
 from autocash.modules.api import Context, Event, Module, Services
 from autocash.modules.combinator.CBC import CBC_design as design
+from autocash.modules.combinator.CBC import CBC_edit as edit
 from autocash.modules.combinator.CBC import CBC_mailings as mailings
 from autocash.modules.combinator.CBC import CBC_publish as publish
 from autocash.modules.combinator.CBC import CBC_sources as sources
@@ -66,6 +67,7 @@ from autocash.modules.combinator.CBC.CBC_text import (
     DEL,
     DELPIC,
     DELTEXT,
+    EDIT,
     FLOW,
     HELP,
     HELP_TEXT,
@@ -200,6 +202,8 @@ class CBContentModule(Module):
     async def start(self) -> None:
         # The flow 4.0 of Content: a new large feature ships off (D-CBC-18, D-CORE-1).
         await self.svc.switches.register(mailings.SWITCH, title="Рассылки Content 4.0", command="/cbc 4.0",
+                                         default=False, module=PREFIX)
+        await self.svc.switches.register(edit.SWITCH, title="Правка рассылок в листе", command="/cbc edit",
                                          default=False, module=PREFIX)
 
     def cfg(self) -> CBCConfig:
@@ -469,6 +473,10 @@ class CBContentModule(Module):
             on = order.topic == "4.0"
             changed = await self.svc.switches.set(mailings.SWITCH, on, author)
             return f"{PREFIX} ✅ {'включён' if changed else 'уже включён'} флоу рассылок {order.topic}", []
+        if order.kind == EDIT:
+            changed = await self.svc.switches.set(edit.SWITCH, order.topic == "on", author)
+            state = "включена" if order.topic == "on" else "выключена"
+            return f"{PREFIX} ✅ правка рассылок в листе {'' if changed else 'уже '}{state}", []
         if order.kind == HELP:
             return HELP_TEXT, []
         if order.kind == INFO:
@@ -727,6 +735,8 @@ class CBContentModule(Module):
             await self._content_cancel(run)
         if run["mail_req"] is not None:
             await self._mail_request(run, cfg)
+        if run["edit_req"] is not None and run["state"] in ("queued", "paused"):
+            await self._edit_request(run)
         try:
             if run["state"] in ("ask", "wait"):
                 since = run["asked_at"] or run["created_at"]
@@ -748,6 +758,11 @@ class CBContentModule(Module):
                 await self._pic_card(run)
         except Refused as exc:
             await self._fail(run, str(exc))
+        if run["edit_req"] is not None and run["state"] in FINAL:  # the last send was on its way
+            await self._set(run, edit_req=None)
+            if run["state"] != "cancelled":
+                await self._content_told(run, f"{PREFIX} ⚠️ Content #{run['id']}: правка не применена, рассылка уже "
+                                              f"завершена", "edit")
         await self._report(run, cfg)
 
     async def _set(self, run: dict[str, Any], **values: Any) -> None:
@@ -1844,6 +1859,30 @@ class CBContentModule(Module):
             log.info("CBC: mailing %s started, the next send %s", run["id"], nxt.at)
         else:
             await self._set(run, mail_req=None)
+
+    async def _edit_request(self, run: dict[str, Any]) -> None:
+        """A mailing edited in the bot (D-CBC-20). A send on its way ends first (the next tick tries again); one that
+        waits in the Outbox is taken back, and `gen` + 1 makes the same moment anew with the new content."""
+        if run["state"] == "queued":
+            key = await _current_key(self.svc.db.pool, _rid(run), run["run_at"])
+            task = await self.svc.db.pool.fetchrow(
+                "SELECT stage, status, finished_at FROM outbound_tasks WHERE dedup_key = $1", key)
+            if task is not None:
+                if task["finished_at"] is None:
+                    if task["stage"] == "sending" or not await _cancel(self.svc.db.pool, key, NAME):
+                        return
+                elif task["status"] == "delivered":
+                    return  # the command or the edit of this post is still to come
+            await self._design_release(run)
+        asked = edit.loads(run["edit_req"])
+        values = {c: json.dumps(asked[c], ensure_ascii=False) if c in edit.JSON_COLUMNS else asked[c]
+                  for c in edit.COLUMNS}
+        await self._set(run, **values, gen=run["gen"] + 1)
+        # an edit asked for meanwhile is not lost: only the one that was read is cleared
+        await self.svc.db.pool.execute("UPDATE cbc.runs SET edit_req = NULL WHERE id = $1 AND edit_req = $2::jsonb",
+                                       run["id"], run["edit_req"])
+        run["edit_req"] = None
+        log.info("CBC: mailing %s edited by %s", run["id"], asked["author"])
 
     async def _digest(self) -> None:
         """«Доброе утро!» with the mailings of today in the work group, once a day (D-CBC-18); no mailings - nothing.

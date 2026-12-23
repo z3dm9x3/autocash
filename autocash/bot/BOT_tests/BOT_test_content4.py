@@ -138,7 +138,7 @@ async def test_once_and_the_dialog_with_the_bot(app_factory: AppFactory, fake: F
     n = len(bot_sent(fake, MANAGER))
     fake.post(MANAGER, MANAGER, "Раздача")
     link = await answer(fake, TEXTS.ask_link, n)
-    await press_private(fake, link, "dl")
+    await press_private(fake, link, "nl")
     await answer(fake, TEXTS.ask_date, n)  # no «Как часто», no days of the week
     n = len(bot_sent(fake, MANAGER))
     fake.post(MANAGER, MANAGER, "/cbc_time_help")
@@ -182,7 +182,7 @@ async def test_a_mailing_in_private_and_the_morning_message(
     pic = await answer(fake, TEXTS.ask_pic, n)
     await press_private(fake, pic, "np")
     link = await answer(fake, TEXTS.ask_link, n)
-    await press_private(fake, link, "dl")
+    await press_private(fake, link, "nl")
     every = await answer(fake, TEXTS.ask_every, n)
     await press_private(fake, every, "e:day")
     times = await answer(fake, TEXTS.ask_times, n)

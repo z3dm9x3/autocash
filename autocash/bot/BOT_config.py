@@ -233,9 +233,16 @@ class ContentTexts(BaseModel):
     design_none: str = "⚠️ Сейчас новой пикчи нет: без новой публикации в группе дизайна рассылка не уйдёт"
     pic_again: str = "Пришлите картинку (любой файл) или нажмите «Без картинки»"
     ask_text: str = "Введите текст"
-    ask_link: str = "Пришлите ссылку"
-    default_link: str = "Стандартная ссылка"
-    bad_link: str = "Это не ссылка. Пришлите ссылку (https://…, t.me/…, @имя) или «-» — без ссылки"
+    ask_link: str = ("Пришлите ссылку\n\nСсылка на часть текста: «👀 link.com» — ею станет текст между двумя 👀 "
+                     "(эмодзи любой). Можно несколько ссылок, каждая с новой строки")
+    no_link: str = "Без ссылки"
+    bad_link: str = ("Это не ссылка. Пришлите ссылку (https://…, t.me/…, @имя), ссылки с эмодзи («👀 link.com», каждая "
+                     "с новой строки) или «-» — без ссылки")
+    elink_line: str = "🔗 {e} «{part}» → {url}"  # a link by emoji (D-BOT-17)
+    elink_bad: str = "⚠️ {e} — ссылка не создана: {why}"
+    elink_why: dict[str, str] = {"unclosed": "нет закрывающего эмодзи", "inside": "внутри есть другой эмодзи",
+                                 "empty": "между эмодзи нет текста", "missing": "в тексте нет такого эмодзи"}
+    link_no_place: str = "⚠️ Ссылке {link} нет места в тексте: в бота кнопка «Участвовать» не ставится"
     ask_freq: str = "Как часто рассылка?"
     freq: dict[str, str] = {"once": "Однократно", "me": "Утром и вечером", "mid": "В середине дня",
                             "three": "Три раза в день", "week": "Раз в неделю"}
@@ -293,6 +300,14 @@ class ContentTexts(BaseModel):
     new_text_name: str = "{name}: текст"
     new_pic_name: str = "{name} пикча"
     named_pic_item: str = "🖼 №{n} {name}"
+    # «Лист рассылок» with buttons (D-BOT-17)
+    keep: str = "✅ Без изменений"
+    edit_hint: str = "Изменить картинку, текст или ссылки — нажмите на рассылку"
+    edit_head: str = "Правка рассылки №{n}"
+    edit_over: str = "Рассылка №{n} уже завершена, изменить её нельзя"
+    edit_no_target: str = "Адреса рассылки №{n} больше нет, изменить её нельзя"
+    edit_cancelled: str = "Правка отменена, рассылка №{n} осталась как была"
+    edited: str = "✅ Изменена рассылка №{n}"
     board4_title: str = "⭐ Рассылки"
     board4_hint: str = "/cbc_start, /cbc_stop, /cbc_del — имя или номер рассылки"
 
@@ -305,6 +320,7 @@ class ContentConfig(BaseModel):
     day_presets: dict[str, list[str]] = {"1": ["15:30"], "2": ["10:00", "19:00"], "3": ["10:00", "15:30", "19:00"],
                                          "4": ["10:00", "13:00", "16:00", "19:00"]}
     pick: int = 10  # the pictures, texts, links of CBC offered as buttons at their steps (the newest)
+    list_page: int = 20  # the mailings on a page of «Лист рассылок»
     group_role: str = "cbc"  # the work group of CB Content: the list is duplicated there, «время прошло» goes there
     texts: ContentTexts = ContentTexts()
 

@@ -143,7 +143,7 @@ async def test_the_step_of_the_bot(app_factory: AppFactory, fake: FakeTelegram, 
     await press_private(fake, pic, "am:RUCASH")
     await answer(fake, "⚽ Актуал матч RUCASH", 0)
     link = await answer(fake, TEXTS.ask_link, 0)
-    await press_private(fake, link, "dl")
+    await press_private(fake, link, "nl")
     await answer(fake, TEXTS.ask_every, 0)
     await press_private(fake, link, "e:day")
     await answer(fake, TEXTS.ask_times, 0)
