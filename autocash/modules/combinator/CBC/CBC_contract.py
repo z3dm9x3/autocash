@@ -244,16 +244,13 @@ def design_series(svc: Any) -> list[str]:
     return sorted(design.SERIES)
 
 
-async def design_card(pool: Any, series: str) -> tuple[int, int] | None:
-    """(the chat, the message) of the card of the picture a send would take now; None - the next one is waited for."""
-    row = await design.fresh(pool, series)
-    return (int(row["card_chat"]), int(row["card_msg"])) if row is not None and row["card_msg"] is not None else None
-
-
-async def design_last(pool: Any, series: str) -> tuple[tuple[int, int], str] | None:
-    """(the card, the file name) of the last picture of the series, a used one too: only to be shown in a preview."""
-    row = await design.latest(pool, series)
-    return ((int(row["card_chat"]), int(row["card_msg"])), str(row["file_name"])) if row is not None else None
+async def design_card(pool: Any, series: str, day: date) -> tuple[tuple[int, int], str, date] | None:
+    """(the card, the file name, its day) of the picture a preview shows for a send of `day`: of this day, else the
+    nearest one; None - there is none at all."""
+    row = await design.nearest(pool, series, day)
+    if row is None:
+        return None
+    return (int(row["card_chat"]), int(row["card_msg"])), str(row["file_name"]), row["actual"]
 
 
 async def texts(pool: Any, n: int) -> list[Item]:

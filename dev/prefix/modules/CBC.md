@@ -9,7 +9,7 @@
 **Content из бота** (D-BOT-10/12): «⭐ Content» бота работает через `CBC_contract.py`; адреса — `cbc.content_targets`.
 **Content 4.0** (D-CBC-18): `/cbc 4.0|3.0` (переключатель `cbc4`, выключен); именованные рассылки — `runs.name`, `rule` (`CBC_rule.py`), `/cbc_start|stop|del|time_help` (`CBC_mailings.py`), утренний список 9:00 (`CBC_digest.py`).
 
-**Актуал матч** (D-CBC-19): файлы группы `cbc_design` (RUCASH / VIP в имени) — `CBC_design.py`, `runs.pic_src`; имя файла — одна отправка.
+**Актуал матч** (D-CBC-22): файлы `ддмм-ru-rucash|vip` группы `cbc_design` — `CBC_design.py`, `runs.pic_src`; берётся пикча дня отправки.
 
 **Правка рассылки, ссылки через эмодзи** (D-CBC-20): `/cbc edit on|off` (`cbcedit`, выключен) — `CBC_edit.py`, `runs.edit_req`; `CBC_links.py`, `runs.elinks`.
 

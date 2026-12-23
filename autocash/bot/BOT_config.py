@@ -228,10 +228,11 @@ class ContentTexts(BaseModel):
     link_item: str = "🔗 {link}"  # a link of the mailings of CBC (cbc.runs)
     chosen_pic: str = "🖼 Картинка №{n}"
     chosen_text: str = "📝 Текст №{n}"
-    design_item: str = "⚽ {title}"  # «Актуал матч» (D-CBC-19): the newest file of the group cbc_design at every send
-    design_line: str = "Пикча: {title} — последняя новая на момент отправки"
-    design_old: str = "В предпросмотре — прошлая пикча ({file}), она уже использована"
-    design_none: str = "⚠️ Сейчас новой пикчи нет: без новой публикации в группе дизайна рассылка не уйдёт"
+    design_item: str = "⚽ {title}"  # «Актуал матч» (D-CBC-22): the picture of the day, group cbc_design
+    design_line: str = "Пикча: {title} — на день отправки"
+    design_shown: str = "В предпросмотре — {file} (на {date})"
+    design_none: str = ("⚠️ Пикчи на {date} ещё нет: опубликуйте {file} файлом в группе дизайна, иначе рассылка "
+                        "не уйдёт")
     pic_again: str = "Пришлите картинку (любой файл) или нажмите «Без картинки»"
     ask_text: str = "Введите текст"
     ask_link: str = ("Пришлите ссылку\n\nСсылка на часть текста: «👀 link.com» — ею станет текст между двумя 👀 "

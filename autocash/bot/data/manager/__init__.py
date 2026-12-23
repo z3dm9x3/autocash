@@ -32,7 +32,7 @@ Content 4.0 (D-BOT-16): «Создать рассылку» → «Рассылк
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -471,6 +471,21 @@ def link_lines(msg: BotMessage, composed: C.Composed) -> list[str]:
     return lines
 
 
+async def _first_day(msg: BotMessage, draft: dict[str, Any]) -> date:
+    """The day of the nearest send of what is being approved."""
+    zone, now = ZoneInfo(msg.cfg.content.timezone), datetime.now(UTC)
+    if editing.is_edit(draft):
+        for run in await C.content_runs(msg.pool):
+            if run.run_id == draft["edit_run"]:
+                return run.run_at.astimezone(zone).date()
+    elif draft["flow"] == mailing.MAIL:
+        at = C.rule.next_moment(mailing.rule_of(draft), tuple(draft["clocks"] or ()), now, msg.cfg.content.timezone)
+        return (at or now).astimezone(zone).date()
+    elif draft["dates"]:
+        return min(draft["dates"])
+    return now.astimezone(zone).date()
+
+
 async def preview(msg: BotMessage) -> None:
     """Two messages (customer 2026-12-17): the post as it goes (the text and the picture), then the schedule in words
     with «Утверждаем» / «Отмена». In the group cbc the post is shown by the user account that reads it (custom emoji);
@@ -487,16 +502,19 @@ async def preview(msg: BotMessage) -> None:
     composed = _composed(tgt, draft)
     text, entities = composed.shown()
     stamp = draft["updated_at"].timestamp()
-    shown_old: str | None = None  # the file of a used picture of «Актуал матч»
+    design: list[str] = []  # «Актуал матч»: which picture is shown
     media: tuple[int, int] | None = (msg.chat, int(draft["pic_msg"])) if draft["pic_msg"] else None
     if draft["cbc_pic"] is not None:
         media = await C.pic_card(msg.pool, int(draft["cbc_pic"]))  # the card in cbcdb: the bot and the pool are there
     elif draft["pic_src"] is not None:
-        media = await C.design_card(msg.pool, draft["pic_src"])
-        if media is None:  # no new one now: the last picture is shown, the send still waits for a new one
-            last = await C.design_last(msg.pool, draft["pic_src"])
-            if last is not None:
-                media, shown_old = last
+        series, day = draft["pic_src"], await _first_day(msg, draft)
+        design = [t.design_line.format(title=C.design.title(series))]
+        found = await C.design_card(msg.pool, series, day)
+        if found is not None:
+            media, file, actual = found
+            design.append(t.design_shown.format(file=file, date=f"{actual:%d.%m}"))
+        if found is None or found[2] != day:
+            design.append(t.design_none.format(date=f"{day:%d.%m}", file=C.design.file_for(series, day)))
     from_card = draft["cbc_pic"] is not None or draft["pic_src"] is not None
     reader = draft["src_account"] if msg.group is not None else None
     sees = msg.services.chats().get(media[0], ([], None))[0] if msg.services is not None and media else []
@@ -516,12 +534,7 @@ async def preview(msg: BotMessage) -> None:
     await msg.services.outbox(post, "bot")
     when = await editing.when_text(msg, draft) if editing.is_edit(draft) else when_of(msg, draft)
     lines = [when, t.address_line.format(target=tgt.title), *link_lines(msg, composed)]
-    if draft["pic_src"] is not None:
-        lines.append(t.design_line.format(title=C.design.title(draft["pic_src"])))
-        if shown_old is not None:
-            lines.append(t.design_old.format(file=shown_old))
-        if media is None or shown_old is not None:
-            lines.append(t.design_none)
+    lines += design
     if draft["moved"]:
         lines.append(t.moved.format(time=", ".join(draft["clocks"] or []), date=f"{min(draft['dates']):%d.%m}"))
     await msg.send("\n".join(lines), markup={"inline": [[_b(t.approve, "ok"), _b(t.cancel, "no")]]},

@@ -35,9 +35,13 @@ async def now(pool: Any, run_id: int, author: int, trace_id: Any, tz: str) -> st
         if busy is not None:
             return f"{what} уже отправляется (отправка №{busy})"
         if row["pic_src"] is not None:
-            fresh = await design.fresh(conn, row["pic_src"])
-            if fresh is None or fresh["card_msg"] is None:
-                return f"{what} не отправлена: нет новой пикчи «{design.title(row['pic_src'])}»"
+            today = datetime.now(ZoneInfo(tz)).date()
+            found = await design.of_day(conn, row["pic_src"], today)
+            if found is None:
+                return (f"{what} не отправлена: нет пикчи «{design.title(row['pic_src'])}» на {today:%d.%m} "
+                        f"(файл {design.file_for(row['pic_src'], today)})")
+            if found["card_msg"] is None:
+                return f"{what} не отправлена: пикча {found['file_name']} ещё сохраняется, повторите позже"
         at = datetime.now(UTC)
         local = at.astimezone(ZoneInfo(tz))
         made = await conn.fetchval(
