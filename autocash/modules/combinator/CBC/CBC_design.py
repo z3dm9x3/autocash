@@ -55,6 +55,9 @@ async def store(pool: Any, ev: RawEvent, series: str, day: date) -> int | None:
     name = str(ev.file_name)
     async with pool.acquire() as conn, conn.transaction():
         old = await conn.fetchrow("SELECT * FROM cbc.design_files WHERE name = $1 FOR UPDATE", name.lower())
+        if old is not None and old["actual"] is None:  # stored before the days were read from the names
+            await conn.execute("UPDATE cbc.design_files SET actual = $2, series = $3 WHERE id = $1", old["id"], day,
+                               series)
         if old is not None and (ev.date <= old["posted_at"]
                                 or (ev.media_ref is not None and ev.media_ref == old["media_ref"])):
             return None

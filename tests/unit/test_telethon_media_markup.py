@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import io
+import os
 from typing import Any
 
+import pytest
+from PIL import Image
 from telethon.tl import functions, types
 
+from autocash.core.telegram import telethon_client
 from autocash.core.telegram.telethon_client import TelethonClient
 
 MARKUP = {"inline": [[{"text": "Участвовать", "url": "https://t.me/x"}], [{"text": "Утверждаем", "data": "ct:ok"}]]}
@@ -75,3 +80,29 @@ async def test_a_picture_sent_as_a_file_goes_as_a_photo() -> None:
     assert fake.uploaded == [(b"png", "1_RUCASH.png")]
     assert [type(r.media) for r in fake.requests] == [
         types.InputMediaPhoto, types.InputMediaDocument, types.InputMediaUploadedPhoto]
+
+
+def test_a_heavy_picture_is_made_smaller() -> None:
+    """D-OBX-22: noise of 3000x2000 with a transparent corner is over 10 MB as PNG; it becomes a light JPEG."""
+    image = Image.frombytes("RGBA", (3000, 2000), os.urandom(3000 * 2000 * 4))
+    image.putalpha(255)
+    image.paste((0, 0, 0, 0), (0, 0, 600, 600))
+    heavy = io.BytesIO()
+    image.save(heavy, "PNG", compress_level=1)
+    assert len(heavy.getvalue()) > 10_000_000
+    light = telethon_client.smaller_photo(heavy.getvalue())
+    with Image.open(io.BytesIO(light)) as made:
+        assert (made.format, made.mode, made.size) == ("JPEG", "RGB", (2560, 1707))
+        corner = made.getpixel((100, 100))
+        assert isinstance(corner, tuple) and min(corner) > 250  # white, not black
+    assert len(light) <= telethon_client.PHOTO_MAX
+
+
+async def test_only_a_heavy_file_is_converted(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeTelethon()
+    fake.as_file = True
+    client = adapter(fake)
+    monkeypatch.setattr(telethon_client, "PHOTO_MAX", 2)
+    monkeypatch.setattr(telethon_client, "smaller_photo", lambda data: b"j")
+    await client._send(5, "", 1, None, False, media_from=(5, 10), as_photo=True)
+    assert fake.uploaded == [(b"j", "1_RUCASH.jpg")]

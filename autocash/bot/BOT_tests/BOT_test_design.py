@@ -82,6 +82,11 @@ async def test_a_send_takes_the_picture_of_its_day(app_factory: AppFactory, fake
     before.date -= timedelta(days=1)
     app = await content_app(app_factory, fake, config, tmp_path)
     pool = app.db.pool
+    # stored by the version that did not read the day: it gets its day when the group is read
+    await pool.execute("INSERT INTO cbc.pics (id, media_type, chat_id, src_msg, author, how, src_account) "
+                       "VALUES (1, 'photo', $1, $2, 1, 'design', $3)", DESIGN, before.id_for(ACCOUNT), ACCOUNT)
+    await pool.execute("INSERT INTO cbc.design_files (name, file_name, series, posted_at, pic_id) "
+                       "VALUES ($1, $1, 'RUCASH', $2, 1)", named(today()), before.date)
     app.store.directory.set_group(bare_group_id(DESIGN), design.ROLE)
     first = await card_of(pool, named(today()))
     file(fake, named(today() - timedelta(days=1)))

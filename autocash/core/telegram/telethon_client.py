@@ -10,6 +10,7 @@ NOT verified against live Telegram: automated tests cover the pure conversions o
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import mimetypes
 import os
@@ -20,6 +21,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, TypeVar
 
+from PIL import Image, ImageOps
 from telethon import TelegramClient as _Telethon
 from telethon import errors, events, functions, types, utils
 from telethon.extensions import markdown
@@ -40,6 +42,9 @@ from autocash.core.telegram.api import (
 )
 
 log = logging.getLogger(__name__)
+
+PHOTO_MAX = 9_500_000  # bytes: Telegram takes a photo up to 10 MB (D-OBX-22)
+PHOTO_SIDE = 2560  # pixels
 T = TypeVar("T")
 # Recent dialogs read when the access hash of a private peer is not cached (D-OBX-6): one request;
 # a new private dialog is on top of the list.
@@ -107,6 +112,24 @@ def media_info(msg: Any) -> tuple[str | None, str | None]:
         kind = "pdf"  # a receipt in PDF is a fact modules use (D-AS-10); other documents stay "document"
     ref = f"{kind}:{inner.id}" if inner is not None and getattr(inner, "id", None) is not None else None
     return kind, ref
+
+
+def smaller_photo(data: bytes) -> bytes:
+    """A picture too heavy for a photo of Telegram as a JPEG: the long side up to PHOTO_SIDE (Telegram keeps no more),
+    what is transparent becomes white (D-OBX-22). Slow: called in a thread."""
+    with Image.open(io.BytesIO(data)) as source:
+        image = ImageOps.exif_transpose(source).convert("RGBA")
+    image.thumbnail((PHOTO_SIDE, PHOTO_SIDE), Image.Resampling.LANCZOS)
+    flat = Image.new("RGB", image.size, "white")
+    flat.paste(image, mask=image.getchannel("A"))
+    out = b""
+    for quality in (95, 90, 80):
+        buffer = io.BytesIO()
+        flat.save(buffer, "JPEG", quality=quality, subsampling=0, optimize=True)
+        out = buffer.getvalue()
+        if len(out) <= PHOTO_MAX:
+            break
+    return out
 
 
 def file_name(msg: Any) -> str | None:
@@ -555,8 +578,16 @@ class TelethonClient:
                 data = await client.download_media(source, file=bytes)
                 if not data:
                     raise TelegramError("MEDIA_EMPTY", f"the file of message {media_from} is not read")
-                media = types.InputMediaUploadedPhoto(
-                    file=await client.upload_file(data, file_name=file_name(source) or "photo.jpg"))
+                name = file_name(source) or "photo.jpg"
+                if len(data) > PHOTO_MAX:
+                    size = len(data)
+                    try:
+                        data = await asyncio.to_thread(smaller_photo, data)
+                    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                        raise TelegramError("PHOTO_INVALID", f"{name}: the picture is not read: {exc!r}") from exc
+                    name = os.path.splitext(name)[0] + ".jpg"
+                    log.info("%s: %s bytes made %s for a photo", name, size, len(data))
+                media = types.InputMediaUploadedPhoto(file=await client.upload_file(data, file_name=name))
             return await client(functions.messages.SendMediaRequest(
                 peer=peer, media=media, message=plain, entities=entities or None,
                 random_id=random_id, reply_to=reply, clear_draft=clear_draft or None, reply_markup=reply_markup))

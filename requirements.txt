@@ -1,6 +1,8 @@
 telethon==1.44.0
 # Fast encryption for Telethon (it finds it itself); without it a megabyte takes about 6 s (D-CBC-22).
 cryptg==0.6.1
+# A picture over 10 MB is made smaller before it is sent as a photo (D-OBX-22).
+pillow==13.0.0
 python-dotenv>=1.0
 asyncpg>=0.30
 pydantic>=2.9
