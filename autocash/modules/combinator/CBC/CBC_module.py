@@ -196,6 +196,7 @@ class CBContentModule(Module):
         self._cleaned = 0.0
         self._channel: tuple[str, int] | None = None  # @username -> its marked id, once resolved
         self._resolving: asyncio.Task[None] | None = None  # the read of the channel: in the background
+        self._addressing: asyncio.Task[None] | None = None  # the steps and the names of the addresses (D-CBC-28)
         # The worker, /cbc del, deltext and delpic change runs, texts and pictures one at a time (D-CBC-9).
         self._lock = asyncio.Lock()
         # Watchers that watch (D-CBC-14): the marked id of a channel -> their runs; renewed every tick.
@@ -219,11 +220,17 @@ class CBContentModule(Module):
                                          default=False, module=PREFIX)
         await self.svc.switches.register(edit.SWITCH, title="Правка рассылок в листе", command="/cbc edit",
                                          default=False, module=PREFIX)
+        # An address added on the site makes an account of the pool join a chat (D-CBC-28): off until it is turned on.
+        await self.svc.switches.register(sources.SWITCH, title="Добавление адресов с сайта", command="",
+                                         default=False, module=PREFIX)
         await self.svc.switches.register(bank.SWITCH, title="Выгрузка наборов эмодзи", command="/cbc emoji",
                                          default=False, module=PREFIX)
         self._bank = bank.Bank(self.svc)
 
     async def stop(self) -> None:
+        if self._addressing is not None:
+            self._addressing.cancel()
+            await asyncio.gather(self._addressing, return_exceptions=True)
         if self._bank is not None:
             await self._bank.stop()
 
@@ -734,6 +741,9 @@ class CBContentModule(Module):
             # In the background (2026-12-17): at a start the reads of the pool are busy for minutes, and the sends of
             # the runs - Content needs no channel - must not wait for it.
             self._resolving = asyncio.create_task(self._resolve_channel(cfg), name="cbc-channel")
+        if self._addressing is None or self._addressing.done():
+            # In the background too: a read of rights takes seconds, the sends must not wait for it.
+            self._addressing = asyncio.create_task(self._addresses(), name="cbc-addresses")
         if time.time() - self._cleaned > CLEAN_EVERY_S:
             self._cleaned = time.time()
             await pool.execute("DELETE FROM cbc.inbox WHERE received_at < now() - make_interval(secs => $1)",
@@ -1014,6 +1024,16 @@ class CBContentModule(Module):
         """The addresses of Content added in the bot and not found yet: looked for (CBC_sources)."""
         await sources.scan_pending(self.svc.db.pool, self.svc)
 
+    async def _addresses(self) -> None:
+        """The addresses of the site go on by their steps (while the switch is on: off, no account joins anything);
+        the names of all the addresses are read anew once an hour (D-CBC-28)."""
+        try:
+            if self.svc.switches.is_on(sources.SWITCH):
+                await sources.work(self.svc.db.pool, self.svc)
+            await sources.refresh_names(self.svc.db.pool, self.svc)
+        except Exception:
+            log.exception("CBC: the addresses failed")
+
     async def _source_cards(self) -> None:
         """The card of every address added in the bot, in cbcdb: «⚠️ Источник на проверке» while it is looked for,
         edited when it is found (customer 2026-12-16: the message of the group is the answer)."""
@@ -1088,7 +1108,7 @@ class CBContentModule(Module):
                design.HOW: f"файл из «{title}», Актуал матч",
                "forward": "переслано в CBC DB", "sent": "отправлено в CBC DB",
                "earlier": "добавлен до карточек"}.get(row["how"], row["how"])
-        if row.get("upload"):
+        if row.get("upload") or (row["how"] == CONTENT and row.get("chat_id") == 0):
             how = "сайт, Content"
         names = {"text": "текст", "link": "ссылка"}
         what = f"{names.get(kind, 'изображение')} №{row['id']}"
@@ -1714,10 +1734,14 @@ class CBContentModule(Module):
                 await self._done_send(run, False, f"шаг {i + 1} ({what}): {row['reason_code'] or row['status']}",
                                       cfg)
                 return
-        if run["how"] == CONTENT and (run["target"] or 0) < 0:
+        if steps == 1 and not await self._to_group(run):  # to a group a user account wrote it whole (D-CBC-28)
             await self._post_edit(run, key, first, cfg)  # Content 3.0: the text of the post by an admin (D-BOT-12)
             return
         await self._done_send(run, True, None, cfg)
+
+    async def _to_group(self, run: dict[str, Any]) -> bool:
+        what = await self.svc.db.pool.fetchval("SELECT what FROM cbc.content_targets WHERE code = $1", run["ctarget"])
+        return bool(what == sources.GROUP)
 
     async def _post_edit(self, run: dict[str, Any], key: str, first: Any, cfg: CBCConfig) -> None:
         """The post of a bot in a channel gets its text from an admin with Premium (custom emoji), priority 2, within
@@ -1845,6 +1869,9 @@ class CBContentModule(Module):
             media: int | None = None
             if run["pic_id"] is not None:
                 media = await pool.fetchval("SELECT card_chat FROM cbc.pics WHERE id = $1", run["pic_id"])
+            if tgt["what"] == sources.GROUP:
+                return await publish.check_group(self.svc, int(tgt["chat_ref"]), tgt["title"], media_chat=media,
+                                                 near=near, avoid=avoid), near
             if tgt["kind"] == "channel":
                 return await publish.check(self.svc, int(tgt["chat_ref"]), tgt["title"], media_chat=media,
                                            button=bool(run["button_url"]), near=near, avoid=avoid), near
@@ -1868,8 +1895,9 @@ class CBContentModule(Module):
 
     async def _queue_content(self, run: dict[str, Any], key: str, cfg: CBCConfig, who: publish.Admins) -> None:
         """A send of a mailing of Content (D-BOT-10): to a channel - a bot of the pool in it posts, the link is the
-        button «Участвовать»; to the bot of the kassa - a user account, then the command as an answer. The account
-        is the one the check just before found (`who`); with a picture it must be in cbcdb (the card is read there)."""
+        button «Участвовать»; to a group - a user account, no button (D-CBC-28); to the bot of the kassa - a user
+        account, then the command as an answer. The account is the one the check just before found (`who`); with a
+        picture it must be in cbcdb (the card is read there)."""
         pool = self.svc.db.pool
         tgt = await pool.fetchrow("SELECT * FROM cbc.content_targets WHERE code = $1", run["ctarget"])
         if tgt is None:
@@ -1904,13 +1932,13 @@ class CBContentModule(Module):
             chat = int(tgt["chat_ref"])
             ready = [a for a in who.posters if member(a, media[0])]
             if not ready:
-                need = "бот пула" if run["button_url"] else "аккаунт пула"
+                need = "бот пула" if run["button_url"] and tgt["what"] != sources.GROUP else "аккаунт пула"
                 raise Refused(f"{need} не состоит в «{tgt['title']}»" + (" и в cbc db" if media[0] else ""))
             account = ready[0]
             await self._set(run, account_id=account, target=chat)
             button = {"text": run["button_text"] or BUTTON, "url": run["button_url"],
                       "style": run["button_color"] or "success"}  # green, unless chosen on the site (D-CBC-25)
-            markup = {"inline": [[button]]} if run["button_url"] else None
+            markup = {"inline": [[button]]} if run["button_url"] and tgt["what"] != sources.GROUP else None
             if accounts.get(account) == "bot":
                 entities = publish.for_bot(entities)  # an admin edits the custom emoji in right after (D-BOT-12)
             await self._outbox(OutboundDraft(

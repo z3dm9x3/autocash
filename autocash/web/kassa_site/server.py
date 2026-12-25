@@ -400,6 +400,30 @@ async def content_texts(request: web.Request, data: Any, body: Any) -> Any:
     return await data.texts()
 
 
+async def content_add_text(request: web.Request, data: Any, body: Any) -> Any:
+    made = await data.add_text(body)
+    log.info("content: text %s added from the site", made["id"])
+    return made
+
+
+async def content_target(request: web.Request, data: Any, body: Any) -> Any:
+    made = await data.add_target(body)
+    log.info("content: address %s added from the site", made["code"])  # never what was typed: a link is a secret
+    return made
+
+
+async def content_target_state(request: web.Request, data: Any, body: Any) -> Any:
+    return await data.target_state(request.match_info["code"])
+
+
+async def content_target_invite(request: web.Request, data: Any, body: Any) -> Any:
+    return await data.target_invite(request.match_info["code"], body)
+
+
+async def content_target_retry(request: web.Request, data: Any, body: Any) -> Any:
+    return await data.target_retry(request.match_info["code"])
+
+
 async def content_emoji(request: web.Request, data: Any, body: Any) -> Any:
     return await data.emoji()
 
@@ -791,6 +815,11 @@ def make_app(guard: Guard, data: Any, accounts_data: Any = None, support_data: A
     app.router.add_get("/api/content", content_call(content_view, post=False))
     app.router.add_get(r"/api/content/text/{id:\d{1,9}}", content_call(content_text, post=False))
     app.router.add_get("/api/content/texts", content_call(content_texts, post=False))
+    app.router.add_post("/api/content/texts", content_call(content_add_text))
+    app.router.add_post("/api/content/target", content_call(content_target))
+    app.router.add_get(r"/api/content/target/{code:\w{1,40}}", content_call(content_target_state, post=False))
+    app.router.add_post(r"/api/content/target/{code:\w{1,40}}/invite", content_call(content_target_invite))
+    app.router.add_post(r"/api/content/target/{code:\w{1,40}}/retry", content_call(content_target_retry))
     app.router.add_get("/api/content/emoji", content_call(content_emoji, post=False))
     app.router.add_get("/api/content/emoji/state", content_call(content_emoji_state, post=False))
     app.router.add_get(r"/api/content/archive/{name:\d{1,18}}.jpg", bank_file(archive_pic, keep=False))

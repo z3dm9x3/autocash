@@ -41,6 +41,8 @@
 выключена; включают и выключают её на сайте, вкладка «Переключатели»: `register(…, command="")`. Команду `/<имя> on|off` для
 неё не делать (D-CORE-4; `dev/prefix/common.md`, `dev/prefix/code.md`). Прежние команды (`/rq`, `/qk`, `/web` …) остаются.
 
+Так сделан `cbcaddr` «Добавление адресов с сайта» (CBC, D-CBC-28): выключен — сайт отказывает, начатые адреса стоят на месте.
+
 ## Тесты
 
 `autocash/modules/web_site/WEB_tests/WEB_test_switches.py` (настоящий PostgreSQL): по умолчанию, `set` и карточка,

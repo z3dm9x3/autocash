@@ -213,6 +213,41 @@ def test_odometer_and_the_hold_of_the_balance() -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+# The days of a single mailing in words (content.js, D-WEB-14): 2026-12-25 is a Friday.
+ONCE_JS = r"""
+const fs = require("fs"), vm = require("vm"), assert = require("assert");
+const pad = (n) => String(n).padStart(2, "0");
+const box = {window: {}, localStorage: {getItem: () => null}, $: () => ({}), pad,
+  iso: (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`};
+vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), box);
+const once = (at, times, days, dates = []) => {
+  const r = box.window.Content.once({days, dates, times}, new Date(at));
+  return [r.words, r.times.join(" ")];
+};
+const is = (got, words, times) => assert.deepStrictEqual(got, [words, times]);
+const noon = "2026-12-25T13:00:00";
+is(once(noon, ["19:00"], [4]), "сегодня", "19:00");
+is(once(noon, ["12:00"], [4]), "в пятницу, 01.01", "12:00");
+is(once(noon, ["13:00"], [4]), "в пятницу, 01.01", "13:00");
+is(once(noon, ["12:00", "19:00"], [4]), "сегодня", "19:00");
+is(once(noon, ["12:00", "19:00"], [4, 5]), "сегодня (только в 19:00) и завтра", "12:00 19:00");
+is(once(noon, ["19:00"], [0, 1, 4, 5]), "сегодня, завтра, в понедельник, 28.12 и во вторник, 29.12", "19:00");
+is(once(noon, ["12:00"], [3, 4, 5]), "завтра, в четверг, 31.12 и в пятницу, 01.01", "12:00");
+is(once(noon, [], [4]), "сегодня", "");
+is(once(noon, ["12:00"], [0, 1, 2, 3, 4, 5, 6]), "каждый день, одну неделю", "12:00");
+is(once(noon, ["19:00"], [], ["2027-01-15", "2026-12-25", "2026-12-26"]), "сегодня, завтра и 15.01.2027", "19:00");
+is(once(noon, ["12:00"], [], ["2026-12-25"]), "", "12:00");
+is(once(noon, [], [], []), "", "");
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_the_days_of_a_mailing_in_words() -> None:
+    result = subprocess.run(["node", "-e", ONCE_JS, str(server.STATIC / "content.js")], capture_output=True, text=True,
+                            encoding="utf-8", timeout=120, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 class FakePool:
     async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
         if "rm_v_roles" in sql:
@@ -511,10 +546,11 @@ async def test_the_new_tabs_are_behind_the_login(new_client: Any) -> None:
                  "/api/content", "/api/content/text/1", "/api/content/texts", "/api/content/emoji",
                  "/api/content/pic/1-1.jpg", "/api/content/emoji/1.webp", "/api/content/mailings", "/changelog.js",
                  "/api/changelog", "/command.js", "/api/command/token-0001", "/api/content/emoji/state",
-                 "/api/content/archive/1.jpg"):
+                 "/api/content/archive/1.jpg", "/api/content/target/src1"):
         assert (await c.get(path)).status == 401, path
     for path in ("/api/l0", "/api/content/send", "/api/content/cancel", "/api/content/sending",
-                 "/api/content/now", "/api/content/text", "/api/content/edit"):
+                 "/api/content/now", "/api/content/text", "/api/content/edit", "/api/content/texts",
+                 "/api/content/target", "/api/content/target/src1/invite", "/api/content/target/src1/retry"):
         assert (await c.post(path, json={})).status == 401, path
     assert (await c.get("/night.webp")).status == 200
     assert (await c.get("/fonts/m-latin-400.woff2")).status == 200  # public, like the CSS
@@ -578,6 +614,12 @@ async def test_content_is_off_until_turned_on(new_client: Any) -> None:
     assert sent.status == 200 and (await sent.json())["check"] == {"ok": False, "error": "нет прав"}  # D-CBC-27
     assert (await c.post("/api/content/send", data="x=1")).status == 415
     assert (await c.post("/api/content/send", json=[1])).status == 400
+
+
+def test_the_addresses_need_the_right_of_content() -> None:
+    for path in ("/api/content/target", "/api/content/target/src1", "/api/content/target/src1/invite",
+                 "/api/content/target/src1/retry", "/api/content/texts"):
+        assert next(n for prefix, n in server.NEEDS if path.startswith(prefix)) == ("content",), path
 
 
 async def test_the_changelog(new_client: Any, monkeypatch: pytest.MonkeyPatch) -> None:

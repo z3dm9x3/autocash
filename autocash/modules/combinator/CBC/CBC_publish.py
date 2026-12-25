@@ -88,6 +88,14 @@ async def admins(svc: Any, chat: int, *, fresh: bool = False) -> Admins:
     return Admins(posters, editors)
 
 
+async def writers(svc: Any, chat: int, *, fresh: bool = False) -> list[int]:
+    """The user accounts of the pool that may write to the group (D-CBC-28)."""
+    accounts = svc.accounts()
+    users = sorted(a for a in svc.chats().get(chat, ([], None))[0] if accounts.get(a) == "user")
+    found = await asyncio.gather(*(rights(svc, a, chat, fresh=fresh) for a in users))
+    return [a for a, got in zip(users, found, strict=True) if got and got.get("send")]
+
+
 def soonest(svc: Any, accounts: list[int], chat: int) -> list[int]:
     """The accounts that may write there within MAX_WAIT_S, the soonest first."""
     waits = [(wait, a) for a in accounts if (wait := svc.write_wait(a, chat)) is not None and wait <= MAX_WAIT_S]
@@ -129,6 +137,32 @@ async def check(svc: Any, chat: int, title: str, *, media_chat: int | None, butt
     # bots first, as before; of the same kind - the soonest
     can_post.sort(key=lambda a: accounts.get(a) != "bot")
     return Admins(can_post, can_edit)
+
+
+async def check_group(svc: Any, chat: int, title: str, *, media_chat: int | None, near: bool,
+                      avoid: frozenset[int] = frozenset()) -> Admins:
+    """The check before a post to a group (D-CBC-28): a user account writes it whole. There an admin can not edit what
+    others wrote, so nobody edits after it."""
+    chats, accounts = svc.chats(), svc.accounts()
+    members = chats.get(chat, ([], None))[0]
+    if not [a for a in members if a in accounts]:
+        raise NotReady(f"в «{title}» нет ни одного работающего аккаунта пула")
+    away = " (часть аккаунтов группы на паузе или отключена)" if any(a not in accounts for a in members) else ""
+    who = await writers(svc, chat, fresh=True)
+    if not who:
+        raise NotReady(f"в «{title}» ни одному пользовательскому аккаунту пула не разрешено писать{away}")
+    if media_chat is not None:
+        who = [a for a in who if a in chats.get(media_chat, ([], None))[0]]
+        if not who:
+            raise NotReady(f"тот, кто пишет в «{title}», не состоит в cbc db: пикчу не взять")
+    who = [a for a in who if a not in avoid]
+    if not who:
+        raise NotReady(f"в «{title}» больше некому отправить пост")
+    if near:
+        who = soonest(svc, who, chat)
+        if not who:
+            raise NotReady("отправить некому: аккаунты на паузе (FloodWait, лимит или выключен Outbox)")
+    return Admins(who, [])
 
 
 def forget(chat: int | None = None) -> None:

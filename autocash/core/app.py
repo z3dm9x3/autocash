@@ -43,7 +43,15 @@ from autocash.core.sorter.sorter import Sorter
 from autocash.core.storage.pg import Database, is_connection_error
 from autocash.core.storage.writer import BatchWriter
 from autocash.core.switches import Switches
-from autocash.core.telegram.api import CustomEmoji, EmojiSet, RawEvent, TelegramClient, TelegramError
+from autocash.core.telegram.api import (
+    ChatInfo,
+    CustomEmoji,
+    EmojiSet,
+    InviteInfo,
+    RawEvent,
+    TelegramClient,
+    TelegramError,
+)
 from autocash.core.trace.monitor import TraceMonitor
 from autocash.core.uploader.uploader import Uploader
 from autocash.modules.api import Module, Services
@@ -325,6 +333,7 @@ class App:
                              chats=self._chats, resolve=self._resolve, rights=self._rights,
                              write_wait=self._write_wait,
                              user_names=self._user_names,
+                             chat_info=self._chat_info, check_invite=self._check_invite,
                              accounts=self._active_accounts, usernames=self._usernames,
                              read_messages=self._read_messages,
                              set_reaction_book=lambda book: setattr(self.outbox, "reaction_book", book),
@@ -426,6 +435,20 @@ class App:
         if acc is None:
             raise TelegramError("ACCOUNT_GONE", f"account {account_id} is not in the pool")
         return await acc.limiter.call(READ, "resolveUsername", partial(acc.client.resolve_username, username))
+
+    async def _chat_info(self, account_id: int, ref: int | str) -> ChatInfo:
+        """What an address is: its id, title, @username, kind; a read (D-CBC-28)."""
+        acc = self.pool.accounts.get(account_id)
+        if acc is None:
+            raise TelegramError("ACCOUNT_GONE", f"account {account_id} is not in the pool")
+        return await acc.limiter.call(READ, "chatInfo", partial(acc.client.chat_info, ref))
+
+    async def _check_invite(self, account_id: int, link: str) -> InviteInfo:
+        """Where an invite link leads, without joining; a read (D-CBC-28)."""
+        acc = self.pool.accounts.get(account_id)
+        if acc is None:
+            raise TelegramError("ACCOUNT_GONE", f"account {account_id} is not in the pool")
+        return await acc.limiter.call(READ, "checkInvite", partial(acc.client.check_invite, link))
 
     async def _user_names(self, account_id: int, ids: list[int]) -> dict[int, str]:
         """The usernames of people the account has met, as a read (D-WEB-11)."""

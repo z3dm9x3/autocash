@@ -44,7 +44,8 @@ import asyncio
 import json
 import re
 import uuid
-from dataclasses import dataclass, field
+from collections import Counter
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from typing import Any
 
@@ -93,7 +94,18 @@ class Target:
     kind: str  # bot | channel
     chat_ref: str
     link: str | None
-    ready: bool = True  # False: an address added in the bot that is not found yet (⚠️), it cannot be chosen
+    ready: bool = True  # False: an address that is not found yet or waits for something (⚠️), it cannot be chosen
+    what: str | None = None  # бот | канал | группа, once Telegram has told (D-CBC-28)
+    address: str = ""  # shown under the name: @username, or the id
+
+    @property
+    def group(self) -> bool:
+        return self.what == S.GROUP
+
+    @property
+    def button(self) -> bool:
+        """A post there has a button for the link: a channel only."""
+        return self.kind == "channel" and not self.group
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,7 +150,9 @@ class Created:
 
 
 def _target(row: Any) -> Target:
-    return Target(row["code"], row["title"], row["kind"], row["chat_ref"], row["link"], row["status"] == "ok")
+    row = dict(row)
+    return Target(row["code"], row["title"], row["kind"], row["chat_ref"], row["link"], row["status"] == "ok",
+                  row.get("what"), S.address(row))
 
 
 def is_v4(svc: Any) -> bool:
@@ -148,9 +162,9 @@ def is_v4(svc: Any) -> bool:
 
 async def channel_ready(pool: Any, svc: Any, code: str) -> tuple[bool, str] | None:
     """Content 3.0 (D-BOT-12): (a bot of the pool may publish in the channel and a user account may edit its posts,
-    the title); None - the address is not a channel."""
+    the title); None - the address is not a channel (in a group nobody needs to be an admin, D-CBC-28)."""
     tgt = await target(pool, code)
-    if tgt is None or tgt.kind != "channel" or not tgt.chat_ref.lstrip("-").isdigit():
+    if tgt is None or not tgt.button or not tgt.chat_ref.lstrip("-").isdigit():
         return None
     return (await P.admins(svc, int(tgt.chat_ref), fresh=True)).ready, tgt.title
 
@@ -189,8 +203,15 @@ def address_of(text: str) -> str | None:
 
 
 async def targets(pool: Any) -> list[Target]:
-    rows = await pool.fetch("SELECT * FROM cbc.content_targets WHERE active ORDER BY sort, code")
-    return [_target(r) for r in rows]
+    """The addresses as the buttons of the bot: two of one name are told apart by the address (D-CBC-28)."""
+    found = [_target(r) for r in await pool.fetch(
+        "SELECT * FROM cbc.content_targets WHERE active ORDER BY sort, code")]
+    names = Counter(t.title for t in found)
+    out = []
+    for t in found:
+        title = f"{t.title} ({t.address})" if names[t.title] > 1 and t.address else t.title
+        out.append(replace(t, title=title if t.ready or title.startswith("⚠️") else f"⚠️ {title}"))
+    return out
 
 
 async def target(pool: Any, code: str) -> Target | None:
@@ -200,10 +221,11 @@ async def target(pool: Any, code: str) -> Target | None:
 
 def compose(tgt: Target, plain: str, entities: Entities, link: str | None,
             elinks: links_by_emoji.ELinks | None = None) -> Composed:
-    """The text of a mailing (customer 2026-12-15, 2026-12-23): no link («-») - as it is; to a channel or a group - a
-    button with the link; to the bot - no button and nothing added: «Участвовать» of the text, if it is there, becomes
-    the link (a link already on it goes). The links of a text of CBC (`nullink`) get the link too; with no link they
-    are words. The links by emoji (`elinks`) are put on their parts of the text and give no button."""
+    """The text of a mailing (customer 2026-12-15, 2026-12-23): no link («-») - as it is; to a channel - a button with
+    the link; to the bot and to a group (a user account writes there, D-CBC-28) - no button and nothing added:
+    «Участвовать» of the text, if it is there, becomes the link (a link already on it goes). The links of a text of
+    CBC (`nullink`) get the link too; with no link they are words. The links by emoji
+    (`elinks`) are put on their parts of the text and give no button."""
     src, by_emoji = [dict(e) for e in entities], list(elinks or [])
     ents = [dict(e) for e in entities]
 
@@ -212,7 +234,7 @@ def compose(tgt: Target, plain: str, entities: Entities, link: str | None,
 
     if link is None:
         return made([e for e in ents if not (e.get("_") == TEXT_URL and e.get("url") == NULLINK)], None)
-    if tgt.kind == "channel":
+    if tgt.button:
         return made(ents, link)
     for m in _WORD.finditer(plain):
         start, length = units(plain[:m.start()]), units(m.group(0))
@@ -223,7 +245,7 @@ def compose(tgt: Target, plain: str, entities: Entities, link: str | None,
 
 
 def link_has_place(composed: Composed) -> bool:
-    """False: the link goes nowhere - no button (a bot) and no word of the text for it."""
+    """False: the link goes nowhere - no button (a bot, a group) and no word of the text for it."""
     return composed.link is None or composed.button_url is not None or fill(
         composed.plain, composed.entities, composed.link)[2] > 0
 
@@ -427,6 +449,57 @@ async def add_source(pool: Any, svc: Any, *, author: int, raw: str, wait_s: floa
     if found is not None:
         return Added("found", found.what, found.title, reg.code, True)
     return Added("check", "", reg.title, reg.code, False)
+
+
+# ---- the addresses added on the site (D-CBC-28): the caller opens the READ WRITE transaction; CBC does the rest ------
+AddressError = S.AddressError
+ADDRESS_SWITCH = S.SWITCH
+
+
+@dataclass(frozen=True, slots=True)
+class Address:
+    """An address with all its steps, for the site. The invite link is not here: it is a secret."""
+
+    code: str
+    title: str
+    kind: str
+    what: str | None
+    address: str
+    status: str  # check | invite | join | request | rights | start | ok | failed
+    error: str | None
+    need: list[dict[str, Any]]  # status rights: {name, username, kind, right}
+    site: bool
+
+
+def _address(row: Any) -> Address:
+    row = dict(row)
+    need = row.get("need")
+    return Address(row["code"], row["title"], row["kind"], row.get("what"), S.address(row), row["status"],
+                   row.get("error"), json.loads(need) if isinstance(need, str) else need or [], bool(row.get("site")))
+
+
+async def addresses(pool: Any) -> list[Address]:
+    """Every address in use, in the order of the buttons; works on the base of before migration 019 too."""
+    return [_address(r) for r in await pool.fetch(
+        "SELECT * FROM cbc.content_targets WHERE active ORDER BY sort, code")]
+
+
+async def address(pool: Any, code: str) -> Address | None:
+    row = await pool.fetchrow("SELECT * FROM cbc.content_targets WHERE active AND code = $1", code)
+    return None if row is None else _address(row)
+
+
+async def add_address(con: Any, *, author: int, text: str) -> str:
+    """An address typed on the site (@name, t.me/name, an id, an invite link): its code. AddressError - not one."""
+    return await S.add(con, author, text)
+
+
+async def address_invite(con: Any, code: str, text: str) -> None:
+    await S.set_invite(con, code, text)
+
+
+async def address_retry(con: Any, code: str) -> None:
+    await S.retry(con, code)
 
 
 def _free(table: str) -> str:

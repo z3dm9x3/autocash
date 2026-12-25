@@ -515,8 +515,20 @@ body.wide .side { grid-template-columns: var(--nav1); }
 .ct-full .ct-msg-text { grid-row: 2; overflow-y: auto; background: #182533; color: #f5f5f5; border-radius: 12px; cursor: auto; }
 .dialog p.ct-premium { justify-self: start; padding: 8px 14px; border-radius: var(--r); background: var(--accent); color: var(--on); font-size: 15px; }
 .dialog p.ct-premium[hidden] { display: none; }
-.ct-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.ct-head .gbtn { min-height: 44px; }
+button.primary.ct-list { flex: none; width: 100%; min-height: 56px; font-size: 20px; font-weight: 700; }
+button.primary.ct-list:hover { filter: brightness(1.1); }
+.ct-add { flex: none; min-height: 44px; }
+.ct-add[aria-disabled="true"] { opacity: .55; cursor: default; }
+.ct-sum small { display: block; color: var(--muted); font-size: 13px; }
+.dialog.ct-address { width: min(480px, 92vw); }
+.ct-address-state { display: grid; gap: 8px; }
+.dialog .ct-address-state p { font-size: 15px; font-weight: 400; }
+.dialog .ct-address-state p.hint { font-size: 13px; }
+.ct-address-state ul { margin: 0; padding-left: 20px; display: grid; gap: 6px; font-size: 15px; }
+.ct-address input { width: 100%; min-height: 44px; font-size: 16px; }
+.ct-address [hidden], .ct-new[hidden] { display: none; }
+.ct-address p, .ct-address li { overflow-wrap: anywhere; }
+.ct-new .hint { min-height: 18px; }
 .ct-editing { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px; border: 2px solid var(--accent); }
 .ct-editing[hidden] { display: none; }
 .ct-tabs { justify-self: start; max-width: 100%; overflow-x: auto; }
@@ -542,8 +554,8 @@ button.ghost.no:hover:not(:disabled), button.ghost.no:focus-visible { background
 .f-code { font-family: ui-monospace, Consolas, monospace; } .f-spoiler { background: #41576d; } .f-a { color: #6ab3f3; text-decoration: underline; }
 .ct-msg-button { margin-top: 6px; border-radius: 8px; text-align: center; padding: 10px; font-weight: 600; }
 .ct-sum > div { display: flex; justify-content: space-between; gap: 12px; padding: 6px 0; border-top: 1px solid var(--line); font-size: 14px; }
-.ct-sum span:first-child { color: var(--muted); }
-.ct-sum span:last-child { text-align: right; }
+.ct-sum > div > span:first-child { color: var(--muted); }
+.ct-sum > div > span:last-child { text-align: right; }
 .send { min-height: 88px; padding: 12px 18px; border: 0; border-radius: 12px; color: #fff;
   background: linear-gradient(90deg, #15803d 0%, #15803d 34%, #be185d 50%, #15803d 66%, #15803d 100%) 100% 0/300% 100%; }
 .send:hover, .send:focus-visible { animation: flow 2.4s linear infinite; }
@@ -668,7 +680,7 @@ button.ghost.no:hover:not(:disabled), button.ghost.no:focus-visible { background
 /* Sunless Hole: shades of grey only; the pictures of a mailing keep their colours, to see what goes to the players */
 :root[data-theme="black"] { --good: #d6d6d6; --bad: #a8a8a8; --warn: #bdbdbd; }
 :root[data-theme="black"] body > *:not(#page-content, #ct-bank, script),
-:root[data-theme="black"] :is(.ct-bar, .ct-write > :not(.join), .ct-load, .ct-two, .ct-pic-empty, .ct-pic-card, .ct-msg-text, .ct-sum,
+:root[data-theme="black"] :is(.ct-bar, .ct-write > :not(.join), .ct-load, .ct-two, .ct-list, .ct-pic-empty, .ct-pic-card, .ct-msg-text, .ct-sum,
   .send, #ct-error, #ct-bank p, #ct-bank .dialog-actions, .ct-tile > span) { filter: grayscale(1); }
 :root[data-theme="black"] .ct-chat { background: #161616; }
 :root[data-theme="black"] .ct-msg { background: #232323; }

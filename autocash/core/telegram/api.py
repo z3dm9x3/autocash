@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -124,6 +125,37 @@ class EmojiSet:
     title: str
 
 
+# An invite link: t.me/+hash, t.me/joinchat/hash, tg://join?invite=hash; t.me/+digits is a phone number, not a chat.
+_INVITE = re.compile(r"^(?:(?:https?://)?(?:www\.)?(?:t|telegram)\.me/(?:\+|joinchat/)|tg://join\?invite=)"
+                     r"(?!\d{5,15}/?$)([\w-]{8,64})/?$", re.IGNORECASE)
+
+
+def invite_hash(ref: str) -> str | None:
+    """The hash of an invite link; None - it is not one (a @username, for example)."""
+    found = _INVITE.match(ref.strip())
+    return found.group(1) if found is not None else None
+
+
+@dataclass(frozen=True, slots=True)
+class ChatInfo:
+    """What an address is (D-CBC-28)."""
+
+    id: int  # marked; a bot - its user id
+    title: str
+    username: str | None  # no @
+    what: str  # бот | канал | группа (a supergroup too)
+
+
+@dataclass(frozen=True, slots=True)
+class InviteInfo:
+    """Where an invite link leads. Telegram names the id only to those who are in the chat (or may look into it)."""
+
+    title: str
+    what: str  # канал | группа
+    id: int | None  # marked; None - not told
+    member: bool  # the account that asked is there already
+
+
 class TelegramClient(Protocol):
     account_id: int  # known after start() at the latest
     kind: str  # "user" | "bot"
@@ -221,6 +253,20 @@ class TelegramClient(Protocol):
     async def user_names(self, ids: list[int]) -> dict[int, str]:
         """id -> the @username (no @) of these people now (a read, D-WEB-11); one this account has never met or
         without a username is skipped."""
+        ...
+
+    async def chat_info(self, ref: int | str) -> ChatInfo:
+        """A bot, a channel or a group by its @username or marked id (a read, D-CBC-28). A person is not an address:
+        TelegramError USER_NOT_ADDRESS."""
+        ...
+
+    async def check_invite(self, link: str) -> InviteInfo:
+        """Where an invite link leads, without joining (a read, D-CBC-28). The link is never in an error."""
+        ...
+
+    async def join(self, ref: str) -> int:
+        """Join a group or a channel by an invite link or a public @username (Outbox action "join", D-OBX-25);
+        returns its marked id, for a member already too. INVITE_REQUEST_SENT - an admin has to let the account in."""
         ...
 
     async def get_rights(self, chat_id: int) -> dict[str, bool]:

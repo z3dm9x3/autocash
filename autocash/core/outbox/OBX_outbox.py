@@ -29,6 +29,8 @@ Modules create tasks (OBX_tasks); the Outbox sends them by its rules:
   * a forward through bufferbox (D-OBX-10, OBX_bufferbox): the account of a forward is not in the group of the
     message - another account relays the message to bufferbox, the account reacts on the copy, forwards it and
     the copy is deleted (the lowest priority). Only then: a regular forward never goes through bufferbox.
+  * join (D-OBX-25): an account enters a group or a channel by an invite link or a @username; the chat goes to
+    `result_chat_id` and to the membership map at once. The link is a secret: it is never logged or reported.
 Each account sends its tasks one by one, different accounts send in parallel (FT-9.2).
 """
 
@@ -78,7 +80,16 @@ RIGHTS_READ_S = 15.0
 NO_MESSAGE = "сообщение не найдено"  # the check of a reaction: the message is gone
 
 # Methods that write to Telegram: paced by the Outbox queue; every other method is a read (D-OBX-7).
-WRITE_METHODS = frozenset({"send", "pin", "delete", "forward", "edit", "react", "invite", "read", "click"})
+WRITE_METHODS = frozenset({"send", "pin", "delete", "forward", "edit", "react", "invite", "read", "click", "join"})
+
+# The answers of Telegram that end a join (D-OBX-25): another try gives the same. A request waits for an admin.
+JOIN_REQUESTED = "INVITE_REQUEST_SENT"
+_JOIN_FINAL = frozenset({
+    JOIN_REQUESTED, "INVITE_HASH_EXPIRED", "INVITE_HASH_INVALID", "INVITE_HASH_EMPTY", "CHANNELS_TOO_MUCH",
+    "USERS_TOO_MUCH", "USER_BANNED_IN_CHANNEL", "USER_KICKED", "CHANNEL_PRIVATE", "CHANNEL_INVALID",
+    "USERNAME_INVALID", "USERNAME_NOT_OCCUPIED"})
+# A join is no message to a chat: each has a key of its own in the per-chat interval of the antiflood.
+_JOIN_CHAT = 10**15
 
 # Task kind -> API budget class of the pool limiter (FT-10.2).
 _BUDGET = {"command_reply": COMMAND_REPLY, "client_reply": CLIENT_REPLY}
@@ -802,14 +813,16 @@ class Outbox:
     async def _pace(self, acc: Account, task: _Task) -> None:
         """OBX_Antifloodwaiter: wait until this account may write to this chat (D-OBX-2)."""
         cfg = self._store.current.config.outbox.antiflood.get(acc.kind)
-        delay = self.antiflood.delay(cfg, acc.account_id, task.chat_id, self.fuse.factor(acc.account_id))
+        chat = _JOIN_CHAT + task.id if task.action == "join" else task.chat_id
+        delay = self.antiflood.delay(cfg, acc.account_id, chat, self.fuse.factor(acc.account_id))
         if delay > 0:
             task.waited_ms += int(delay * 1000)
             await asyncio.sleep(delay)
 
     def _paced(self, acc: Account, task: _Task) -> None:
         cfg = self._store.current.config.outbox.antiflood.get(acc.kind)
-        self.antiflood.wrote(cfg, acc.account_id, task.chat_id, factor=self.fuse.factor(acc.account_id))
+        chat = _JOIN_CHAT + task.id if task.action == "join" else task.chat_id
+        self.antiflood.wrote(cfg, acc.account_id, chat, factor=self.fuse.factor(acc.account_id))
 
     async def _write(self, sql: str, *args: Any, attempt: tuple[Any, ...] | None = None) -> Any:
         async def fn(conn: asyncpg.Connection) -> Any:
@@ -823,7 +836,8 @@ class Outbox:
 
     async def _finish(self, task: _Task, stage: str | None, status: Status, reason: str | None,
                       msg_id: int | None = None, attempt: tuple[Any, ...] | None = None,
-                      follow: list[OutboundDraft] | None = None, failed_protocol: bool = False) -> None:
+                      follow: list[OutboundDraft] | None = None, failed_protocol: bool = False,
+                      result_chat: int | None = None) -> None:
         waited, task.waited_ms = task.waited_ms, 0
 
         relayed: list[int] = []
@@ -834,6 +848,8 @@ class Outbox:
                                        waited) if failed_protocol else None
             if not failed_protocol:
                 await conn.execute(_FINISH, task.id, stage, str(status), reason, msg_id, waited)
+            if result_chat is not None:
+                await conn.execute("UPDATE outbound_tasks SET result_chat_id = $2 WHERE id = $1", task.id, result_chat)
             if attempt is not None:
                 await conn.execute(_ATTEMPT, *attempt)
             if failed_protocol and done is not None:
@@ -882,7 +898,7 @@ class Outbox:
         elif task.relay_for is not None and msg_id is None:
             # Delivered by an earlier attempt (RANDOM_ID_DUPLICATE): the copy's number is unknown.
             await self._relay_failed(task.relay_for, "NO_MESSAGE_ID")
-        if status in (Status.NOT_DELIVERED, Status.EXPIRED):
+        if status in (Status.NOT_DELIVERED, Status.EXPIRED) and reason != JOIN_REQUESTED:
             self._report(task, reason)
 
     def _report(self, task: _Task, reason: str | None) -> None:
@@ -898,9 +914,10 @@ class Outbox:
         if self._failure_last and now - self._failure_last < window:
             return
         self._failure_last, count, self._failure_count = now, self._failure_count, 0
-        title = "Сообщение не удалено" if task.action == "delete" else "Сообщение не доставлено"
+        title = ("Сообщение не удалено" if task.action == "delete" else "Аккаунт не вошёл в чат"
+                 if task.action == "join" else "Сообщение не доставлено")
         c = (logcard.card("Outbox", title, logcard.FAIL)
-             .row("чат", logcard.Code(task.chat_id))
+             .row("аккаунт" if task.action == "join" else "чат", logcard.Code(task.chat_id))
              .row("сообщение", logcard.Msg(task.target, task.chat_id, int(task.target)) if task.target else "")
              .row("задача", logcard.Code(task.id))
              .row("причина", logcard.Code(f"[{reason}]") if reason else "")
@@ -953,6 +970,9 @@ class Outbox:
             return
         if task.action == "read":
             await self._pin(acc, task, int(row["target_msg_id"]), attempts, cfg, read=True)
+            return
+        if task.action == "join":
+            await self._join(acc, task, str(row["text"]), attempts, cfg)
             return
         if task.action == "delete":
             await self._delete(acc, task, int(row["target_msg_id"]), attempts, cfg)
@@ -1243,6 +1263,39 @@ class Outbox:
             check = asyncio.create_task(self._check_reaction(task.id, chat_id, msg_id, account, emoji, keep))
             self._checks.add(check)
             check.add_done_callback(self._checks.discard)
+
+    async def _join(self, acc: Account, task: _Task, ref: str, attempts: int, cfg: Any) -> None:
+        """Action "join" (D-OBX-25): `ref` - an invite link or a @username. A repeat after a lost answer or a restart
+        finds the account in the chat already: done. `ref` goes nowhere but to Telegram."""
+        account = acc.account_id
+        try:
+            chat: int = await acc.limiter.call(_BUDGET.get(task.kind, NOTIFY), "join", lambda: asyncio.wait_for(
+                acc.client.join(ref), cfg.confirm_timeout_s))
+        except FloodWait as exc:
+            await self._write(_ATTEMPT, task.id, account, "flood_wait", exc.args[0])
+            self._release(task)
+            return
+        except TelegramError as exc:
+            attempt = (task.id, account, "error", exc.code)
+            if exc.code in _JOIN_FINAL:
+                await self._finish(task, "sending", Status.NOT_DELIVERED, exc.code, attempt=attempt)
+                self.failed += 1
+            elif self._pool.apply_error(acc, exc.code):  # restricted or lost: the task waits for the account
+                await self._write(_ATTEMPT, *attempt)
+                self._release(task)
+            else:
+                await self._retry(task, account, exc.code, attempts, cfg.max_attempts, cfg.retry_base_s)
+            return
+        except (OSError, TimeoutError) as exc:
+            await self._retry(task, account, f"NETWORK:{type(exc).__name__}", attempts, cfg.max_attempts,
+                              cfg.retry_base_s)
+            return
+        crashpoints.hit("output_after_send")
+        self._paced(acc, task)
+        self._pool.membership.set(chat, account)  # at once, as the update «joined» does
+        await self._finish(task, "delivered", Status.DELIVERED, None, attempt=(task.id, account, "joined", None),
+                           result_chat=chat)
+        self.delivered += 1
 
     async def _check_reaction(self, task_id: int, chat_id: int, msg_id: int, account: int, emoji: str,
                               keep: tuple[str, ...]) -> None:

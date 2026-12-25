@@ -29,6 +29,7 @@ from telethon.sessions import StringSession
 
 from autocash.core.telegram.api import (
     CLEAR_REACTION,
+    ChatInfo,
     ChatKind,
     CustomEmoji,
     DialogInfo,
@@ -38,9 +39,11 @@ from autocash.core.telegram.api import (
     EventHandler,
     EventKind,
     FloodWait,
+    InviteInfo,
     RandomIdDuplicate,
     RawEvent,
     TelegramError,
+    invite_hash,
 )
 
 log = logging.getLogger(__name__)
@@ -84,6 +87,25 @@ def error_code(exc: BaseException) -> str:
     if name in _GENERIC or not name.endswith("Error"):
         return str(getattr(exc, "message", None) or name)
     return _CAMEL.sub("_", name[: -len("Error")]).upper()
+
+
+def username_of(entity: Any) -> str | None:
+    """The @username (no @) of a user or a chat: its own, else the first active one of several."""
+    name = getattr(entity, "username", None) or next(
+        (u.username for u in getattr(entity, "usernames", None) or [] if u.active), None)
+    return str(name) if name else None
+
+
+def info_of(entity: Any) -> ChatInfo:
+    """An entity of Telethon as an address (D-CBC-28)."""
+    marked, username = int(utils.get_peer_id(entity)), username_of(entity)
+    if isinstance(entity, types.User):
+        if not entity.bot:
+            raise TelegramError("USER_NOT_ADDRESS", "a person is not an address")
+        title = " ".join(p for p in (entity.first_name, entity.last_name) if p)
+        return ChatInfo(marked, title, username, "бот")
+    return ChatInfo(marked, str(getattr(entity, "title", None) or ""), username,
+                    "канал" if getattr(entity, "broadcast", False) else "группа")
 
 
 def chat_kind(msg: Any) -> ChatKind:
@@ -740,11 +762,60 @@ class TelethonClient:
         out = {}
         for at in range(0, len(known), 200):
             for user in await self._client(functions.users.GetUsersRequest(id=known[at:at + 200])):
-                name = getattr(user, "username", None) or next(
-                    (u.username for u in getattr(user, "usernames", None) or [] if u.active), None)
+                name = username_of(user)
                 if name:
-                    out[int(user.id)] = str(name)
+                    out[int(user.id)] = name
         return out
+
+    async def chat_info(self, ref: int | str) -> ChatInfo:
+        method = "contacts.resolveUsername" if isinstance(ref, str) else "channels.getChannels"
+        return await self._call(method, self._chat_info(ref))
+
+    async def _named(self, username: str) -> Any:
+        """The entity of a @username: one request, its access hash goes to the cache."""
+        result = await self._client(functions.contacts.ResolveUsernameRequest(username=username.lstrip("@")))
+        marked = utils.get_peer_id(result.peer)
+        entity = next((e for e in (*result.users, *result.chats) if utils.get_peer_id(e) == marked), None)
+        if entity is None:
+            raise TelegramError("USERNAME_NOT_OCCUPIED")
+        return entity
+
+    async def _chat_info(self, ref: int | str) -> ChatInfo:
+        if isinstance(ref, str):
+            return info_of(await self._named(ref))
+        return info_of(await self._client.get_entity(await self._peer(ref)))
+
+    async def check_invite(self, link: str) -> InviteInfo:
+        return await self._call("messages.checkChatInvite", self._check_invite(link))
+
+    async def _check_invite(self, link: str) -> InviteInfo:
+        found = await self._client(functions.messages.CheckChatInviteRequest(hash=invite_hash(link) or ""))
+        chat = getattr(found, "chat", None)
+        if chat is not None:  # ChatInviteAlready; ChatInvitePeek - may look into it, not a member
+            info = info_of(chat)
+            return InviteInfo(info.title, info.what, info.id, isinstance(found, types.ChatInviteAlready))
+        return InviteInfo(str(found.title), "канал" if found.broadcast else "группа", None, False)
+
+    async def join(self, ref: str) -> int:
+        method = "messages.importChatInvite" if invite_hash(ref) else "channels.joinChannel"
+        return await self._call(method, self._join(ref))
+
+    async def _join(self, ref: str) -> int:
+        code = invite_hash(ref)
+        if code is None:
+            entity = await self._named(ref)
+            if not isinstance(entity, types.Channel):
+                raise TelegramError("CHANNEL_INVALID", "not a channel or a group")
+            await self._client(functions.channels.JoinChannelRequest(channel=utils.get_input_channel(entity)))
+            return int(utils.get_peer_id(entity))
+        try:
+            updates = await self._client(functions.messages.ImportChatInviteRequest(hash=code))
+        except errors.UserAlreadyParticipantError:
+            info = await self._check_invite(ref)
+            if info.id is None:
+                raise
+            return info.id
+        return int(utils.get_peer_id(updates.chats[0]))
 
     async def get_rights(self, chat_id: int) -> dict[str, bool]:
         return await self._call("channels.getParticipant", self._rights(chat_id))

@@ -58,7 +58,7 @@ Definition of Done (AGENTS.md, правило 7); сторож сам наход
 | orders | `orders_contract.py` | `cashiers`, `find_kassa`, `media_name`, `settle_cards`; поиск заявки: `find_orders`, `distinct_orders`, `Order` (D-ORDERS-30) | AS 1.0, RM, SS |
 | players | `players_contract.py` | `add_link`, `note_name`, `idents`, `resolve`, `heal`; `main_mel` (D-PLAYERS-6), `add_chats`, `chats_of` (D-PLAYERS-7) | orders, AS 1.0, AS 1.5 |
 | role_manager | `RM_contract.py` | `bare`, `SERVICE_USERS` | AS 1.0, AW, бот |
-| combinator/CBC | `CBC_contract.py` (в папке подмодуля; сторож понимает контракт подмодуля) | `targets`, `target`, `compose`, `create`, `cancel`, `content_runs`, `pics`, `add_upload`, `matches`, `pic_card`, `texts`, `full_texts`, `text`, `bank` (файлы CBC Bank), `mailings_of`, `add_emoji`, `emoji_asked`, `links`, `link`, `design_series`, `design_card`, `design` (`CBC_design`: «Актуал матч», D-CBC-19), `add_text`, `add_pic`, `add_link`, `add_source`, `address_of`, `channel_ready`, `db_group`, `add_forwarded_text`, `is_v4`, `rule` (`CBC_rule`), `mailings` (`CBC_mailings`), `change`, `edit` (`CBC_edit`), `links_by_emoji` (`CBC_links`), `link_has_place` (D-CBC-20) (Content, D-BOT-10, D-BOT-12, D-CBC-18); привод (D-AS-53): `command_of`, `answer_of`, `find_runs` (рассылки по номеру или названию, завершённые тоже) | бот, AS 1.0 (`AS_drive`, `AS_cli`) |
+| combinator/CBC | `CBC_contract.py` (в папке подмодуля; сторож понимает контракт подмодуля) | `targets`, `target`, `compose`, `create`, `cancel`, `content_runs`, `pics`, `add_upload`, `matches`, `pic_card`, `texts`, `full_texts`, `text`, `bank` (файлы CBC Bank), `mailings_of`, `add_emoji`, `emoji_asked`, `links`, `link`, `design_series`, `design_card`, `design` (`CBC_design`: «Актуал матч», D-CBC-19), `add_text`, `add_pic`, `add_link`, `add_source`, `address_of`, адреса с сайта (D-CBC-28): `addresses`, `address`, `add_address`, `address_invite`, `address_retry`; `channel_ready`, `db_group`, `add_forwarded_text`, `is_v4`, `rule` (`CBC_rule`), `mailings` (`CBC_mailings`), `change`, `edit` (`CBC_edit`), `links_by_emoji` (`CBC_links`), `link_has_place` (D-CBC-20) (Content, D-BOT-10, D-BOT-12, D-CBC-18); привод (D-AS-53): `command_of`, `answer_of`, `find_runs` (рассылки по номеру или названию, завершённые тоже) | бот, AS 1.0 (`AS_drive`, `AS_cli`) |
 | informator | `IF_contract.py` | `store` (черновик, группы, `create`), `players` (разбор списка игроков), `text`, `Group`; разовая отправка одному игроку: `send_to_user`, `cancel_send`, `PENDING`, `DELIVERED` | бот (`BOT_informator.py`); orders (реквесты, D-ORDERS-28) |
 | quickkast | `QK_contract.py` | `Catalog`, `Resolved`, `shared` | QK2 |
 | pdf_reader | `PDFR_contract.py` | `to_text`, `to_document`, `PdfDocument`, `PdfError` | AS 1.0, Check Reader |
@@ -71,7 +71,7 @@ Definition of Done (AGENTS.md, правило 7); сторож сам наход
 Таблица `switches` (ядро, `033_switches.sql`) — не данные модуля: модули к ней обращаются только через
 `Services.switches` (`register`, `is_on`, `since`, `set`, `listen`; `autocash/core/switches.py`), SQL к ней в модулях
 нет. Вне Autocash пишет только сайт касс — функцией `autocash.core.switches.write(con, name, on, "site:<логин>")`
-(строка с `site = true`), читает — `SELECT … FROM switches`. Имена: `rq` (orders), `qk`, `qk2`, `web`, `drive` (AS 1.0).
+(строка с `site = true`), читает — `SELECT … FROM switches`. Имена: `rq` (orders), `qk`, `qk2`, `web`, `drive` (AS 1.0), `cbcaddr` (CBC).
 Хук ядра `Module.delete_path` / `deleted()` (D-FC-10) — каждое удаление сообщения, как хук реакций.
 
 

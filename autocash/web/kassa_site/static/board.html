@@ -174,10 +174,11 @@
    </div>
    <div class="ct-bar low">
     <div class="ct-row" id="ct-targets"></div>
+    <button type="button" class="gbtn ct-add" id="ct-add">+ Добавить адрес</button>
    </div>
   </div>
   <aside class="ct-side">
-   <div class="ct-head"><h2 class="local-title">Предпросмотр</h2><button type="button" class="gbtn" id="ct-list">Лист отправок</button></div>
+   <button type="button" class="primary ct-list" id="ct-list">Лист отправок</button>
    <div class="ct-editing" id="ct-editing" hidden><span id="ct-editing-word"></span><button type="button" class="gbtn" id="ct-editing-off">Отменить правку</button></div>
    <div class="ct-chat" id="ct-chat" tabindex="0" aria-label="Предпросмотр сообщения"><div class="ct-msg"><div id="ct-msg-pic" class="ct-msg-pic"></div><div id="ct-msg-text" class="ct-msg-text"></div></div><div class="ct-msg-button" id="ct-msg-button" hidden>Участвовать</div></div>
    <div class="ct-sum" id="ct-sum"></div>
@@ -192,11 +193,32 @@
     <div class="seg ct-tabs" id="ct-bank-tabs" role="tablist"></div>
     <div class="ct-gallery" id="ct-gallery"></div>
     <div class="ct-full" id="ct-full" hidden><p class="ct-premium" id="ct-full-premium">Обнаружены Premium-эмодзи!</p><div class="ct-msg-text" id="ct-full-text" tabindex="0"></div></div>
+    <div class="ct-new ct-write" id="ct-new" hidden>
+      <input id="ct-new-name" class="ct-name" maxlength="60" placeholder="Название (необязательно)" aria-label="Название текста" autocomplete="off">
+      <div class="ct-editor">
+       <div id="ct-new-text" class="acc-text" contenteditable="true" role="textbox" aria-multiline="true" data-hint="Текст для банка" aria-label="Текст для банка"></div>
+       <button type="button" class="ct-smile" id="ct-new-smile" aria-label="Эмодзи" aria-haspopup="dialog" aria-expanded="false"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5a4.2 4.2 0 0 0 7 0M9 9.5v.5M15 9.5v.5"/></svg></button>
+       <div class="ct-emoji" id="ct-new-emoji" role="dialog" aria-label="Эмодзи" hidden><div class="ct-emoji-tabs" id="ct-new-emoji-tabs"></div><p class="ct-emoji-title" id="ct-new-emoji-title"></p><div class="ct-emoji-grid" id="ct-new-emoji-grid"></div></div>
+      </div>
+      <p class="hint" id="ct-new-note" role="status"></p>
+    </div>
     <div class="dialog-actions">
       <button type="button" class="primary" id="ct-bank-ok" disabled>Прикрепить</button>
       <button type="button" class="ghost" id="ct-bank-edit" hidden>Редактировать</button>
       <button type="button" class="ghost" id="ct-bank-back" hidden>Назад</button>
       <button type="button" class="ghost no" id="ct-bank-no">Отмена</button>
+    </div>
+  </div>
+</div>
+<div class="dialog-back" id="ct-address" hidden>
+  <div class="dialog ct-address" role="dialog" aria-modal="true" aria-labelledby="ct-address-title">
+    <p id="ct-address-title">Добавить адрес</p>
+    <div class="ct-address-state" id="ct-address-state" role="status"></div>
+    <input id="ct-address-in" maxlength="300" aria-label="Адрес или пригласительная ссылка" autocomplete="off" spellcheck="false">
+    <p class="error" id="ct-address-error" role="alert" hidden></p>
+    <div class="dialog-actions">
+      <button type="button" class="primary" id="ct-address-ok">Добавить</button>
+      <button type="button" class="ghost no" id="ct-address-no">Закрыть</button>
     </div>
   </div>
 </div>

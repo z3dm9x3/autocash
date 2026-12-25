@@ -14,6 +14,11 @@ the same transaction (the players get it one time), a regular one goes on.
 
 The bank (D-WEB-12): a picture of the page is added to it (`add_pic`), «Актуал матч» is chosen as a series.
 
+A text is added the same way (`add_text`, D-WEB-14), as /cbc addtext keeps it.
+
+An address (D-WEB-14) is only written down here (`add_target`, `target_invite`, `target_retry`): the search, the entry
+of an account and the rights are the work of CBC (D-CBC-28), the page asks for the state (`target_state`).
+
 The list of the mailings (`mailings`, D-WEB-9) gives each one as a choice of the page: it is copied or edited there. An
 edit (`edit`): the picture, the text and the links alone - the same mailing (`C.change`); its name, address or time - a
 new one in the place of the old one, both in one transaction.
@@ -52,6 +57,8 @@ OLD = "Заработает после перезапуска Autocash"
 LISTED = 200  # the newest mailings in the list
 BANK = 100  # the newest pictures and texts of CBC to choose from
 MAX_TEXT, MAX_CAPTION = 4096, 1024
+MAX_NAME = 60  # the name of a picture or a text of the bank
+ADDING_OFF = "Добавление адресов выключено: его включает вкладка «Переключатели»"
 MAX_TIMES, MAX_DATES = 48, 31
 CHECK_WAIT_S = 12.0  # the page waits this long for the check of a mailing just made
 CLOSE_S = 60  # a planned send this near is on its way already: it is not replaced by one of now
@@ -59,6 +66,11 @@ SAFE_INT = 2**53  # a bigger number (the id of a custom emoji) goes to the brows
 _CLOCK = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 _CARD = re.compile(r"^(?:https?://)?t\.me/c/(\d{1,15})/(?:\d{1,9}/)?(\d{1,9})(?:\?\S*)?$", re.IGNORECASE)
 _URL = re.compile(r"^(?:https?|tg)://[^\s<>\"]+$", re.IGNORECASE)
+
+
+# A link written as it is (the page marks no such ones, Telegram does): the bank keeps `nullink` in its place
+_BARE = re.compile(r"(?:https?://|tg://|www\.|(?<![\w./@-])(?:t|telegram)\.me/)[^\s<>\"]*[^\s<>\".,;:!?)\]»]",
+                   re.IGNORECASE)
 
 
 class ContentError(ValueError):
@@ -93,6 +105,26 @@ def entities_of(raw: Any, text: str) -> C.Entities:
             e["document_id"] = int(e["document_id"])
         out.append(e)
     return out
+
+
+def bare_links(text: str, entities: C.Entities) -> C.Entities:
+    """The entities with those of the links written as they are."""
+    taken = [(e["offset"], e["offset"] + e["length"]) for e in entities if e["_"] in (C.TEXT_URL, C.URL)]
+    found = []
+    for m in _BARE.finditer(text):
+        start = len(text[:m.start()].encode("utf-16-le")) // 2
+        size = len(m.group(0).encode("utf-16-le")) // 2
+        if all(start + size <= a or start >= b for a, b in taken):
+            found.append({"_": C.URL, "offset": start, "length": size})
+    return [*entities, *found]
+
+
+def address_of(a: C.Address) -> dict[str, Any]:
+    """An address for the page. `button`: a post there has one (a channel only)."""
+    group = a.what == "группа"
+    return {"code": a.code, "title": a.title, "kind": a.kind, "address": a.address, "group": group,
+            "what": a.what or ("бот" if a.kind == "bot" else "канал"), "button": a.kind == "channel" and not group,
+            "ready": a.status == "ok", "status": a.status, "error": a.error, "need": a.need, "site": a.site}
 
 
 def for_page(entities: C.Entities) -> C.Entities:
@@ -220,12 +252,21 @@ class _One:
         yield self.con
 
 
+class _Safe(_One):
+    """The same for one query: a number taken meanwhile spoils its savepoint, not the whole transaction."""
+
+    async def fetchval(self, *args: Any) -> Any:
+        async with self.con.transaction():
+            return await self.con.fetchval(*args)
+
+
 class ContentData:
     def __init__(self, pool: Any, data_dir: Path) -> None:
         self.pool = pool
         self.flag = data_dir / FLAG
         self.lock = asyncio.Lock()
         self.made: dict[str, dict[str, Any]] = {}  # the token of a press -> its answer: a repeat makes nothing new
+        self.added: dict[str, dict[str, Any]] = {}  # the same for the texts put into the bank
         self.asked: dict[str, dict[str, Any]] = {}  # the token -> the choice, for a send of now
 
     def sending(self) -> bool:
@@ -238,13 +279,13 @@ class ContentData:
             self.flag.unlink(missing_ok=True)
 
     async def view(self) -> dict[str, Any]:
-        targets, pics = await C.targets(self.pool), await C.pics(self.pool, BANK)
+        targets, pics = await C.addresses(self.pool), await C.pics(self.pool, BANK)
         since = datetime.now(MSK).date()
         matches = await C.matches(self.pool, since)
         files = await asyncio.to_thread(self._files, [*pics, *(p for days in matches.values() for _, p in days)])
-        kinds = {"bot": "бот", "channel": "канал или группа"}
-        return {"targets": [{"code": t.code, "title": t.title, "kind": t.kind, "what": kinds.get(t.kind, t.kind),
-                             "ready": t.ready} for t in targets],
+        adding = await self._adding()
+        return {"targets": [address_of(t) for t in targets],
+                "adding": {"on": bool(adding), "why": OLD if adding is None else "" if adding else ADDING_OFF},
                 "pics": [{"id": p.id, "title": p.title or f"🖼️ Пикча №{p.id}", "url": files.get(p.id)} for p in pics],
                 "matches": [{"series": s, "title": C.design.title(s),
                              "days": [{"date": d.isoformat(), "url": files.get(p.id)} for d, p in days]}
@@ -259,7 +300,7 @@ class ContentData:
 
     async def add_pic(self, data: bytes, title: Any) -> dict[str, Any]:
         """A picture of the page goes to the bank: the file waits for CBC, which makes its card in cbcdb."""
-        name = " ".join(str(title or "").split())[:60] or "Пикча с сайта"
+        name = " ".join(str(title or "").split())[:MAX_NAME] or "Пикча с сайта"
         try:
             made = await asyncio.to_thread(C.bank.jpeg, data)
         except (OSError, ValueError) as exc:
@@ -278,6 +319,78 @@ class ContentData:
             except asyncpg.UndefinedColumnError as exc:
                 raise ContentError(OLD) from exc
         raise AssertionError("unreachable")
+
+    async def add_text(self, body: dict[str, Any]) -> dict[str, Any]:
+        """A text of the page goes to the bank, its links become `nullink`; CBC makes its card in cbcdb. A repeat of
+        the same press (`token`) adds nothing more."""
+        token = str(body.get("token") or "")
+        if not re.fullmatch(r"[\w-]{8,64}", token):
+            raise ContentError("Обновите страницу")
+        plain = str(body.get("text") or "").replace("\r\n", "\n")
+        if not plain.strip():
+            raise ContentError("Введите текст")
+        if len(plain.encode("utf-16-le")) // 2 > MAX_TEXT:
+            raise ContentError(f"Текст длиннее {MAX_TEXT} символов")
+        entities = bare_links(plain, entities_of(body.get("entities") or [], plain))
+        title = " ".join(str(body.get("title") or "").split())[:MAX_NAME] or None
+        async with self.lock:
+            if token in self.added:
+                return self.added[token]
+            async with self.pool.acquire() as con, con.transaction():
+                await con.execute("SET TRANSACTION READ WRITE")
+                text_id = await C.add_text(_Safe(con), author=WHO.get(), plain=plain, entities=entities, chat=0, msg=0,
+                                           title=title)
+                kept = None if text_id is None else await C.text(con, text_id)
+            if text_id is None or kept is None:
+                raise ContentError("Введите текст")
+            answer = {"id": text_id, "title": title or "", "plain": kept[0], "entities": for_page(kept[1])}
+            self.added[token] = answer
+            while len(self.added) > 200:
+                self.added.pop(next(iter(self.added)))
+            return answer
+
+    # ---- the addresses (D-WEB-14)
+    async def _adding(self) -> bool | None:
+        """Is the adding of addresses turned on; None - Autocash is not restarted after the update."""
+        on = await self.pool.fetchval("SELECT is_on FROM switches WHERE name = $1", C.ADDRESS_SWITCH)
+        return None if on is None else bool(on)
+
+    async def _write_target(self, work: Any) -> Any:
+        """A change of an address in a transaction of its own; refused while the switch is off."""
+        adding = await self._adding()
+        if not adding:
+            raise ContentError(OLD if adding is None else ADDING_OFF)
+        for attempt in range(5):
+            try:
+                async with self.pool.acquire() as con, con.transaction():
+                    await con.execute("SET TRANSACTION READ WRITE")
+                    return await work(con)
+            except C.AddressError as exc:
+                raise ContentError(str(exc)) from exc
+            except (asyncpg.UniqueViolationError, asyncpg.InFailedSQLTransactionError):
+                if attempt == 4:  # the code was taken by the bot meanwhile
+                    raise
+        raise AssertionError("unreachable")
+
+    async def add_target(self, body: dict[str, Any]) -> dict[str, Any]:
+        text = str(body.get("address") or "")[:300]
+        code = await self._write_target(lambda con: C.add_address(con, author=WHO.get(), text=text))
+        return await self.target_state(code)
+
+    async def target_invite(self, code: str, body: dict[str, Any]) -> dict[str, Any]:
+        text = str(body.get("link") or "")[:300]
+        await self._write_target(lambda con: C.address_invite(con, code, text))
+        return await self.target_state(code)
+
+    async def target_retry(self, code: str) -> dict[str, Any]:
+        await self._write_target(lambda con: C.address_retry(con, code))
+        return await self.target_state(code)
+
+    async def target_state(self, code: str) -> dict[str, Any]:
+        found = await C.address(self.pool, code)
+        if found is None:
+            raise ContentError("Этого адреса уже нет")
+        return address_of(found)
 
     async def pic_state(self, name: str) -> dict[str, Any]:
         """Of a picture just added: «wait» - its card is on its way, «ready», «failed» - Telegram did not take it."""
@@ -478,7 +591,7 @@ class ContentData:
         if composed.button_url is not None:
             composed = replace(composed, button_text=button_of(body)[0], button_color=button_of(body)[1])
         if not C.link_has_place(composed):
-            raise ContentError("Ссылке нет места: в тексте для бота нужно слово «Участвовать»")
+            raise ContentError("Ссылке нет места: в тексте для бота и группы нужно слово «Участвовать»")
         most = MAX_CAPTION if pic is not None or series else MAX_TEXT
         if len(composed.shown()[0].encode("utf-16-le")) // 2 > most:
             raise ContentError(f"Текст длиннее {most} символов")

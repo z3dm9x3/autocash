@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from autocash.core.telegram.api import (
+    ChatInfo,
     ChatKind,
     CustomEmoji,
     DialogInfo,
@@ -25,9 +26,11 @@ from autocash.core.telegram.api import (
     EmojiSet,
     EventHandler,
     FloodWait,
+    InviteInfo,
     RandomIdDuplicate,
     RawEvent,
     TelegramError,
+    invite_hash,
 )
 
 SHARED = ("supergroup", "channel")
@@ -93,6 +96,11 @@ class FakeTelegram:
         self.invites: list[tuple[int, int, int]] = []  # (account_id, chat_id, user_id) - the action invite
         self.forward_replies: dict[tuple[int, int, int], int | None] = {}  # (account, chat, copy) -> reply_to
         self.usernames: dict[str, int] = {}  # public @username (lower case, no @) -> marked id
+        self.links: dict[str, int] = {}  # the hash of an invite link -> its chat; one not here is expired
+        self.by_request: set[int] = set()  # chats where an admin lets the members in
+        self.joins: list[tuple[int, int]] = []  # (account_id, chat_id) - the action join, each real entry
+        self.names: dict[int, str] = {}  # the names of bots
+        self.people: set[int] = set()  # @usernames of people, not of bots
         self.markups: dict[tuple[int, int, int], dict[str, Any]] = {}  # (bot, chat, msg_id) -> buttons (D-BOT-2)
         self.files: dict[str, bytes] = {}  # file name -> contents: download_media saves them (PDFR tests)
         self.random_ids: dict[tuple[int, int], int] = {}
@@ -643,6 +651,51 @@ class FakeClient:
     async def resolve_username(self, username: str) -> int:
         await asyncio.sleep(0)
         return self.server.resolve(self.account_id, username)
+
+    async def chat_info(self, ref: int | str) -> ChatInfo:
+        await asyncio.sleep(0)
+        server = self.server
+        server._api_call(self.account_id, "chatInfo")
+        names = {i: n for n, i in server.usernames.items()}
+        chat_id = server.usernames.get(ref.lstrip("@").lower()) if isinstance(ref, str) else ref
+        if chat_id is None:
+            raise TelegramError("USERNAME_NOT_OCCUPIED")
+        if chat_id in server.people:
+            raise TelegramError("USER_NOT_ADDRESS")
+        chat = server.chats.get(chat_id)
+        if chat_id > 0:
+            title = server.names.get(chat_id) or (chat.title if chat is not None else names.get(chat_id, ""))
+            return ChatInfo(chat_id, title, names.get(chat_id), "бот")
+        if chat is None or (isinstance(ref, int) and self.account_id not in chat.members):
+            raise TelegramError("CHANNEL_PRIVATE")
+        return ChatInfo(chat_id, chat.title, names.get(chat_id), "канал" if chat.kind == "channel" else "группа")
+
+    async def check_invite(self, link: str) -> InviteInfo:
+        """As in life: the id of the chat is told only to its member."""
+        await asyncio.sleep(0)
+        self.server._api_call(self.account_id, "checkInvite")
+        chat = self.server.chats.get(self.server.links.get(invite_hash(link) or "", 0))
+        if chat is None:
+            raise TelegramError("INVITE_HASH_EXPIRED")
+        member = self.account_id in chat.members
+        return InviteInfo(chat.title, "канал" if chat.kind == "channel" else "группа",
+                          chat.chat_id if member else None, member)
+
+    async def join(self, ref: str) -> int:
+        await asyncio.sleep(0)
+        server, code = self.server, invite_hash(ref)
+        server._api_call(self.account_id, "join")
+        chat_id = server.links.get(code, 0) if code else server.usernames.get(ref.lstrip("@").lower(), 0)
+        chat = server.chats.get(chat_id)
+        if chat is None:
+            raise TelegramError("INVITE_HASH_EXPIRED" if code else "USERNAME_NOT_OCCUPIED")
+        if self.account_id in chat.members:
+            return chat_id
+        if chat_id in server.by_request:
+            raise TelegramError("INVITE_REQUEST_SENT")
+        chat.members.add(self.account_id)
+        server.joins.append((self.account_id, chat_id))
+        return chat_id
 
     async def user_names(self, ids: list[int]) -> dict[int, str]:
         await asyncio.sleep(0)

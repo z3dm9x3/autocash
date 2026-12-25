@@ -66,10 +66,12 @@ async def content_app(app_factory: AppFactory, fake: FakeTelegram, config: dict[
     fake.usernames["mbkassa_rucash_bot"] = KASSA
     fake.add_chat(GROUP, "supergroup", "CBC work", members=(ACCOUNT, BOT))
     fake.add_chat(DB, "supergroup", "CBC DB", members=(ACCOUNT, BOT))
-    fake.add_chat(PROMO5, "channel", "Promo 5", members=(ACCOUNT, BOT))
+    fake.names[KASSA] = "RUCASH Bot"  # CBC shows the names as Telegram has them (D-CBC-28)
+    fake.add_chat(PROMO5, "channel", "TESTCASH Promo #5", members=(ACCOUNT, BOT))
     fake.chats[PROMO5].admins = {ACCOUNT, BOT}  # a bot publishes, a user account edits (Content 3.0)
     fake.add_chat(PROMO7, "channel", "Promo 7", members=(ACCOUNT, BOT))
     fake.usernames["promo_bot_x"] = 9310
+    fake.names[9310] = "Promo X"
     app = await started(app_factory(cfg=config, accounts=accounts, modules=[
         RoleManagerModule(), CBContentModule(), BotModule()]))
     app.store.directory.set_group(bare_group_id(GROUP), "cbc")
@@ -322,13 +324,15 @@ async def test_add_source(app_factory: AppFactory, fake: FakeTelegram, config: d
     menu = await add(menu, T.source_exists.format(title="RUCASH Bot"), "@mbkassa_rucash_bot")
     menu = await add(menu, T.source_exists.format(title="RUCASH Promo #4"), "2435298802")  # the number without -100
     menu = await add(menu, T.added_bot, "@promo_bot_x")
+    await wait_for(lambda: pool.fetchval("SELECT named_at IS NOT NULL FROM cbc.content_targets "
+                                         "WHERE raw = '@promo_bot_x'"), what="its name from Telegram")
     bot_row = await pool.fetchrow("SELECT * FROM cbc.content_targets WHERE raw = '@promo_bot_x'")
     assert (bot_row["status"], bot_row["kind"], bot_row["tg_id"], bot_row["title"]) == (
-        "ok", "bot", 9310, "@promo_bot_x (9310)")
+        "ok", "bot", 9310, "Promo X")
     menu = await add(menu, T.added_channel, "587 0000 001")
     channel_row = await pool.fetchrow("SELECT * FROM cbc.content_targets WHERE raw = '5870000001'")
     assert (channel_row["status"], channel_row["what"], channel_row["chat_ref"], channel_row["title"]) == (
-        "ok", "канал", str(PROMO7), f"Promo 7 ({PROMO7})")
+        "ok", "канал", str(PROMO7), "Promo 7")
     menu = await add(menu, T.source_check, "5870000999")
     wait_row = await pool.fetchrow("SELECT * FROM cbc.content_targets WHERE raw = '5870000999'")
     assert (wait_row["status"], wait_row["title"]) == ("check", "⚠️ 5870000999")
@@ -359,8 +363,8 @@ async def test_add_source(app_factory: AppFactory, fake: FakeTelegram, config: d
     await wait_for(lambda: pool.fetchval("SELECT status = 'ok' FROM cbc.content_targets WHERE code = $1",
                                          wait_row["code"]), what="the address found", timeout=60)
     row = await pool.fetchrow("SELECT * FROM cbc.content_targets WHERE code = $1", wait_row["code"])
-    assert (row["what"], row["tg_id"], row["title"]) == ("группа", -1005870000999, "Late group (-1005870000999)")
-    await wait_for(lambda: any(a == ACCOUNT and t == "✅ Источник: Late group (-1005870000999)\nТип: группа"
+    assert (row["what"], row["tg_id"], row["title"]) == ("группа", -1005870000999, "Late group")
+    await wait_for(lambda: any(a == ACCOUNT and t == "✅ Источник: Late group\nАдрес: -1005870000999\nТип: группа"
                                for a, c, _, t in fake.edits if c == DB), what="the card edited", timeout=60)
 
 

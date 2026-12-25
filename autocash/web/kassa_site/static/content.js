@@ -5,6 +5,7 @@ window.Content = (() => {
   const W = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];  // the calendar
   const DAYS = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"];
   const ACC = ["понедельник", "вторник", "среду", "четверг", "пятницу", "субботу", "воскресенье"];
+  const BARE = /(?:https?:\/\/|tg:\/\/|www\.|(?:^|[^\w./@-])(?:t|telegram)\.me\/)[^\s<>"]/i;  // a link written as it is
   const GENDER = [0, 0, 1, 0, 1, 1, 2];  // of the days: который / которую / которое
   const TEXT_URL = "MessageEntityTextUrl", CUSTOM = "MessageEntityCustomEmoji", NULLINK = "nullink";
   const CARD = /^(?:https?:\/\/)?t\.me\/c\/\d+\/(?:\d+\/)?\d+(?:\?\S*)?$/i;  // a text of the bank by the link to its card
@@ -31,7 +32,8 @@ window.Content = (() => {
   const full = (d) => `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()}`;
   const now = () => new Date(Date.parse(s.data.now) + performance.now() - s.clock);  // the clock of the server, MSK
   const target = () => s.data.targets.find((t) => t.code === s.target);
-  const isBot = () => target()?.kind === "bot";
+  const isBot = () => Boolean(target()) && !target().button;  // a bot or a group: a post there has no button
+  const noButton = () => `В ${target()?.group ? "группу" : "бота"} рассылка уходит без кнопки`;
   const hasButton = () => !isBot() && s.button;
   const addressOf = (raw) => {  // the address of a link, null - it is not one (the server checks it again)
     const url = raw.includes("://") ? raw : `https://${raw}`;
@@ -64,7 +66,8 @@ window.Content = (() => {
   }
 
   // ---- the text and its formatting: the field is editor.js
-  let editor = null;
+  let editor = null, writer = null;  // `writer` - the field of a new text of the bank
+  const fresh = {text: "", ents: [], token: null, error: "", draw: null};
   function typed(text, ents) {
     s.sel = null;
     s.linked = false;
@@ -107,16 +110,34 @@ window.Content = (() => {
   }
   const numbers = () => [...new Set(s.dates.map((k) => day(k).getDate()))].sort((a, b) => a - b);
   const EVERY = "каждый день";
+  // The days of a single mailing in words and the times that will go, by the same dates as `plan` of content.py: a day of
+  // the week is today while any time is still ahead. `at` - the clock of the server. Pure: checked by node.
+  function once({days, dates, times}, at) {
+    const today = new Date(at.getFullYear(), at.getMonth(), at.getDate()), all = uniq(times);
+    const ahead = all.filter((t) => new Date(`${iso(today)}T${t}`) > at), left = !all.length || ahead.length > 0;
+    const plus = (n) => new Date(today.getFullYear(), today.getMonth(), today.getDate() + n);
+    let list;
+    if (days.length) {
+      const first = plus(left ? 0 : 1), wd = (first.getDay() + 6) % 7;
+      list = days.map((d) => plus((left ? 0 : 1) + (d - wd + 7) % 7)).sort((a, b) => a - b);
+    } else list = uniq(dates).map(day).filter((d) => d > today || (left && +d === +today));
+    const gone = left && ahead.length < all.length && list.some((d) => +d === +today);  // a part of today is over
+    const only = gone && list.length > 1 ? ` (только в ${join(ahead)})` : "";
+    const name = (d) => {
+      if (+d === +today) return `сегодня${only}`;
+      if (+d === +plus(1)) return "завтра";
+      const wd = (d.getDay() + 6) % 7;
+      return days.length ? `${wd === 1 ? "во" : "в"} ${ACC[wd]}, ${pad(d.getDate())}.${pad(d.getMonth() + 1)}` : full(d);
+    };
+    return {words: days.length === 7 ? `${EVERY}, одну неделю` : join(list.map(name)), times: gone && list.length === 1 ? ahead : all};
+  }
+  const goes = () => (s.mode === "once" ? once(s, now()).times : uniq(s.times));
   function when() {
     if (keptWhen() && !s.edit.form) return s.edit.words;  // a regularity of the bot, the page has no such one
-    const regular = s.mode === "regular";
-    if (s.days.length === 7) return regular ? EVERY : `${EVERY}, одну неделю`;
-    if (s.days.length) {
-      return regular ? join(s.days.map((d) => `${["каждый", "каждую", "каждое"][GENDER[d]]} ${ACC[d]}`))
-        : `в ${join(s.days.map((d) => `${["следующий", "следующую", "следующее"][GENDER[d]]} ${ACC[d]}`))}`;
-    }
-    if (!s.dates.length) return "";
-    return regular ? `каждое ${join(numbers().map((n) => `${n}-е`))} число` : join(s.dates.map((k) => full(day(k))));
+    if (s.mode === "once") return once(s, now()).words;
+    if (s.days.length === 7) return EVERY;
+    if (s.days.length) return join(s.days.map((d) => `${["каждый", "каждую", "каждое"][GENDER[d]]} ${ACC[d]}`));
+    return s.dates.length ? `каждое ${join(numbers().map((n) => `${n}-е`))} число` : "";
   }
   function why() {
     const limit = s.pic ? 1024 : 4096;
@@ -128,8 +149,9 @@ window.Content = (() => {
     if (s.text.length > limit) return `Текст длиннее ${limit} символов`;
     if (!keptWhen()) {
       if (s.edit?.paused) return "На паузе можно менять только пикчу, текст и ссылки";
-      if (!when()) return "Выберите день или дату";
+      if (!s.days.length && !s.dates.length) return "Выберите день или дату";
       if (!s.times.length) return "Выберите время";
+      if (s.mode === "once" && s.dates.includes(iso(now())) && !s.times.some((t) => new Date(`${iso(now())}T${t}`) > now())) return "Сегодня это время уже прошло";
       if (s.mode === "regular" && numbers().filter((n) => n > 28).length > 1) return "29, 30 и 31 вместе нельзя";
       if (!next()) return "Это время уже прошло";
     }
@@ -245,7 +267,7 @@ window.Content = (() => {
     const raw = $("ct-link").value.trim(), good = Boolean(addressOf(raw)), b = $("ct-button"), on = hasButton();
     for (const id of ["ct-link", "ct-label"]) {
       $(id).disabled = isBot();
-      $(id).title = isBot() ? "В бота рассылка уходит без кнопки" : "";
+      $(id).title = isBot() ? noButton() : "";
     }
     field($("ct-label"), s.label);
     $("ct-label").classList.toggle("bad", on && !s.label.trim());
@@ -253,7 +275,7 @@ window.Content = (() => {
     b.disabled = isBot();  // with no link yet a press leads to its field, a long one - to the colours
     b.className = `ct-ok c-${s.color}${on ? " done" : good && !isBot() ? " can" : " off"}`;
     b.setAttribute("aria-pressed", String(on));
-    b.title = isBot() ? "В бота рассылка уходит без кнопки" : `${on ? "Убрать кнопку" : good ? "Добавить кнопку" : "Сначала укажите ссылку"}. Удерживайте, чтобы выбрать цвет`;
+    b.title = isBot() ? noButton() : `${on ? "Убрать кнопку" : good ? "Добавить кнопку" : "Сначала укажите ссылку"}. Удерживайте, чтобы выбрать цвет`;
   }
 
   function draw() {
@@ -270,26 +292,25 @@ window.Content = (() => {
     $("ct-to-bank").textContent = s.saving ? "Сохраняю в банк…" : s.pic && !fresh && !s.pic.gone ? "Уже в банке" : "Добавить в банк";
     $("ct-to-bank").disabled = s.saving || !fresh;
     drawLink();
-    fill($("ct-targets"), s.data.targets.map((t) => {
-      const b = chip(t.title, t.code === s.target, () => set({target: t.code}), t.ready ? t.what : "ещё не найден");
-      b.disabled = !t.ready;
-      return b;
-    }));
+    drawTargets();
     drawJoin();
     $("ct-msg-button").hidden = !hasButton();
     $("ct-msg-button").textContent = s.label.trim() || LABEL;
     $("ct-msg-button").className = `ct-msg-button c-${s.color}`;
     shown($("ct-msg-text"));
-    const near = next(), rows = [["Название", $("ct-name").value.trim() || "—"], ["Куда", target()?.title || "—"], ["Когда", when() || "—"], ["Время", s.times.length ? `${uniq(s.times).join(", ")} МСК` : keptWhen() ? "как было" : "—"],
+    const near = next(), rows = [["Название", $("ct-name").value.trim() || "—"], ["Куда", target() ? place(target()) : "—"], ["Когда", when() || "—"], ["Время", s.times.length ? `${(goes().length ? goes() : uniq(s.times)).join(", ")} МСК` : keptWhen() ? "как было" : "—"],
       ["🖼️ Пикча", s.pic ? `${s.pic.title}${s.pic.series ? ` · ${picNow().note}` : ""}` : "нет"], ["Символов", `${s.text.length} из ${s.pic ? 1024 : 4096}`],
       ["Ближайшая", keptWhen() ? `${s.edit.at || "—"}` : when() && near ? `${full(near)} ${pad(near.getHours())}:${pad(near.getMinutes())}` : "—"]];
-    $("ct-sum").replaceChildren(...rows.map(([k, v]) => el("div", {}, el("span", {textContent: k}), el("span", {textContent: v}))));
+    $("ct-sum").replaceChildren(...rows.map(([k, v]) => el("div", {}, el("span", {textContent: k}), el("span", {}, v))));
+    s.said = said();
     $("ct-editing").hidden = !s.edit;
     $("ct-editing-word").textContent = s.edit ? `Правка №${s.edit.id}${s.edit.paused ? " · на паузе" : ""}` : "";
     $("ct-reset").disabled = pristine();
     drawSend();
     if (s.down) { s.down = false; bottom(); }
   }
+  const said = () => JSON.stringify([when(), goes()]);  // a page left open: «сегодня» may be over by now
+  const timed = () => (when() ? `${when()} в ${join(goes())} МСК` : s.edit.words);
   function drawSend() {
     const b = $("ct-send"), stop = why(), done = s.made, runs = done && done.runs.map((r) => `№${r.id} · ${r.at}`).join(", ");
     const off = !done && stop === OFF;  // the press opens the settings
@@ -298,17 +319,17 @@ window.Content = (() => {
     const [head, sub] = s.busy ? ["Проверяю права и отправляю…", ""] : done?.edited && !done.cancelled ? ["Сохранено", runs] : done?.now ? ["Отправляется сейчас", `№${done.now.id} · ${done.now.at}`]
       : done?.cancelled ? ["Отменено", runs] : done ? ["Запланировано", `${runs}. Нажмите ещё раз — отправить сейчас`]
         : stop ? [s.edit ? "Сохранить" : s.mode === "regular" ? "Запустить" : "Отправить", off ? `${stop} — открыть настройки` : stop]
-          : s.edit ? ["Сохранить", keptWhen() ? `${s.edit.words} · ${target().title}` : `${when()} в ${join(uniq(s.times))} МСК · ${target().title}`]
-          : [`${s.mode === "regular" ? "Отправлять" : "Отправить"} ${when()}`, `в ${join(uniq(s.times))} МСК · ${target().title}`];
+          : s.edit ? ["Сохранить", `${keptWhen() && !s.edit.form ? s.edit.words : timed()} · ${target().title}`]
+          : [`${s.mode === "regular" ? "Отправлять" : "Отправить"} ${when()}`, `в ${join(goes())} МСК · ${target().title}`];
     b.replaceChildren(el("b", {textContent: head}), el("span", {textContent: sub}));
     $("ct-undo").hidden = !done || Boolean(done.cancelled) || Boolean(done.now && s.mode === "once");
     $("ct-again").hidden = !done;
   }
 
   // ---- a window over the page: Esc, a click past it and its button close it
-  function open(id, closer) {
+  function open(id, closer, closed) {
     const back = $(id), was = document.activeElement;
-    const close = () => { back.hidden = true; document.removeEventListener("keydown", key); was?.focus?.(); };
+    const close = () => { back.hidden = true; document.removeEventListener("keydown", key); was?.focus?.(); closed?.(); };
     const key = (e) => { if (e.key === "Escape" && $("dialog").hidden) close(); };
     back.hidden = false;
     document.addEventListener("keydown", key);
@@ -317,6 +338,116 @@ window.Content = (() => {
     $(closer).focus();
     return close;
   }
+  // ---- the addresses (D-WEB-14): added in a window, the work is done by CBC; the page only asks how it goes
+  const STEPS = {check: "⏳ ищу", invite: "❗ нужна ссылка", join: "⏳ входит", request: "⏳ заявка отправлена", rights: "❗ нужны права",
+    start: "⏳ отправляю /start", failed: "❗ не добавлен"};
+  const place = (t) => el("span", {}, t.title, ...(t.address && t.address !== t.title ? [el("small", {textContent: t.address})] : []));
+  function drawTargets() {
+    fill($("ct-targets"), s.data.targets.map((t) => {
+      const b = chip(t.title, t.code === s.target, () => (t.ready ? set({target: t.code}) : openAddress(t)),
+        t.ready ? t.address || t.what : t.site ? STEPS[t.status] || "⏳" : "ещё не найден");
+      b.disabled = !t.ready && !t.site;
+      return b;
+    }));
+    const {on, why: off} = s.data.adding || {on: false, why: ""}, add = $("ct-add");
+    add.setAttribute("aria-disabled", String(!on));
+    add.title = on ? "" : off;
+  }
+  let asking = 0;  // the window that asks for its state now
+  function openAddress(target) {
+    const turn = ++asking, box = $("ct-address-state"), input = $("ct-address-in"), ok = $("ct-address-ok"), error = $("ct-address-error");
+    let is = target || null, busy = false, step = null, need = "";
+    const close = open("ct-address", "ct-address-no", () => { if (turn === asking) asking++; clearTimeout(timer); refresh(); });
+    let timer = null;
+    const mine = () => turn === asking;
+    const say = (text) => { error.textContent = text; error.hidden = !text; };
+    const line = (text, cls = "") => el("p", {className: cls, textContent: text});
+    const known = () => Boolean(is.address);
+    const rights = () => {
+      const bots = is.need.some((n) => n.kind === "bot");
+      return [line(is.group ? "Разрешите аккаунту писать в группе:" : "Назначьте администраторами канала:"), el("ul", {}, ...is.need.map((n) => el("li", {},
+        el("b", {textContent: `${n.name}${n.username ? ` ${n.username}` : ""}`}), ` — ${n.right}`))),
+      ...(bots ? [line("Бота в канал добавляет администратор: по ссылке бот войти не может.", "hint")] : []), line("Проверяю каждые 10 секунд", "hint")];
+    };
+    const VIEW = {
+      check: () => [line("Ищу адрес…")],
+      invite: () => [line(known() ? `Аккаунт не состоит в «${is.title}». Пришлите пригласительную ссылку` : "Пришлите пригласительную ссылку")],
+      join: () => [line("Аккаунт входит…")],
+      request: () => [line("Заявка отправлена, примите её в канале")],
+      rights: () => (is.need.length ? rights() : [line("Проверяю права…")]),
+      start: () => [line("Отправляю /start…")],
+      ok: () => [line("Готово")],
+      failed: () => [line("Не получилось")],
+    };
+    function draw_() {
+      const status = is ? is.status : "new", key = JSON.stringify([is, busy]), can = s.data.adding.on;
+      if (key === need) return;
+      need = key;
+      const asks = status === "new" || status === "invite";
+      $("ct-address-title").textContent = is ? (known() && is.address !== is.title ? `${is.title} · ${is.address}` : is.title) : "Добавить адрес";
+      input.hidden = !asks;
+      input.placeholder = is ? "t.me/+… или t.me/имя канала" : "@имя, t.me/имя, айди или t.me/+…";
+      input.disabled = busy || !can;
+      box.replaceChildren(...(is ? (VIEW[status] || VIEW.check)() : [line("Бот, канал или группа: @имя, ссылка t.me, айди или пригласительная ссылка", "hint")]),
+        ...(can ? [] : [line(s.data.adding.why, "hint")]));
+      ok.hidden = !asks && status !== "failed";
+      ok.textContent = busy ? "Отправляю…" : status === "failed" ? "Повторить" : is ? "Отправить ссылку" : "Добавить";
+      ok.disabled = busy || !can || (asks && !input.value.trim());
+      $("ct-address-no").textContent = status === "ok" ? "Готово" : "Закрыть";
+      if (step !== status) {  // another step: what was said of the one before goes
+        step = status;
+        input.value = "";
+        if (asks) { ok.disabled = true; input.focus(); }
+      }
+    }
+    async function took(next) {
+      if (!mine()) return;
+      const was = is?.status;
+      is = next;
+      say(is.error || "");
+      draw_();
+      if (is.status === "ok" && was !== "ok") {
+        await load().catch(() => null);
+        if (mine()) set({target: is.code}); else draw();
+      }
+      if (mine()) poll();
+    }
+    function poll() {
+      clearTimeout(timer);
+      if (!is || is.status === "ok") return;
+      timer = setTimeout(async () => {
+        try { const next = await call(`/api/content/target/${is.code}`); if (!busy) { await took(next); return; } } catch (e) { if (mine()) say(e.message === "Failed to fetch" ? "Нет связи с сервером" : e.message); }
+        if (mine()) poll();
+      }, 2000);
+    }
+    async function go_() {
+      if (busy || ok.disabled) return;
+      const value = input.value.trim();
+      busy = true;
+      say("");
+      draw_();
+      let next = null;
+      try {
+        next = !is ? await call("/api/content/target", {address: value})
+          : is.status === "failed" ? await call(`/api/content/target/${is.code}/retry`, {}) : await call(`/api/content/target/${is.code}/invite`, {link: value});
+      } catch (e) { if (mine()) say(e.message === "Failed to fetch" ? "Нет связи с сервером" : e.message); }
+      busy = false;
+      if (!mine()) return;
+      if (next) await took(next); else { draw_(); if (!input.hidden) input.focus(); }
+    }
+    ok.onclick = go_;
+    input.oninput = () => { say(""); ok.disabled = busy || !s.data.adding.on || !input.value.trim(); };
+    input.onkeydown = (e) => { if (e.key === "Enter") go_(); };
+    input.value = "";
+    say(is?.error || "");
+    draw_();
+    poll();
+    return close;
+  }
+  async function refresh() {  // the row, while someone in it is still on the way
+    try { await load(); draw(); } catch { /* the next look */ }
+  }
+
   // the bank: the pictures, the texts, the mailings to come and those of before - one window
   const STATES = {queued: "запланирована", paused: "на паузе", done: "отправлена", failed: "не отправлена", cancelled: "отменена"};
   const premium = (x) => x.entities.some((e) => e._ === CUSTOM);
@@ -338,6 +469,7 @@ window.Content = (() => {
     };
     const choose = (tiles, b) => tiles.forEach((x) => { x.classList.toggle("on", x === b); x.setAttribute("aria-pressed", String(x === b)); });
     const buttons = (word, runs) => {
+      $("ct-new").hidden = true;
       ok.textContent = word;
       ok.hidden = !word;
       ok.disabled = change.disabled = true;
@@ -364,7 +496,7 @@ window.Content = (() => {
       add.append(el("span", {className: "ct-tile-pic", textContent: "+"}), el("b", {textContent: "Новая пикча"}), el("span", {textContent: "С компьютера сразу в банк"}));
       list.replaceChildren(add, ...tiles);
     }
-    async function texts() {  // a card opens the whole text; from there it goes into the field
+    async function texts(fresh = null) {  // `fresh` - the text just added: the first one, opened; a card opens the whole text; from there it goes into the field
       buttons("", false);
       note("Загружаю…");
       const data = await fetched("/api/content/texts");
@@ -383,13 +515,56 @@ window.Content = (() => {
         back.onclick = () => whole(null);
         ok.focus();
       };
-      if (!data.texts.length) { note("Банк пуст"); return; }
-      list.replaceChildren(...data.texts.map((x) => {
+      const add = btn("", () => write(), "ct-tile add");
+      add.append(el("span", {className: "ct-tile-pic", textContent: "+"}), el("b", {textContent: "Новый текст"}), el("span", {textContent: "Сразу в банк"}));
+      const all = fresh ? [fresh, ...data.texts.filter((x) => x.id !== fresh.id)] : data.texts;
+      list.replaceChildren(add, ...all.map((x) => {
         const b = btn("", () => { from = b; whole(x); }, "ct-tile");
+        if (x === fresh) from = b;
         b.append(el("b", {textContent: x.title || x.plain.trim().split("\n")[0] || `Текст №${x.id}`}), flat(x.plain, x.entities),
           ...(premium(x) ? [el("span", {className: "ct-tag", textContent: "Premium-эмодзи"})] : []), el("span", {textContent: `№${x.id}`}));
         return b;
       }));
+      if (fresh) whole(fresh);
+    }
+    function write() {  // a new text of the bank: what is typed stays until it is saved
+      const turn = bankTurn;
+      let busy = false;
+      const drawNew = () => {
+        writer.draw();
+        const linked = BARE.test(fresh.text) || fresh.ents.some((e) => e._ === TEXT_URL || e._ === "MessageEntityUrl");
+        const long = fresh.text.length > 4096;
+        $("ct-new-note").textContent = fresh.error || (long ? `Текст длиннее 4096 символов: ${fresh.text.length}`
+          : linked ? "Ссылка в тексте не сохранится: на её место встанет ссылка рассылки" : "");
+        $("ct-new-note").classList.toggle("error", Boolean(fresh.error || long));
+        ok.disabled = busy || long || !fresh.text.trim();
+        ok.textContent = busy ? "Сохраняю…" : "Добавить в банк";
+      };
+      fresh.draw = drawNew;
+      list.hidden = true;
+      $("ct-new").hidden = ok.hidden = back.hidden = false;
+      back.onclick = () => turnTo("texts");
+      $("ct-new-name").oninput = () => { fresh.token = null; };
+      ok.onclick = async () => {
+        busy = true;
+        fresh.error = "";
+        fresh.token ||= crypto.randomUUID();  // a repeat after a lost answer adds no second text
+        drawNew();
+        try {
+          const made = await call("/api/content/texts", {token: fresh.token, title: $("ct-new-name").value.trim(), text: fresh.text, entities: fresh.ents});
+          Object.assign(fresh, {text: "", ents: [], token: null});
+          $("ct-new-name").value = "";
+          writer.redraw();
+          toast("Текст добавлен в банк, вы восхитительны!", {ms: 5000});
+          if (turn === bankTurn) turnTo("texts", made);
+          return;
+        } catch (e) { fresh.error = e.message === "Failed to fetch" ? "Нет связи с сервером" : e.message; }
+        busy = false;
+        if (turn === bankTurn) drawNew();
+      };
+      writer.redraw();
+      drawNew();
+      writer.focus();
     }
     async function runs(live) {
       buttons("Скопировать", true);
@@ -413,7 +588,7 @@ window.Content = (() => {
       });
       if (tiles.length) list.replaceChildren(...tiles); else note(live ? "Запланированных рассылок нет" : "Прошлых рассылок нет");
     }
-    function turn(to) {
+    function turnTo(to, made = null) {
       bankTab = to;
       bankTurn++;
       list.hidden = false;
@@ -421,14 +596,14 @@ window.Content = (() => {
       list.scrollTop = 0;
       list.classList.toggle("texts", to !== "pics");
       $("ct-bank-tabs").replaceChildren(...TABS.map(([key, name]) => {
-        const b = btn(name, () => turn(key), key === bankTab ? "on" : "");
+        const b = btn(name, () => turnTo(key), key === bankTab ? "on" : "");
         b.setAttribute("role", "tab");
         b.setAttribute("aria-selected", String(key === bankTab));
         return b;
       }));
-      if (to === "pics") pics(); else if (to === "texts") texts(); else runs(to === "live");
+      if (to === "pics") pics(); else if (to === "texts") texts(made); else runs(to === "live");
     }
-    turn(tab);
+    turnTo(tab);
   }
 
   // ---- the whole choice of the page: cleared, given back, taken from a mailing
@@ -752,6 +927,9 @@ window.Content = (() => {
     };
     document.addEventListener("pointerdown", (e) => { if (!colors.contains(e.target)) palette(false); });
     document.addEventListener("keydown", (e) => { if (e.key === "Escape") palette(false); });
+    $("ct-add").onclick = () => { if (s.data?.adding?.on) openAddress(null); else toast(s.data?.adding?.why || "Обновите страницу", {ms: 6000}); };
+    Emoji.panel({button: $("ct-new-smile"), box: $("ct-new-emoji"), tabs: $("ct-new-emoji-tabs"), title: $("ct-new-emoji-title"),
+      grid: $("ct-new-emoji-grid"), pick: (e) => writer.emoji(e)});
     $("ct-text-bank").onclick = () => openBank("texts");
     Emoji.panel({button: $("ct-smile"), box: $("ct-emoji"), tabs: $("ct-emoji-tabs"), title: $("ct-emoji-title"),
       grid: $("ct-emoji-grid"), pick: (e) => editor.emoji(e)});
@@ -793,6 +971,8 @@ window.Content = (() => {
     if (!bound) {
       bound = true;
       editor = Editor($("ct-text"), {get: () => ({text: s.text, ents: s.ents}), change: typed, image: take});
+      writer = Editor($("ct-new-text"), {get: () => fresh, image: () => {},
+        change: (text, ents) => { Object.assign(fresh, {text, ents, token: null, error: ""}); fresh.draw?.(); }});
       bind();
     }
     try {
@@ -823,9 +1003,11 @@ window.Content = (() => {
         else toast(now.got < now.total ? `Эмодзи добавлены: ${now.got} из ${now.total}` : "Эмодзи добавлены", {ms: 8000});
       }
     } catch { /* the next look */ }
+    if (s.data?.targets.some((t) => t.site && !t.ready && t.status !== "failed")) await refresh();
+    else if (s.data && s.said !== said()) draw();
     clearTimeout(watching);
     watching = setTimeout(watch, WATCH_MS);
   }
   $("settings").onclick = openSettings;
-  return {show, state: s};
+  return {show, state: s, once};
 })();

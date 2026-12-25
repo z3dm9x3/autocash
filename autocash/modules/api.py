@@ -22,7 +22,7 @@ from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.core.record import MessageRecord
 from autocash.core.storage.pg import Database
 from autocash.core.switches import Switches
-from autocash.core.telegram.api import CustomEmoji, EmojiSet, RawEvent
+from autocash.core.telegram.api import ChatInfo, CustomEmoji, EmojiSet, InviteInfo, RawEvent
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,6 +191,11 @@ class Services:
     # (account, @username) -> the marked id; one read through the limiter of that account, which keeps the
     # access hash and so may write there afterwards. Raises FloodWait / TelegramError as is (D-CB-3).
     resolve: Callable[[int, str], Awaitable[int]] | None = None
+    # (account, @username or marked id) -> the id, the title, the @username and the kind of a bot, a channel or a group;
+    # one read through the limiter of that account. Raises FloodWait / TelegramError as is (D-CBC-28).
+    chat_info: Callable[[int, int | str], Awaitable[ChatInfo]] | None = None
+    # (account, invite link) -> where the link leads, without joining; a read as above (D-CBC-28).
+    check_invite: Callable[[int, str], Awaitable[InviteInfo]] | None = None
     # (account, ids) -> the @username (no @) of each of these people now; one the account has never met or without a
     # username is not there. One getUsers through its limiter as a read; raises as is (D-WEB-11).
     user_names: Callable[[int, list[int]], Awaitable[dict[int, str]]] | None = None

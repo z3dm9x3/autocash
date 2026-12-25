@@ -23,14 +23,16 @@ DEFAULT_PRIORITY = 5
 KIND_PRIORITY = dict.fromkeys(KINDS, DEFAULT_PRIORITY)
 # invite (D-OBX-11): add the user target_msg_id (a user id there) to the group chat_id; bound to an account.
 # read (D-OBX-12): mark the private dialog chat_id read up to target_msg_id (the account's own message); bound.
-ACTIONS = ("send", "pin", "delete", "forward", "edit", "react", "invite", "read", "click")
+# join (D-OBX-25): the account via_account (chat_id is its own id) joins the chat of `text`, an invite link or a
+# @username; the marked id of that chat comes back in outbound_tasks.result_chat_id.
+ACTIONS = ("send", "pin", "delete", "forward", "edit", "react", "invite", "read", "click", "join")
 # Actions that may carry a chain (D-CB-2): they leave a message whose id the next step may answer.
 CHAIN_ACTIONS = ("send", "forward")
 # Who of the pool writes the task (D-OBX-16): an account of a person, a bot, or either.
 SENDERS = ("user", "bot", "any")
-# Actions a bot does not do for us: presses of buttons of other bots, reads, invites. A reaction is «any»: a bot of
-# the pool in the group takes it first (D-OBX-17).
-USER_ACTIONS = ("click", "read", "invite")
+# Actions a bot does not do for us: presses of buttons of other bots, reads, invites, joins. A reaction is «any»: a
+# bot of the pool in the group takes it first (D-OBX-17).
+USER_ACTIONS = ("click", "read", "invite", "join")
 
 
 def natural_sender(action: str, has_markup: bool) -> str:
@@ -183,6 +185,8 @@ async def insert_outbound(
         raise ValueError("an outbound read needs target_msg_id (up to which) and via_account (who reads)")
     if draft.action == "invite" and (draft.target_msg_id is None or draft.via_account is None):
         raise ValueError("an outbound invite needs target_msg_id (the user) and via_account (who adds)")
+    if draft.action == "join" and (not draft.text or draft.via_account is None or draft.chat_id != draft.via_account):
+        raise ValueError("an outbound join needs text (a link or a @username) and via_account, whose id is chat_id")
     if draft.action == "click" and (draft.target_msg_id is None or not draft.text or draft.via_account is None):
         raise ValueError("an outbound click needs target_msg_id, text (the data of the button) and via_account")
     if draft.action == "react" and (draft.target_msg_id is None or not draft.text):

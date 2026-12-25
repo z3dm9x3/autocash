@@ -412,3 +412,102 @@ async def test_the_button_the_matches_and_a_new_picture(app_factory: AppFactory,
                 await site.add_pic(wrong, "x")
     finally:
         await pool.close()
+
+async def test_addresses_and_texts(app_factory: AppFactory, config: dict[str, Any], pg_dsn: str,
+                                   tmp_path: Path) -> None:
+    """D-WEB-14: an address is only written down by the site, while the switch is on; a text goes to the bank once."""
+    config["modules"] = {"cb_content": {}}
+    app = await started(app_factory(cfg=config, modules=[CBContentModule()]))
+    db = app.db.pool
+    pool = await asyncpg.create_pool(pg_dsn, min_size=1, max_size=2, init=read_only)
+    link = "https://t.me/+SecretHashOfIt"
+    try:
+        site = content.ContentData(pool, tmp_path)
+        view = await site.view()
+        assert view["adding"] == {"on": False, "why": content.ADDING_OFF}
+        seeded = {t["code"]: t for t in view["targets"]}
+        assert (seeded["rucash_bot"]["address"], seeded["rucash_bot"]["button"]) == ("@mbkassa_rucash_bot", False)
+        assert seeded["promo5"]["button"] and seeded["promo5"]["ready"]
+        count = "SELECT count(*) FROM cbc.content_targets"
+        for refused in (site.add_target({"address": "@some_name"}), site.target_invite("promo5", {"link": link}),
+                        site.target_retry("promo5")):
+            with pytest.raises(content.ContentError, match="выключено"):
+                await refused
+        assert await db.fetchval(count) == 3
+
+        # the row of the switch alone: CBC of this Autocash does not see it yet and moves nothing
+        await db.execute("UPDATE switches SET is_on = true WHERE name = 'cbcaddr'")
+        assert (await site.view())["adding"]["on"]
+        made = await site.add_target({"address": " t.me/some_name "})
+        assert (made["title"], made["ready"], made["site"]) == ("@some_name", False, True)
+        assert (await site.add_target({"address": "@Some_Name"}))["code"] == made["code"]
+        assert (await site.add_target({"address": "@mbkassa_rucash_bot"}))["status"] == "ok"  # there already
+        secret = await site.add_target({"address": link})
+        assert "SecretHash" not in json.dumps([secret, await site.view()])
+        with pytest.raises(content.ContentError, match="не адрес"):
+            await site.add_target({"address": "просто слова"})
+        with pytest.raises(content.ContentError, match="уже нет"):
+            await site.target_state("src999")
+        await db.execute("UPDATE cbc.content_targets SET status = 'invite' WHERE code = $1", made["code"])
+        with pytest.raises(content.ContentError, match="пригласительная"):
+            await site.target_invite(made["code"], {"link": "12345678"})
+        await site.target_invite(made["code"], {"link": link})
+        assert await db.fetchval("SELECT invite FROM cbc.content_targets WHERE code = $1", made["code"]) == link
+        await db.execute("UPDATE cbc.content_targets SET status = 'failed', error = 'x' WHERE code = $1", made["code"])
+        assert (await site.target_retry(made["code"]))["error"] is None
+        # nothing may be sent to an address that is not ready
+        site.set_sending(True)
+        with pytest.raises(content.ContentError, match="куда отправить"):
+            await site.send(choice(target=made["code"]), NOW)
+
+        # a group: no button, the link goes on the word of the text
+        await db.execute("UPDATE cbc.content_targets SET status = 'ok', what = 'группа', chat_ref = '-1001', "
+                         "tg_id = -1001 WHERE code = $1", made["code"])
+        await db.execute("INSERT INTO accounts (account_id, name, kind, state) VALUES (990001, 'bot', 'bot', 'active') "
+                         "ON CONFLICT DO NOTHING")
+        shown = await site.target_state(made["code"])
+        assert (shown["button"], shown["group"], shown["address"]) == (False, True, "-1001")
+        with pytest.raises(content.ContentError, match="нет места"):
+            await site.send(choice(target=made["code"], link="t.me/x"), NOW)
+        sent = await site.send(choice(target=made["code"], link="t.me/x", text="Участвовать"), NOW)
+        assert await db.fetchval("SELECT button_url IS NULL AND link IS NOT NULL FROM cbc.runs WHERE id = $1",
+                                 sent["runs"][0]["id"])
+
+        # a text: the emoji stay, the links are of the mailing, a repeat of the press adds nothing
+        emoji = {"_": "MessageEntityCustomEmoji", "offset": 0, "length": 2, "document_id": "5368324170671202286"}
+        body = {"token": "text-0001", "title": " Новый  год ", "text": "🎁 жми https://t.me/x, сейчас",
+                "entities": [emoji]}
+        text = await site.add_text(body)
+        assert await site.add_text(body) == text and await db.fetchval("SELECT count(*) FROM cbc.texts") == 1
+        assert (text["title"], text["plain"]) == ("Новый год", "🎁 жми nullink, сейчас")
+        assert text["entities"][0]["document_id"] == "5368324170671202286"
+        assert (await site.texts())["texts"] == [text]
+        row = await db.fetchrow("SELECT author, chat_id, title FROM cbc.texts")
+        assert tuple(row) == (content.AUTHOR, 0, "Новый год")
+        wrong: list[dict[str, Any]] = [{"text": " "}, {"text": "x" * 4097}, {"token": "x"}]
+        for bad in wrong:
+            with pytest.raises(content.ContentError):
+                await site.add_text({"token": "text-0002", "text": "x", "entities": [], **bad})
+
+        # Autocash is not restarted yet: the page works, the button says why
+        await db.execute("DELETE FROM switches WHERE name = 'cbcaddr'")
+        assert (await site.view())["adding"] == {"on": False, "why": content.OLD}
+        await db.execute("CREATE TABLE cbc.old AS TABLE cbc.content_targets")
+        for column in ("username", "named_at", "site", "invite", "joiner", "attempt", "step_at", "next_at", "error",
+                       "need"):
+            await db.execute(f"ALTER TABLE cbc.content_targets DROP COLUMN {column}")
+        assert len((await site.view())["targets"]) == 5
+    finally:
+        await pool.close()
+
+
+def test_the_links_written_as_they_are() -> None:
+    def cut(text: str) -> list[str]:
+        raw = text.encode("utf-16-le")
+        return [raw[e["offset"] * 2:(e["offset"] + e["length"]) * 2].decode("utf-16-le")
+                for e in content.bare_links(text, [])]
+
+    assert cut("🎁 https://a.ru/x?y=1, t.me/abc. и (www.b.ru)") == ["https://a.ru/x?y=1", "t.me/abc", "www.b.ru"]
+    assert cut("@name, 12.30, a.b") == []
+    named = [{"_": C.TEXT_URL, "offset": 0, "length": 14, "url": "https://b.ru"}]
+    assert content.bare_links("https://a.ru/x", named) == named
