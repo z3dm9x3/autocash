@@ -7,7 +7,7 @@
   * the tab Accounts (accounts.py): the accounts of the pool and their parameters (files under the data folder,
     not the database; D-AW-3, D-POOL-SW-1, D-RM-33, customer 2026-12-21); the request of a restart of Autocash
     (`rac.request`, taken by the module web_site like /rac, D-WEB-3);
-  * the tab Support (support.py): the report of /endwork now;
+  * the tab Support (support.py): the numbers of /endwork for a period, the card and the charts (D-WEB-13);
   * the tab «Переключатели»: the switches of the registry of the core (D-WEB-4, D-CORE-1);
   * the tabs of Dmitry (l0.py, D-WEB-5): his program in a frame, its data in a file of the data folder;
   * the tab Content (content.py, D-WEB-6): a mailing made by the contract of CBC. The switches and the mailings are
@@ -114,7 +114,8 @@ NEEDS: tuple[tuple[str, tuple[str, ...] | None], ...] = (
     ("/api/board", ("rucash",)), ("/api/content", ("content",)), ("/content.js", ("content",)),
     ("/editor.js", ("content",)), ("/l0/", L0_SECTIONS), ("/api/l0", L0_SECTIONS),
     ("/api/accounts", ("accounts",)), ("/api/account", ("accounts",)), ("/accounts.js", ("accounts",)),
-    ("/api/support", ("support",)), ("/api/switches", ("switches",)), ("/api/switch", ("switches",)),
+    ("/api/support", ("support",)), ("/support.js", ("support",)),
+    ("/api/switches", ("switches",)), ("/api/switch", ("switches",)),
     ("/api/changelog", ("changelog",)), ("/changelog.js", ("changelog",)),
     ("/api/command", ("commands",)), ("/command.js", ("commands",)),
     ("/app.js", ()), ("/odometer.js", ()), ("/api/sync", ()))
@@ -552,6 +553,20 @@ def parse_day(text: str | None, default: date) -> date:
     return date.fromisoformat(text)
 
 
+def period_of(request: web.Request, today: date) -> tuple[date, date]:
+    """`from` and `to` of a request, in order; no dates - today. ValueError: the text for the page."""
+    try:
+        start = parse_day(request.query.get("from"), today)
+        end = parse_day(request.query.get("to"), start)
+    except ValueError:
+        raise ValueError("Даты — ГГГГ-ММ-ДД") from None
+    if end < start:
+        start, end = end, start
+    if (end - start).days > MAX_DAYS:
+        raise ValueError(f"Период не длиннее {MAX_DAYS} дней")
+    return start, end
+
+
 async def board(request: web.Request) -> web.Response:
     if not signed_in(request):
         return web.json_response({"error": "login"}, status=401)
@@ -559,14 +574,9 @@ async def board(request: web.Request) -> web.Response:
     tab = request.query.get("tab", "deposits")
     today = data.today_date()
     try:
-        start = parse_day(request.query.get("from"), today)
-        end = parse_day(request.query.get("to"), start)
-    except ValueError:
-        return web.json_response({"error": "Даты — ГГГГ-ММ-ДД"}, status=400)
-    if end < start:
-        start, end = end, start
-    if (end - start).days > MAX_DAYS:
-        return web.json_response({"error": f"Период не длиннее {MAX_DAYS} дней"}, status=400)
+        start, end = period_of(request, today)
+    except ValueError as exc:
+        return web.json_response({"error": str(exc)}, status=400)
     try:
         body = await (data.withdrawals(start, end) if tab == "withdrawals" else data.deposits(start, end))
     except (asyncpg.PostgresError, OSError) as exc:
@@ -640,10 +650,23 @@ async def restart(request: web.Request) -> web.Response:
 
 
 async def support(request: web.Request) -> web.Response:
+    """The numbers of /endwork for a period and the one before it, by the day and the half-hour (D-WEB-13)."""
     if not signed_in(request):
         return web.json_response({"error": "login"}, status=401)
+    data = request.app[SUPPORT]
+    today = data.today_date()
     try:
-        return web.json_response(await request.app[SUPPORT].report())
+        start, end = period_of(request, today)
+        if end > today:
+            raise ValueError("Дата позже сегодняшней")
+    except ValueError as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+    try:
+        body = {"from": start.isoformat(), "to": end.isoformat(), "today": today.isoformat(),
+                **await data.view(start, end)}
+        return packed(json.dumps(body, ensure_ascii=False), "application/json")
+    except OverflowError:  # the year 1: there is no period before it
+        return web.json_response({"error": "Слишком давняя дата"}, status=400)
     except (asyncpg.PostgresError, OSError) as exc:
         log.warning("support: %s", type(exc).__name__)
         return web.json_response({"error": "База недоступна, повторю позже"}, status=503)
@@ -757,6 +780,7 @@ def make_app(guard: Guard, data: Any, accounts_data: Any = None, support_data: A
     app.router.add_post("/api/command", command_add)
     app.router.add_get(r"/api/command/{token:[\w-]{8,64}}", command_state)
     app.router.add_get("/changelog.js", script_of("changelog.js"))
+    app.router.add_get("/support.js", script_of("support.js"))
     app.router.add_get("/api/changelog", changelog)
     app.router.add_get("/fonts/{name}", montserrat)
     app.router.add_get("/night.webp", night)

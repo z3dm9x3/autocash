@@ -7,7 +7,7 @@ import re
 import secrets
 import shutil
 import subprocess
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -16,8 +16,10 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from autocash.core.pool import switches
 from autocash.modules.autosup_1_0.AW import AW_templates
+from autocash.modules.autosup_1_0.EW import EW_module, EW_stats
 from autocash.modules.orders.orders_contract import ORS_board
-from autocash.web.kassa_site import auth, data, server
+from autocash.modules.web_site import WEB_access as access
+from autocash.web.kassa_site import auth, data, server, support
 from autocash.web.kassa_site.accounts import AccountsData
 from autocash.web.kassa_site.content import ContentError
 from autocash.web.kassa_site.l0 import L0Data
@@ -228,9 +230,12 @@ class FakePool:
 
 
 class FakeSupport:
-    async def report(self) -> dict[str, Any]:
-        return {"title": "Итоги дня", "command": "/endwork", "at": "21.12.2026 16:00",
-                "lines": ["Обращений всего: 3 (+1)", "Ночных: 0 (+0)"]}
+    def today_date(self) -> date:
+        return date(2026, 12, 21)
+
+    async def view(self, start: date, end: date) -> dict[str, Any]:
+        return {"at": "21.12.2026 16:00", "accounts": {"1": "Alex"}, "topics": [], "previous": None,
+                "cells": [[end.isoformat(), 29, "1", 3, 0, 1]]}
 
 
 @pytest.fixture
@@ -355,11 +360,107 @@ async def test_a_role_waits_for_a_restart_and_the_sync_mark(acc_client: Any) -> 
 
 
 async def test_the_tab_support(acc_client: Any) -> None:
+    assert (await acc_client.get("/support.js")).status == 401
     await login(acc_client, PASSWORD)
     page = await (await acc_client.get("/autocash/web/support")).text()
     assert 'data-page="support"' in page and 'id="sync"' in page and 'id="dialog"' in page
-    body = await (await acc_client.get("/api/support")).json()
-    assert body["command"] == "/endwork" and body["lines"][0].startswith("Обращений всего")
+    assert 'src="/support.js"' in page and page.index("/app.js") < page.index("/support.js")
+    assert "window.Support" in await (await acc_client.get("/support.js")).text()
+    get = acc_client.get
+    body = await (await get("/api/support")).json()  # no dates: today
+    assert (body["from"], body["to"], body["today"]) == ("2026-12-21",) * 3
+    assert body["cells"] == [["2026-12-21", 29, "1", 3, 0, 1]] and body["previous"] is None
+    body = await (await get("/api/support?from=2026-12-20&to=2026-12-01")).json()
+    assert (body["from"], body["to"]) == ("2026-12-01", "2026-12-20")  # put in order
+    for query in ("from=2026-13-01", "from=x", "from=2026-12-22", "from=2026-12-01&to=2026-12-22",
+                  "from=2025-01-01&to=2026-12-21"):
+        res = await get(f"/api/support?{query}")
+        assert res.status == 400 and (await res.json())["error"], query
+
+
+def test_support_is_closed_without_its_section() -> None:
+    other = access.Person(1, "x", "manager", frozenset({"rucash"}))
+    assert not server.may(other, "/api/support") and not server.may(other, "/support.js")
+    page = server.board_page(other)
+    assert "/support.js" not in page and "/app.js" in page  # and app.js does not need it
+    one = access.Person(1, "x", "manager", frozenset({"support"}))
+    assert server.may(one, "/api/support") and server.may(one, "/support.js")
+    assert "/support.js" in server.board_page(one)
+
+
+class Counted:
+    """EW_stats.count_cells: one answered appeal a day since `begins`, and what was asked."""
+
+    def __init__(self, begins: date) -> None:
+        self.begins, self.asked = begins, []  # type: tuple[date, list[tuple[datetime, datetime]]]
+
+    async def __call__(self, pool: Any, start: datetime, end: datetime, schedule: Any) -> dict[date, Any]:
+        self.asked.append((start, end))
+        first, days = start.astimezone(data.MSK).date(), (end - start).days + 1
+        return {d: EW_stats.DayCells({(20, 1): [1, 0, 0]}) for d in (first + timedelta(days=i) for i in range(days))
+                if d >= self.begins and data.moment(d) < end}
+
+
+@pytest.fixture
+def counted(monkeypatch: pytest.MonkeyPatch) -> Any:
+    async def names(pool: Any) -> dict[int, str]:
+        return {1: "Alex"}
+
+    counts = Counted(date(2026, 11, 25))
+    monkeypatch.setattr(EW_stats, "count_cells", counts)
+    monkeypatch.setattr(EW_module, "account_names", names)
+    return counts
+
+
+def msk(day: int, hh: int = 0, mm: int = 0, month: int = 12) -> datetime:
+    return datetime(2026, month, day, hh, mm, tzinfo=data.MSK)
+
+
+async def test_support_reads_past_days_once_and_today_after_30_s(counted: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    now, tick = [msk(15, 12, 40)], [100.0]
+    monkeypatch.setattr(support.time, "monotonic", lambda: tick[0])
+    site = support.SupportData(None, None, clock=lambda: now[0])
+    view = await site.view(date(2026, 12, 13), date(2026, 12, 15))
+    assert [c[0] for c in view["cells"]] == ["2026-12-13", "2026-12-14", "2026-12-15"]
+    assert view["cells"][0] == ["2026-12-13", 20, "1", 1, 0, 0]
+    assert view["at"] == "15.12.2026 12:40" and view["accounts"] == {"1": "Alex"}
+    assert [c[0] for c in view["previous"]["cells"]] == ["2026-12-10", "2026-12-11", "2026-12-12"]
+    assert (msk(15), msk(15, 12, 40)) in counted.asked
+    assert (msk(12), msk(12, 12, 40)) in counted.asked  # the last day before - up to the same time, counted by itself
+    assert (msk(12), msk(13)) not in counted.asked
+    counted.asked.clear()
+    tick[0], now[0] = 129.0, msk(15, 12, 41)
+    await site.view(date(2026, 12, 13), date(2026, 12, 15))
+    assert counted.asked == []  # nothing before 30 s
+    tick[0] = 131.0
+    assert (await site.view(date(2026, 12, 13), date(2026, 12, 15)))["at"] == "15.12.2026 12:41"
+    assert counted.asked == [(msk(15), msk(15, 12, 41)), (msk(12), msk(12, 12, 41))]  # no past day again
+    counted.asked.clear()
+    await site.view(date(2026, 12, 9), date(2026, 12, 14))  # a longer period: only the days not in memory
+    assert counted.asked == [(msk(9), msk(10)), (msk(12), msk(13)), (msk(3), msk(4)), (msk(4), msk(9))]
+    counted.asked.clear()
+    now[0] = msk(16, 0, 5)  # another Moscow day: the days are read again
+    await site.view(date(2026, 12, 14), date(2026, 12, 14))
+    assert counted.asked == [(msk(14), msk(15)), (msk(13), msk(14))]
+
+
+async def test_support_without_a_history_has_nothing_to_compare(counted: Any) -> None:
+    site = support.SupportData(None, None, clock=lambda: msk(1, 9))
+    assert (await site.view(date(2026, 11, 26), date(2026, 11, 27)))["previous"] is None  # 24.11 - nothing yet
+    assert (await site.view(date(2026, 11, 26), date(2026, 11, 26)))["previous"] is not None
+    counted.asked.clear()
+    await site.view(date(2026, 11, 20), date(2026, 12, 1))
+    assert all(a.month == (b - timedelta(seconds=1)).month for a, b in counted.asked)  # a query stays in a month
+
+
+async def test_support_keeps_a_limited_number_of_days(counted: Any) -> None:
+    assert support.KEEP_DAYS == 2 * server.MAX_DAYS
+    counted.begins = date(2020, 1, 1)
+    site = support.SupportData(None, None, clock=lambda: msk(1, 9))
+    view = await site.view(date(2025, 10, 27), date(2026, 11, 30))
+    assert len(view["cells"]) == len(view["previous"]["cells"]) == 400
+    await site.view(date(2024, 1, 1), date(2024, 3, 1))
+    assert len(site.past) == support.KEEP_DAYS
 
 
 def test_the_index_of_small_deposits() -> None:

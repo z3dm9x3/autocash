@@ -15,7 +15,7 @@ const MONTHS = ["Январь", "Февраль", "Март", "Апрель", "�
 
 const state = {
   page: "rucash",  // the sidebar: rucash | content (content.js) | the tabs of Dmitry (L0_VIEWS) | accounts
-  // (accounts.js) | support | switches
+  // (accounts.js) | support (support.js) | switches
   tab: "deposits",
   level: Number(localStorage.getItem("ks-level") ?? DEFAULT_LEVEL),
   from: null, to: null,  // Date (local midnight)
@@ -35,77 +35,80 @@ const today = () => midnight(new Date());
 const money = (x) => Math.round(x).toLocaleString("ru-RU");
 
 // ---- the period ------------------------------------------------------------------------------------------
-function showPeriod() {
-  $("period").textContent = `${short(state.from)} - ${short(state.to)}`;
-}
+// The button of a period and its calendar, for every page that has one: `s` - the state of the page {from, to: Date,
+// pick: the first date picked, view: the month shown}, `changed` - called with a new period, `now` - the last day that
+// can be picked. -> show(): the period on the button.
+function periodPicker(button, cal, s, changed, now = today) {
+  const show = () => { button.textContent = `${short(s.from)} - ${short(s.to)}`; };
 
-function drawCalendar() {
-  const cal = $("calendar");
-  cal.replaceChildren();
-  const view = state.view;
-  const head = document.createElement("div");
-  head.className = "cal-head";
-  const prev = Object.assign(document.createElement("button"), {type: "button", textContent: "‹"});
-  const next = Object.assign(document.createElement("button"), {type: "button", textContent: "›"});
-  const title = document.createElement("span");
-  title.textContent = `${MONTHS[view.getMonth()]} ${view.getFullYear()}`;
-  prev.onclick = () => { state.view = new Date(view.getFullYear(), view.getMonth() - 1, 1); drawCalendar(); };
-  next.onclick = () => { state.view = new Date(view.getFullYear(), view.getMonth() + 1, 1); drawCalendar(); };
-  head.append(prev, title, next);
-  const grid = document.createElement("div");
-  grid.className = "cal-grid";
-  for (const wd of ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]) {
-    const el = document.createElement("span");
-    el.className = "wd";
-    el.textContent = wd;
-    grid.append(el);
+  function set(from, to) {
+    s.from = from; s.to = to; s.pick = null;
+    cal.hidden = true;
+    show();
+    changed();
   }
-  const first = new Date(view.getFullYear(), view.getMonth(), 1);
-  for (let i = 0; i < (first.getDay() + 6) % 7; i++) grid.append(document.createElement("span"));
-  const days = new Date(view.getFullYear(), view.getMonth() + 1, 0).getDate();
-  const lo = state.pick ?? state.from, hi = state.pick ?? state.to;
-  for (let day = 1; day <= days; day++) {
-    const d = new Date(view.getFullYear(), view.getMonth(), day);
-    const b = Object.assign(document.createElement("button"), {type: "button", textContent: String(day)});
-    if (d > today()) b.disabled = true;
-    if (+d === +lo || +d === +hi) b.classList.add("edge");
-    else if (d > lo && d < hi) b.classList.add("in");
-    if (+d === +today()) b.classList.add("today");
-    b.onclick = () => pickDay(d);
-    grid.append(b);
+
+  function pickDay(d) {
+    if (!s.pick) { s.pick = d; draw(); return; }
+    const a = s.pick;
+    s.pick = null;
+    set(a < d ? a : d, a < d ? d : a);
   }
-  const foot = document.createElement("div");
-  foot.className = "cal-foot";
-  const hint = document.createElement("span");
-  hint.textContent = state.pick ? "Выберите вторую дату" : "Выберите первую дату";
-  const now = Object.assign(document.createElement("button"), {type: "button", textContent: "Сегодня"});
-  now.onclick = () => { setPeriod(today(), today()); };
-  foot.append(hint, now);
-  cal.append(head, grid, foot);
-}
 
-function pickDay(d) {
-  if (!state.pick) { state.pick = d; drawCalendar(); return; }
-  const a = state.pick;
-  state.pick = null;
-  setPeriod(a < d ? a : d, a < d ? d : a);
-}
+  function draw() {
+    cal.replaceChildren();
+    const view = s.view;
+    const head = document.createElement("div");
+    head.className = "cal-head";
+    const prev = Object.assign(document.createElement("button"), {type: "button", textContent: "‹"});
+    const next = Object.assign(document.createElement("button"), {type: "button", textContent: "›"});
+    const title = document.createElement("span");
+    title.textContent = `${MONTHS[view.getMonth()]} ${view.getFullYear()}`;
+    prev.onclick = () => { s.view = new Date(view.getFullYear(), view.getMonth() - 1, 1); draw(); };
+    next.onclick = () => { s.view = new Date(view.getFullYear(), view.getMonth() + 1, 1); draw(); };
+    head.append(prev, title, next);
+    const grid = document.createElement("div");
+    grid.className = "cal-grid";
+    for (const wd of ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]) {
+      const el = document.createElement("span");
+      el.className = "wd";
+      el.textContent = wd;
+      grid.append(el);
+    }
+    const first = new Date(view.getFullYear(), view.getMonth(), 1);
+    for (let i = 0; i < (first.getDay() + 6) % 7; i++) grid.append(document.createElement("span"));
+    const days = new Date(view.getFullYear(), view.getMonth() + 1, 0).getDate();
+    const lo = s.pick ?? s.from, hi = s.pick ?? s.to;
+    for (let day = 1; day <= days; day++) {
+      const d = new Date(view.getFullYear(), view.getMonth(), day);
+      const b = Object.assign(document.createElement("button"), {type: "button", textContent: String(day)});
+      if (d > now()) b.disabled = true;
+      if (+d === +lo || +d === +hi) b.classList.add("edge");
+      else if (d > lo && d < hi) b.classList.add("in");
+      if (+d === +now()) b.classList.add("today");
+      b.onclick = () => pickDay(d);
+      grid.append(b);
+    }
+    const foot = document.createElement("div");
+    foot.className = "cal-foot";
+    const hint = document.createElement("span");
+    hint.textContent = s.pick ? "Выберите вторую дату" : "Выберите первую дату";
+    const last = Object.assign(document.createElement("button"), {type: "button", textContent: "Сегодня"});
+    last.onclick = () => { set(now(), now()); };
+    foot.append(hint, last);
+    cal.append(head, grid, foot);
+  }
 
-function setPeriod(from, to) {
-  state.from = from; state.to = to; state.pick = null;
-  $("calendar").hidden = true;
-  showPeriod();
-  refresh();
+  button.onclick = (e) => {
+    e.stopPropagation();
+    cal.hidden = !cal.hidden;
+    if (!cal.hidden && s.to) { s.pick = null; s.view = new Date(s.to.getFullYear(), s.to.getMonth(), 1); draw(); }
+  };
+  cal.onclick = (e) => e.stopPropagation();
+  document.addEventListener("click", () => { cal.hidden = true; s.pick = null; });
+  return show;
 }
-
-$("period").onclick = (e) => {
-  e.stopPropagation();
-  const cal = $("calendar");
-  cal.hidden = !cal.hidden;
-  if (!cal.hidden && state.to) { state.pick = null; state.view = new Date(state.to.getFullYear(), state.to.getMonth(), 1); drawCalendar(); }
-};
-$("calendar").onclick = (e) => e.stopPropagation();
-document.addEventListener("click", () => { $("calendar").hidden = true; state.pick = null; });
+const showPeriod = periodPicker($("period"), $("calendar"), state, () => refresh());
 
 // ---- the record button -----------------------------------------------------------------------------------
 function showLevel() {
@@ -265,7 +268,7 @@ function show(route) {
   } else if (route.page === "changelog") {
     window.Changelog?.show();
   } else if (route.page === "support") {
-    loadSupport();
+    window.Support?.show();
   } else if (route.page === "switches") {
     loadSwitches();
   } else if (window.Accounts) {
@@ -535,44 +538,6 @@ async function refresh() {
     state.busy = false;
   }
 }
-
-// ---- the tab Support: the report of /endwork now -----------------------------------------------------------
-const SUPPORT_EVERY_MS = 30000;
-let supportTimer = null;
-
-async function loadSupport() {
-  clearTimeout(supportTimer);
-  if (state.page !== "support") return;
-  try {
-    const res = await fetch("/api/support", {credentials: "same-origin", cache: "no-store"});
-    if (res.status === 401) { location.reload(); return; }
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "Ошибка");
-    $("support-error").hidden = true;
-    $("support-at").textContent = `на ${data.at} МСК`;
-    const box = document.createElement("article");
-    box.className = "card on wide";
-    const h = document.createElement("h3");
-    h.append(Object.assign(document.createElement("span"), {textContent: data.title}),
-      Object.assign(document.createElement("span"), {className: "cmd", textContent: data.command}));
-    box.append(h);
-    for (const line of data.lines) {
-      const i = line.indexOf(":");
-      const r = document.createElement("div");
-      r.className = "row";
-      if (i < 0) r.textContent = line;
-      else r.append(Object.assign(document.createElement("span"), {className: "k", textContent: line.slice(0, i)}),
-        Object.assign(document.createElement("span"), {className: "v", textContent: line.slice(i + 1).trim()}));
-      box.append(r);
-    }
-    $("support").replaceChildren(box);
-  } catch (e) {
-    $("support-error").textContent = e.message === "Failed to fetch" ? "Нет связи с сервером" : e.message;
-    $("support-error").hidden = false;
-  }
-  supportTimer = setTimeout(loadSupport, SUPPORT_EVERY_MS);
-}
-$("support-refresh").onclick = loadSupport;
 
 // ---- the mark of the sync: the changes of Accounts that wait for a restart of Autocash -----------------------
 // Green «Синхронизировано»: a double click asks «Перезагрузить Autocash?»; red «Не синхронизировано» (a role waits):

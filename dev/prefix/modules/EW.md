@@ -7,4 +7,5 @@
 **Источник обращений:** с ТЗ-13 — хранилище TS (`ts_v_*`).
 **Таблица:** `ew_reports` (`EW_migrations/001_ew.sql`).
 **Конфиг:** `modules.endwork.config.reports`.
-**Файлы:** `EW_module.py`, `EW_readme.md`.
+**Сайт:** Support → «Итоги дня» (D-WEB-13) — те же цифры за период по дням и получасам, `EW_stats.count_cells`; сумма ячеек дня равна `count_day`: менять вместе.
+**Файлы:** `EW_module.py`, `EW_stats.py`, `EW_readme.md`.

@@ -77,12 +77,37 @@
   <div id="acc-panel"><p class="muted pad">Загрузка…</p></div>
 </div>
 <div class="page" id="page-support" hidden>
+ <div class="sp">
   <header class="topbar localbar">
     <div class="left"><h2 class="local-title">Итоги дня</h2><span class="muted" id="support-at"></span></div>
-    <div class="right"><button type="button" class="gbtn" id="support-refresh">Обновить</button></div>
+    <div class="right">
+      <div class="period">
+        <button type="button" id="sp-period" class="period-btn" aria-label="Период">…</button>
+        <div id="sp-calendar" class="calendar" hidden></div>
+      </div>
+      <button type="button" class="gbtn" id="support-refresh">Обновить</button>
+    </div>
   </header>
-  <p id="support-error" class="error banner" hidden></p>
-  <main class="grid support-grid" id="support"></main>
+  <p id="support-error" class="error banner" role="alert" hidden></p>
+  <div class="ct-bar"><div class="ct-row" id="sp-days" role="group" aria-label="Дни недели"></div></div>
+  <div class="ct-bar">
+    <div class="ct-row" id="sp-times" role="group" aria-label="Время"></div>
+    <button type="button" class="gbtn ct-reset" id="sp-reset" disabled>🗑️ Сброс</button>
+  </div>
+  <div class="sp-body">
+    <aside class="ct-side sp-side" id="sp-card" aria-label="Цифры за период"></aside>
+    <section class="sp-main" id="sp-main" aria-label="Графики">
+      <div class="sp-tools">
+        <div class="seg" id="sp-data" role="group" aria-label="Данные"></div>
+        <div class="seg" id="sp-view" role="group" aria-label="Вид"></div>
+        <div class="seg" id="sp-axis" role="group" aria-label="Ось"></div>
+      </div>
+      <div class="sp-legend" id="sp-legend" role="group" aria-label="Ряды"></div>
+      <div class="sp-chart" id="sp-chart"></div>
+      <p class="hint" id="sp-note" hidden></p>
+    </section>
+  </div>
+ </div>
 </div>
 <div class="page" id="page-switches" hidden>
   <header class="topbar localbar">
@@ -199,6 +224,7 @@
 <script src="/accounts.js"></script>
 <script src="/editor.js"></script>
 <script src="/content.js"></script>
+<script src="/support.js"></script>
 <script src="/changelog.js"></script>
 <script src="/command.js"></script>
 </body></html>
