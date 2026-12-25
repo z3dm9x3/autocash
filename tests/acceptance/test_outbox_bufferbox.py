@@ -52,6 +52,7 @@ async def test_a_forward_from_a_group_the_account_is_not_in_goes_through_bufferb
     assert final[0] == ACCOUNT and final[2:4] == (BUFFER, copy)
     await wait_for(lambda: any(chat == BUFFER and m == copy for _, chat, m in fake.deletes),
                    what="the copy deleted from bufferbox")
+    await app.idle()  # the end of the task is written after the deletion itself
     row = await app.db.pool.fetchrow("SELECT priority, status FROM outbound_tasks WHERE rule = 'obx.bufferbox.delete'")
     assert row["priority"] == 10 and row["status"] == "delivered"
     task: Any = await app.db.pool.fetchrow("SELECT status, relay_src_chat, relay_reacted FROM outbound_tasks "

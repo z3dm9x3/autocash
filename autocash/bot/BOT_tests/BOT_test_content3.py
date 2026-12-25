@@ -4,8 +4,8 @@
   (with a custom emoji) is forwarded to cbcdb by the user account of the pool; the post as it goes is shown by that
   account, the schedule in words with «Утверждаем» / «Отмена» by the bot; several times at once.
 - The send to a channel: the bot posts without the custom emoji, the admin user account edits them in (priority 2).
-- No admin to edit: a warning when the channel is chosen; at the send the post is deleted after the window and the
-  group cbc gets a pinned important warning.
+- The check before the send (D-CBC-27): no admin to edit or a FloodWait - nothing is posted, the group cbc is told; the
+  right given meanwhile is seen at once. The edit refused after the post - the post is deleted, a pinned warning.
 """
 
 from __future__ import annotations
@@ -29,7 +29,9 @@ from autocash.bot.BOT_tests.BOT_test_content import (
     content_app,
 )
 from autocash.bot.BOT_tests.BOT_test_content import T as TEXTS
+from autocash.core.telegram.api import TelegramError
 from autocash.modules.combinator.CBC import CBC_contract as C
+from autocash.modules.combinator.CBC import CBC_module
 from autocash.modules.combinator.CBC import CBC_publish as publish
 from autocash.modules.combinator.CBC.CBC_module import INTAKE_AFTER_S
 from tests.conftest import ACCOUNT, AppFactory
@@ -141,12 +143,14 @@ async def test_the_dialog_in_the_group_cbc(app_factory: AppFactory, fake: FakeTe
     assert not await pool.fetchval("SELECT count(*) FROM cbc.contest_skips")
 
 
-async def test_no_admin_deletes_the_post(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any],
-                                         tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_nothing_is_posted_until_someone_may_edit(app_factory: AppFactory, fake: FakeTelegram,
+                                                        config: dict[str, Any], tmp_path: Any,
+                                                        monkeypatch: pytest.MonkeyPatch) -> None:
     publish.forget()
-    monkeypatch.setattr(publish, "EDIT_WINDOW_S", 3.0)
+    monkeypatch.setattr(CBC_module, "CHECK_KEEP_S", 1.0)
     app = await content_app(app_factory, fake, config, tmp_path)
     fake.chats[PROMO5].admins = {BOT}  # the bot publishes, nobody edits
+    app.pool.membership.set(PROMO5, ACCOUNT, False)  # as the dialog list said at the start (2026-12-25)
     pool = app.db.pool
     await group_dialog(fake, pool)
     assert TEXTS.no_admins.format(channel="TESTCASH Promo #5") in [t for t, _ in group_sent(fake)]
@@ -159,6 +163,59 @@ async def test_no_admin_deletes_the_post(app_factory: AppFactory, fake: FakeTele
     await group_answer(fake, f"{TEXTS.approved}\n№1", n)
     run = await pool.fetchrow("SELECT * FROM cbc.runs WHERE how = 'content'")
     await pool.execute("UPDATE cbc.runs SET run_at = now() WHERE id = $1", run["id"])
+    await wait_for(lambda: any("нет права редактировать" in t for t, _ in group_sent(fake)), what="the reason told")
+    await asyncio.sleep(3)
+    assert not bot_sent(fake, PROMO5)  # the subscribers see nothing
+    assert "нет права редактировать" in await pool.fetchval("SELECT check_error FROM cbc.runs WHERE id = $1", run["id"])
+
+    # the right is given in Telegram: the next check sees it, the Outbox lets the edit go - no restart
+    fake.chats[PROMO5].admins = {BOT, ACCOUNT}
+    await wait_for(lambda: bot_sent(fake, PROMO5), what="the post in the channel")
+    await wait_for(lambda: pool.fetchval("SELECT sent = 1 FROM cbc.runs WHERE id = $1", run["id"]), what="edited")
+    assert not fake.deletes
+    assert await pool.fetchval("SELECT check_error IS NULL FROM cbc.runs WHERE id = $1", run["id"])
+    rows = await pool.fetch("SELECT rule, priority FROM outbound_tasks WHERE rule LIKE 'cbc.content%'")
+    assert {(r["rule"], r["priority"]) for r in rows} == {
+        ("cbc.content", 2), ("cbc.content.edit", 2), ("cbc.content.told", 10)}
+
+
+async def _now(pool: Any) -> int:
+    """A mailing to Promo #5 made and sent now."""
+    tgt = await C.target(pool, "promo5")
+    assert tgt is not None
+    now = datetime.now(UTC)
+    local = now.astimezone(TZ)
+    created = await C.create(pool, author=WRITER, bot_id=ACCOUNT, tgt=tgt,
+                             composed=C.compose(tgt, "Текст", [], "https://t.me/x"),
+                             schedule=C.Schedule("once", (f"{local:%H:%M}",), on=local.date()),
+                             pic=None, now=now)
+    return created.run_id
+
+
+async def test_a_flood_wait_holds_the_post(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any],
+                                           tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The one who edits is in a FloodWait: the post waits, and goes when the pause is over (D-CBC-27)."""
+    publish.forget()
+    monkeypatch.setattr(CBC_module, "CHECK_KEEP_S", 1.0)
+    app = await content_app(app_factory, fake, config, tmp_path)
+    app.pool.accounts[ACCOUNT].limiter.pause("edit", 12)
+    run_id = await _now(app.db.pool)
+    await wait_for(lambda: app.db.pool.fetchval("SELECT check_error FROM cbc.runs WHERE id = $1", run_id), what="held")
+    await asyncio.sleep(2)
+    assert not bot_sent(fake, PROMO5)
+    await wait_for(lambda: app.db.pool.fetchval("SELECT sent = 1 FROM cbc.runs WHERE id = $1", run_id), what="sent",
+                   timeout=30)
+    assert len(bot_sent(fake, PROMO5)) == 1 and not fake.deletes
+
+
+async def test_an_edit_refused_deletes_the_post(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any],
+                                                tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    publish.forget()
+    monkeypatch.setattr(publish, "EDIT_WINDOW_S", 3.0)
+    app = await content_app(app_factory, fake, config, tmp_path)
+    pool = app.db.pool
+    fake.fail_next(ACCOUNT, TelegramError("MESSAGE_ID_INVALID"), times=50, method="edit")
+    run = {"id": await _now(pool)}
     await wait_for(lambda: bot_sent(fake, PROMO5), what="the post in the channel")
     _, post = bot_sent(fake, PROMO5)[0]
     await wait_for(lambda: any(c == PROMO5 and m == post for _, c, m in fake.deletes), what="the post deleted",
@@ -213,8 +270,9 @@ async def test_a_once_mailing_waits_for_the_card_of_its_picture(app_factory: App
                              now=datetime.now(UTC))
     await wait_for(lambda: pool.fetchval("SELECT card_msg FROM cbc.pics WHERE id = $1", created.pic_id),
                    what="the card of the picture", timeout=30)
-    await wait_for(lambda: pool.fetchval("SELECT 1 FROM outbound_tasks WHERE rule = 'cbc.content'"),
-                   what="the send queued", timeout=30)
+    await wait_for(lambda: pool.fetchval("SELECT checked_at FROM cbc.runs WHERE id = $1", created.run_id),
+                   what="the send checked", timeout=30)
+    assert not await pool.fetchval("SELECT 1 FROM outbound_tasks WHERE rule = 'cbc.content'")  # just before its time
     run = await pool.fetchrow("SELECT state, failed FROM cbc.runs WHERE id = $1", created.run_id)
     assert (run["state"], run["failed"]) == ("queued", 0)
 
@@ -246,7 +304,6 @@ async def test_a_post_not_delivered_goes_again_by_another_account(app_factory: A
     """The post of a mailing to the bot of the kassa not delivered by one account of the pool goes again by another
     one in cbcdb, then the command (2026-12-18: a send must not be lost to one account)."""
     from autocash.bot.BOT_tests.BOT_test_content import KASSA
-    from autocash.core.telegram.api import TelegramError
 
     second = 112
     fake.client(second, "user")

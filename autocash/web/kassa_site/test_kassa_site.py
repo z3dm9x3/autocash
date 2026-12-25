@@ -383,6 +383,9 @@ class FakeContent:
         self.sent.append(body)
         return {"runs": [{"id": 1, "at": "x"}]}
 
+    async def checked(self, runs: list[dict[str, Any]], since: datetime) -> dict[str, Any]:
+        return {"ok": False, "error": "нет прав"}
+
     def set_sending(self, on: bool) -> None:
         self.on = on
 
@@ -470,7 +473,8 @@ async def test_content_is_off_until_turned_on(new_client: Any) -> None:
     assert res.status == 400 and "выключена" in (await res.json())["error"]
     assert (await c.post("/api/content/sending", json={"on": "yes"})).status == 400
     assert (await c.post("/api/content/sending", json={"on": True})).status == 200
-    assert (await c.post("/api/content/send", json={"token": "x"})).status == 200
+    sent = await c.post("/api/content/send", json={"token": "x"})
+    assert sent.status == 200 and (await sent.json())["check"] == {"ok": False, "error": "нет прав"}  # D-CBC-27
     assert (await c.post("/api/content/send", data="x=1")).status == 415
     assert (await c.post("/api/content/send", json=[1])).status == 400
 

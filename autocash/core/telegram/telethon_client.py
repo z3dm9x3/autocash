@@ -750,9 +750,18 @@ class TelethonClient:
         return await self._call("channels.getParticipant", self._rights(chat_id))
 
     async def _rights(self, chat_id: int) -> dict[str, bool]:
-        perms = await self._client.get_permissions(await self._peer(chat_id), "me")
+        peer = await self._peer(chat_id)
+        perms = await self._client.get_permissions(peer, "me")
         creator = bool(getattr(perms, "is_creator", False))
-        return {"admin": creator or bool(getattr(perms, "is_admin", False)),
+        admin = creator or bool(getattr(perms, "is_admin", False))
+        send = admin
+        if not admin and not getattr(perms, "has_left", False):
+            entity = await self._client.get_entity(peer)
+            own = getattr(getattr(perms, "participant", None), "banned_rights", None)
+            everyone = getattr(entity, "default_banned_rights", None)
+            send = not (getattr(entity, "broadcast", False) or getattr(own, "send_messages", False)
+                        or getattr(own, "view_messages", False) or getattr(everyone, "send_messages", False))
+        return {"admin": admin, "send": send,
                 "post": creator or bool(getattr(perms, "post_messages", False)),
                 "edit": creator or bool(getattr(perms, "edit_messages", False)),
                 "delete": creator or bool(getattr(perms, "delete_messages", False))}

@@ -27,7 +27,7 @@ import os
 import re
 import secrets
 import sys
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -453,13 +453,17 @@ async def content_pic_state(request: web.Request, data: Any, body: Any) -> Any:
 
 
 async def content_send(request: web.Request, data: Any, body: Any) -> Any:
+    since = datetime.now(UTC)
     made = await data.send(body)
+    made = {**made, "check": await data.checked(made["runs"], since)}
     log.info("content: mailings %s from the site", [r["id"] for r in made["runs"]])
     return made
 
 
 async def content_now(request: web.Request, data: Any, body: Any) -> Any:
+    since = datetime.now(UTC)
     made = await data.send_now(body.get("token"))
+    made = {**made, "check": await data.checked([made["now"]], since)}
     log.info("content: mailing %s goes now from the site", made["now"]["id"])
     return made
 
@@ -473,7 +477,10 @@ async def content_mailings(request: web.Request, data: Any, body: Any) -> Any:
 
 
 async def content_edit(request: web.Request, data: Any, body: Any) -> Any:
+    since = datetime.now(UTC)
     made = await data.edit(body)
+    if not made.get("same"):
+        made = {**made, "check": await data.checked(made["runs"], since)}
     log.info("content: mailing %s edited from the site: %s", body.get("id"), [r["id"] for r in made["runs"]])
     return made
 

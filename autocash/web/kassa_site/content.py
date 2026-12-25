@@ -53,6 +53,7 @@ LISTED = 200  # the newest mailings in the list
 BANK = 100  # the newest pictures and texts of CBC to choose from
 MAX_TEXT, MAX_CAPTION = 4096, 1024
 MAX_TIMES, MAX_DATES = 48, 31
+CHECK_WAIT_S = 12.0  # the page waits this long for the check of a mailing just made
 CLOSE_S = 60  # a planned send this near is on its way already: it is not replaced by one of now
 SAFE_INT = 2**53  # a bigger number (the id of a custom emoji) goes to the browser as a string
 _CLOCK = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
@@ -389,6 +390,26 @@ class ContentData:
             instead = [int(r["id"]) for r in answer["runs"]] if body.get("mode") == "once" else []
             answer["now"] = (await self._create(body, at, [schedule], instead))["runs"][0]
             return answer
+
+    async def checked(self, runs: list[dict[str, Any]], since: datetime) -> dict[str, Any]:
+        """What the check of CBC (the rights in the channel, FloodWait; D-CBC-27) says of the runs just made: ok true -
+        may go, false - may not and why, null - no answer in CHECK_WAIT_S."""
+        ids = [int(r["id"]) for r in runs]
+        until = asyncio.get_running_loop().time() + CHECK_WAIT_S
+        while True:
+            try:
+                rows = await self.pool.fetch("SELECT id, checked_at >= $2 AS done, check_error FROM cbc.runs "
+                                             "WHERE id = ANY($1::bigint[])", ids, since)
+            except asyncpg.UndefinedColumnError:  # Autocash is not restarted yet
+                return {"ok": None, "error": None}
+            bad = next((r["check_error"] for r in rows if r["done"] and r["check_error"]), None)
+            if bad is not None:
+                return {"ok": False, "error": bad}
+            if rows and all(r["done"] for r in rows):
+                return {"ok": True, "error": None}
+            if asyncio.get_running_loop().time() >= until:
+                return {"ok": None, "error": None}
+            await asyncio.sleep(0.3)
 
     async def _instead(self, con: Any, ids: list[int], now: datetime) -> None:
         """Takes the planned runs off: a send of now goes in their place."""

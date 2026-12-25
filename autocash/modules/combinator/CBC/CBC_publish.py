@@ -6,11 +6,14 @@ is an admin of the channel with the right to edit the posts of others edits the 
 as it was forwarded to cbcdb, with its custom emoji. An edit of a user keeps the buttons of the bot. 30 seconds and 10
 tries for that; else the post is deleted from the channel and the group cbc gets an important warning (pinned).
 
-The rights of the accounts are read through the pool (`Services.rights`) and kept for RIGHTS_TTL_S.
+Before every post (D-CBC-27) `check` reads the rights in Telegram anew and looks at the FloodWait of the accounts: with
+no bot to post or no account to edit nothing is posted. What it read is kept for RIGHTS_TTL_S, so the edit right after
+the post waits for no read.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from dataclasses import dataclass
@@ -24,6 +27,9 @@ EDIT_WINDOW_S = 30.0  # the text is edited within this after the post (customer)
 EDIT_TRIES = 10
 EDIT_PRIORITY = 2
 RIGHTS_TTL_S = 300.0
+READ_S = 10.0  # the rights of one account are read within this
+MAX_WAIT_S = 5.0  # an account that may write only later than this (FloodWait, antiflood) is not taken for a post
+EDIT_STUCK_S = 5.0  # an edit that has not gone in this time is given to the next account
 _rights: dict[tuple[int, int], tuple[float, dict[str, bool] | None]] = {}
 
 
@@ -42,18 +48,23 @@ class Admins:
         return bool(self.posters) and bool(self.editors)
 
 
-async def rights(svc: Any, account: int, chat: int) -> dict[str, bool] | None:
-    """The rights of an account in a chat (kept RIGHTS_TTL_S); None - not known (not read, not a member)."""
+class NotReady(Exception):
+    """A post can not go now: the text is the reason. No numbers that change: the group cbc is told of a reason once."""
+
+
+async def rights(svc: Any, account: int, chat: int, *, fresh: bool = False) -> dict[str, bool] | None:
+    """The rights of an account in a chat (kept RIGHTS_TTL_S, `fresh` - read anew); None - not known (not read, not a
+    member)."""
     now = time.monotonic()
     kept = _rights.get((account, chat))
-    if kept is not None and now - kept[0] < RIGHTS_TTL_S:
+    if kept is not None and not fresh and now - kept[0] < RIGHTS_TTL_S:
         return kept[1]
     if svc.rights is None:
         return None
     try:
-        found: dict[str, bool] | None = await svc.rights(account, chat)
-    except FloodWait:
-        return kept[1] if kept is not None else None
+        found: dict[str, bool] | None = await asyncio.wait_for(svc.rights(account, chat), READ_S)
+    except (FloodWait, TimeoutError):
+        return kept[1] if kept is not None and not fresh else None
     except TelegramError as exc:
         log.info("CBC: the rights of %s in %s are not read: %s", account, chat, exc.code)
         found = None
@@ -61,13 +72,13 @@ async def rights(svc: Any, account: int, chat: int) -> dict[str, bool] | None:
     return found
 
 
-async def admins(svc: Any, chat: int) -> Admins:
+async def admins(svc: Any, chat: int, *, fresh: bool = False) -> Admins:
     """Who of the pool publishes and who edits in the channel."""
     accounts = svc.accounts()
     members = [a for a in svc.chats().get(chat, ([], None))[0] if a in accounts]
     posters, editors = [], []
-    for account in sorted(members):
-        got = await rights(svc, account, chat)
+    found = await asyncio.gather(*(rights(svc, a, chat, fresh=fresh) for a in sorted(members)))
+    for account, got in zip(sorted(members), found, strict=True):
         if not got:
             continue
         if accounts[account] == "bot" and got.get("post"):
@@ -75,6 +86,49 @@ async def admins(svc: Any, chat: int) -> Admins:
         if accounts[account] == "user" and got.get("edit"):
             editors.append(account)
     return Admins(posters, editors)
+
+
+def soonest(svc: Any, accounts: list[int], chat: int) -> list[int]:
+    """The accounts that may write there within MAX_WAIT_S, the soonest first."""
+    waits = [(wait, a) for a in accounts if (wait := svc.write_wait(a, chat)) is not None and wait <= MAX_WAIT_S]
+    return [a for _, a in sorted(waits)]
+
+
+async def check(svc: Any, chat: int, title: str, *, media_chat: int | None, button: bool, near: bool,
+                avoid: frozenset[int] = frozenset()) -> Admins:
+    """The check before a post (D-CBC-27): who posts and who edits, by the rights read in Telegram now; `near` - the
+    post goes in seconds, so FloodWait and the antiflood count too. NotReady: nothing may be posted."""
+    chats, accounts = svc.chats(), svc.accounts()
+    members = chats.get(chat, ([], None))[0]
+    if not [a for a in members if a in accounts]:
+        raise NotReady(f"в «{title}» нет ни одного работающего аккаунта пула")
+    # an account in FloodWait or not connected is not asked: it may be the one that has the right
+    away = " (часть аккаунтов канала на паузе или отключена)" if any(a not in accounts for a in members) else ""
+    who = await admins(svc, chat, fresh=True)
+    posters = list(who.posters)
+    if not button:  # no button: a person may post as well, after the bots
+        posters += [a for a in who.editors if (_rights[(a, chat)][1] or {}).get("post")]
+    if not posters:
+        raise NotReady(f"в «{title}» нет бота пула с правом публиковать{away}")
+    if media_chat is not None:
+        posters = [a for a in posters if a in chats.get(media_chat, ([], None))[0]]
+        if not posters:
+            raise NotReady(f"тот, кто публикует в «{title}», не состоит в cbc db: пикчу не взять")
+    posters = [a for a in posters if a not in avoid]
+    if not posters:
+        raise NotReady(f"в «{title}» больше некому опубликовать пост")
+    if not who.editors:
+        raise NotReady(f"в «{title}» ни у одного аккаунта пула нет права редактировать посты{away}")
+    if not near:
+        return Admins(posters, who.editors)
+    can_post, can_edit = soonest(svc, posters, chat), soonest(svc, who.editors, chat)
+    if not can_post:
+        raise NotReady("публиковать некому: бот на паузе (FloodWait, лимит или выключен Outbox)")
+    if not can_edit:
+        raise NotReady("редактировать пост некому: аккаунты на паузе (FloodWait, лимит или выключен Outbox)")
+    # bots first, as before; of the same kind - the soonest
+    can_post.sort(key=lambda a: accounts.get(a) != "bot")
+    return Admins(can_post, can_edit)
 
 
 def forget(chat: int | None = None) -> None:

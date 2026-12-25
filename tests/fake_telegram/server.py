@@ -655,7 +655,8 @@ class FakeClient:
         if chat is None or self.account_id not in chat.members:
             raise TelegramError("CHANNEL_PRIVATE")
         admin = self.account_id in chat.admins
-        return {"admin": admin, "post": admin, "edit": admin, "delete": admin}
+        return {"admin": admin, "send": self.account_id not in chat.readonly, "post": admin, "edit": admin,
+                "delete": admin}
 
     async def delete_messages(self, chat_id: int, msg_ids: list[int]) -> int:
         await asyncio.sleep(0)

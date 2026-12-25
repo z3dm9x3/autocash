@@ -152,7 +152,7 @@ async def channel_ready(pool: Any, svc: Any, code: str) -> tuple[bool, str] | No
     tgt = await target(pool, code)
     if tgt is None or tgt.kind != "channel" or not tgt.chat_ref.lstrip("-").isdigit():
         return None
-    return (await P.admins(svc, int(tgt.chat_ref))).ready, tgt.title
+    return (await P.admins(svc, int(tgt.chat_ref), fresh=True)).ready, tgt.title
 
 
 def db_group(svc: Any) -> int | None:

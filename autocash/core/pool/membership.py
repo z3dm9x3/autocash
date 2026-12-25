@@ -84,7 +84,8 @@ class Membership:
                 self.titles[chat_id] = dialog.title
             accounts = self.chats.setdefault(chat_id, {})
             # A send ban learned from an error is kept: the dialog list does not always show it.
-            can_send = dialog.can_send and accounts.get(account_id, True)
+            # In a channel the list is exact (an admin or not): a right given meanwhile takes the ban off (D-CBC-27).
+            can_send = dialog.can_send and (dialog.kind == "channel" or accounts.get(account_id, True))
             if accounts.get(account_id) != can_send:
                 accounts[account_id] = can_send
                 changed = True

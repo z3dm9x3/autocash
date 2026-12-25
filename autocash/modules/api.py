@@ -197,6 +197,9 @@ class Services:
     # (account, chat) -> the rights of the account there: admin / post / edit / delete; one read through its limiter.
     # Raises FloodWait / TelegramError as is (Content 3.0, D-BOT-12).
     rights: Callable[[int, int], Awaitable[dict[str, bool]]] | None = None
+    # (account, chat) -> seconds until the account may write there (FloodWait, antiflood), 0 - now; None - it may not at
+    # all. No request to Telegram (the check before a post of CBC, D-CBC-27).
+    write_wait: Callable[[int, int], float | None] = lambda account, chat: 0.0
     # The ACTIVE accounts of the pool: account -> kind ("user" / "bot") (D-CB-3).
     accounts: Callable[[], dict[int, str]] = lambda: {}
     # Every account of the pool (any state) -> its @username without @, lower case, where it has one (D-FC-1).

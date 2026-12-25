@@ -119,7 +119,13 @@ DB_ROLE = "cbcdb"  # the base group: cards of texts and pictures (D-CBC-12)
 ADDS = (ADDTEXT, ADDPIC)
 OPEN = ("ask", "wait", "confirm", "queued", "paused")
 FINAL = ("done", "failed", "cancelled")
-PRIORITY = 10  # the lowest priority of the Outbox: every task of CBC (customer, 2026-11-26)
+PRIORITY = 10  # the lowest priority of the Outbox: the tasks of CBC (customer, 2026-11-26) but its posts
+POST_PRIORITY = 2  # the posts and their commands: second in importance (customer, 2026-12-25)
+POST_RULES = frozenset({"cbc.post", "cbc.command", "cbc.content", "cbc.content.edit", "cbc.content.delete",
+                        "cbc.contest.post", "cbc.contest.bot", "cbc.contest.command"})
+CHECK_S = 10.0  # a send of Content is checked and given to the Outbox this long before its time (D-CBC-27)
+CHECK_KEEP_S = 15.0  # a check passed is good for this long, one that failed is repeated after it
+EARLY_AGAIN_S = 3600.0  # the check far before the time: a warning only, once and then so often on the last day
 DB_TTL_S = 180.0  # commands in cbcdb and the answers to them are deleted after this long (customer)
 CARD_WAIT_S = 120.0  # a send waits this long after its time for the card of its picture
 MAX_ATTEMPTS = 3  # a post of Content not delivered goes again by another account of the pool, this many in all
@@ -199,6 +205,8 @@ class CBContentModule(Module):
         self._design_next = 0.0  # a read that failed is tried again after this moment
         self._design_task: asyncio.Task[None] | None = None
         self._bank: bank.Bank | None = None  # CBC Bank (D-CBC-23)
+        # The checks before the posts (D-CBC-27): (run, moment, accounts to avoid) -> the read, its start
+        self._checks: dict[tuple[int, datetime, frozenset[int]], tuple[asyncio.Task[Any], float]] = {}
 
     @property
     def svc(self) -> Services:
@@ -227,7 +235,9 @@ class CBContentModule(Module):
         return self._cfg[1]
 
     async def _outbox(self, draft: OutboundDraft) -> None:
-        draft.priority = PRIORITY
+        draft.priority = POST_PRIORITY if draft.rule in POST_RULES else PRIORITY
+        for step in draft.chain or []:
+            step["priority"] = draft.priority
         assert self.svc.outbox is not None
         await self.svc.outbox(draft, NAME)  # the dedup key: a repeated tick writes nothing more
 
@@ -1645,10 +1655,11 @@ class CBContentModule(Module):
     async def _tick_one(self, run: dict[str, Any], cfg: CBCConfig) -> None:
         at: datetime = run["run_at"]
         late = time.time() - at.timestamp()
+        if run["how"] == CONTENT and late < -CHECK_S and not run["missing"]:
+            await self._check(run, late)  # far from its time: only a warning if something is wrong (D-CBC-27)
+            return
         if run["sched"] == RULE and late < -mailings.AHEAD_S:
-            return  # a rule may be years ahead: its send goes to the Outbox a day before
-        if run["pic_src"] is not None and not run["missing"] and late < 0:
-            return  # «Актуал матч»: the picture of the day at the very time of the send (D-CBC-22)
+            return  # a rule may be years ahead
         if run["missing"]:
             if late >= 0:
                 local = at.astimezone(ZoneInfo(cfg.timezone))
@@ -1664,7 +1675,9 @@ class CBContentModule(Module):
                 # The post was not delivered: the same send again by another account of the pool (2026-12-18).
                 failed = {int(r["account_id"]) for r in tries if r["account_id"] is not None}
                 try:
-                    await self._queue_content(run, _send_key(_rid(run), at, len(tries)), cfg, avoid=failed)
+                    ready = await self._check(run, late, avoid=frozenset(failed))
+                    if ready is not None:
+                        await self._queue_content(run, _send_key(_rid(run), at, len(tries)), cfg, ready)
                     return
                 except Refused as exc:  # no other account: the send fails with the reason of the last attempt
                     log.info("CBC: run %s, no other account for the send of %s: %s", run["id"], at, exc)
@@ -1679,6 +1692,11 @@ class CBContentModule(Module):
                        f"не отправлено: нет пикчи «{design.title(run['pic_src'])}» на "
                        f"{at.astimezone(ZoneInfo(cfg.timezone)):%d.%m}")
                 await self._done_send(run, False, why, cfg)
+            elif run["how"] == CONTENT:
+                ready = await self._check(run, late)
+                # «Актуал матч»: the picture of the day at the very time of the send (D-CBC-22)
+                if ready is not None and (run["pic_src"] is None or late >= 0):
+                    await self._queue_content(run, key, cfg, ready)
             else:
                 await self._queue_send(run, key, cfg)
             return
@@ -1718,17 +1736,23 @@ class CBContentModule(Module):
             return
         age = time.time() - row["posted_at"].timestamp()
         tries = int(row["tries"])
-        task = await pool.fetchrow("SELECT status, reason_code, finished_at FROM outbound_tasks WHERE dedup_key = $1",
-                                   f"{key}:e{tries}") if tries else None
-        if task is not None and task["finished_at"] is None:
-            if age > publish.EDIT_WINDOW_S and await _cancel(pool, f"{key}:e{tries}", NAME):
+        task = await pool.fetchrow("SELECT status, reason_code, finished_at, created_at, last_wait_reason "
+                                   "FROM outbound_tasks WHERE dedup_key = $1", f"{key}:e{tries}") if tries else None
+        stuck = False
+        if (task is not None and task["finished_at"] is None and age <= publish.EDIT_WINDOW_S
+                and tries < publish.EDIT_TRIES and time.time() - task["created_at"].timestamp() > publish.EDIT_STUCK_S):
+            # it waits for its account or is refused: the next one tries
+            stuck = await _cancel(pool, f"{key}:e{tries}", NAME, retrying=True)
+        if task is not None and task["finished_at"] is None and not stuck:
+            if age > publish.EDIT_WINDOW_S and await _cancel(pool, f"{key}:e{tries}", NAME, retrying=True):
                 await self._edit_failed(run, row, f"не отредактирован за {publish.EDIT_WINDOW_S:.0f} с", cfg)
             return
         if task is not None and task["status"] == "delivered":
             await pool.execute("UPDATE cbc.post_edits SET state = 'done' WHERE run_id = $1 AND at = $2", run["id"], at)
             await self._done_send(run, True, None, cfg)
             return
-        last = f"{task['reason_code'] or task['status']}" if task is not None else None
+        last = (f"{task['last_wait_reason'] if stuck else task['reason_code'] or task['status']}"
+                if task is not None else None)
         if tries >= publish.EDIT_TRIES or age > publish.EDIT_WINDOW_S:
             why = (f"попыток: {tries}" if tries >= publish.EDIT_TRIES
                    else f"не отредактирован за {publish.EDIT_WINDOW_S:.0f} с")
@@ -1740,6 +1764,7 @@ class CBContentModule(Module):
                 await self._edit_failed(run, row, "ни у одного пользовательского аккаунта пула нет прав "
                                                   "администратора в канале", cfg)
             return
+        editors = publish.soonest(self.svc, editors, int(row["chat_id"])) or editors
         text, entities = run["plain"], _entities(run["entities"])
         if run["link"]:
             text, entities, _ = fill(text, entities, run["link"])
@@ -1766,9 +1791,6 @@ class CBContentModule(Module):
                               important=True)
 
     async def _queue_send(self, run: dict[str, Any], key: str, cfg: CBCConfig) -> None:
-        if run["how"] == CONTENT:
-            await self._queue_content(run, key, cfg)
-            return
         text, entities, _ = fill(run["plain"], _entities(run["entities"]), run["link"])
         account, bot = run["account_id"], run["target"]
         if run["pic_id"] is not None:  # the card as it is now: it may have moved to a new cbcdb (D-CBC-14)
@@ -1786,11 +1808,68 @@ class CBContentModule(Module):
                                   reply_prev=True)]
         await self._outbox(first)
 
-    async def _queue_content(self, run: dict[str, Any], key: str, cfg: CBCConfig, *,
-                             avoid: frozenset[int] | set[int] = frozenset()) -> None:
+    async def _check(self, run: dict[str, Any], late: float,
+                     avoid: frozenset[int] = frozenset()) -> publish.Admins | None:
+        """May this send go (D-CBC-27)? Who posts and who edits; None - Telegram is still being asked (the other
+        runs do not wait); Refused - no, and why. Far from the time - once (on the last day once an hour),
+        from CHECK_S before it - again, whatever was found earlier."""
+        near, key, now = late >= -CHECK_S, (run["id"], run["run_at"], avoid), time.monotonic()
+        kept = self._checks.get(key)
+        if kept is not None:
+            task, began = kept
+            if not task.done():
+                return None
+            keep = CHECK_KEEP_S if near else EARLY_AGAIN_S if late > -mailings.AHEAD_S else float("inf")
+            if now - began < keep:
+                error = task.exception()
+                if error is not None:
+                    raise Refused(str(error) if isinstance(error, publish.NotReady | Refused) else
+                                  f"проверка перед отправкой не удалась: {type(error).__name__}")
+                found, was_near = task.result()
+                if was_near or not near:
+                    return found
+        if len(self._checks) > 500:
+            self._checks = {k: v for k, v in self._checks.items() if not v[0].done()}
+        look = asyncio.create_task(self._look(dict(run), near, avoid), name=f"cbc-check-{run['id']}")
+        self._checks[key] = (look, now)
+        return None
+
+    async def _look(self, run: dict[str, Any], near: bool, avoid: frozenset[int]) -> tuple[publish.Admins, bool]:
+        """The check itself; its result is kept in the run for the site."""
+        pool = self.svc.db.pool
+        error: str | None = None
+        try:
+            tgt = await pool.fetchrow("SELECT * FROM cbc.content_targets WHERE code = $1", run["ctarget"])
+            if tgt is None:
+                raise Refused(f"адреса {run['ctarget']} нет")
+            media: int | None = None
+            if run["pic_id"] is not None:
+                media = await pool.fetchval("SELECT card_chat FROM cbc.pics WHERE id = $1", run["pic_id"])
+            if tgt["kind"] == "channel":
+                return await publish.check(self.svc, int(tgt["chat_ref"]), tgt["title"], media_chat=media,
+                                           button=bool(run["button_url"]), near=near, avoid=avoid), near
+            chats = self.svc.chats()
+            users = sorted(a for a, kind in self.svc.accounts().items() if kind == "user" and a not in avoid
+                           and (media is None or a in chats.get(media, ([], None))[0]))
+            if not users:
+                raise Refused("нет пользовательского аккаунта" + (" в cbc db" if media else "") + " для отправки боту")
+            if near:
+                ready = [a for a in users if (w := self.svc.write_wait(a, 0)) is not None and w <= publish.MAX_WAIT_S]
+                if not ready:
+                    raise Refused("отправить боту некому: аккаунты на паузе (FloodWait, лимит или выключен Outbox)")
+                users = ready
+            return publish.Admins(users, []), near
+        except (publish.NotReady, Refused) as exc:
+            error = str(exc)
+            raise
+        finally:
+            await pool.execute("UPDATE cbc.runs SET checked_at = now(), check_error = $2 WHERE id = $1",
+                               run["id"], error)
+
+    async def _queue_content(self, run: dict[str, Any], key: str, cfg: CBCConfig, who: publish.Admins) -> None:
         """A send of a mailing of Content (D-BOT-10): to a channel - a bot of the pool in it posts, the link is the
         button «Участвовать»; to the bot of the kassa - a user account, then the command as an answer. The account
-        is chosen at every send (the pool changes); with a picture it must be in cbcdb (the card is read there)."""
+        is the one the check just before found (`who`); with a picture it must be in cbcdb (the card is read there)."""
         pool = self.svc.db.pool
         tgt = await pool.fetchrow("SELECT * FROM cbc.content_targets WHERE code = $1", run["ctarget"])
         if tgt is None:
@@ -1823,14 +1902,11 @@ class CBContentModule(Module):
         wait = max(0.0, run["run_at"].timestamp() - time.time()) or None
         if tgt["kind"] == "channel":
             chat = int(tgt["chat_ref"])
-            ready = sorted((kind != "bot", a) for a, kind in accounts.items()
-                           if member(a, chat) and member(a, media[0]) and a not in avoid)
-            if run["button_url"]:
-                ready = [r for r in ready if not r[0]]  # buttons: a bot only
+            ready = [a for a in who.posters if member(a, media[0])]
             if not ready:
                 need = "бот пула" if run["button_url"] else "аккаунт пула"
                 raise Refused(f"{need} не состоит в «{tgt['title']}»" + (" и в cbc db" if media[0] else ""))
-            account = ready[0][1]
+            account = ready[0]
             await self._set(run, account_id=account, target=chat)
             button = {"text": run["button_text"] or BUTTON, "url": run["button_url"],
                       "style": run["button_color"] or "success"}  # green, unless chosen on the site (D-CBC-25)
@@ -1842,8 +1918,7 @@ class CBContentModule(Module):
                 sender="bot" if accounts.get(account) == "bot" else "user", markup=markup, dedup_key=f"{key}:0",
                 media_chat_id=media[0], media_msg_id=media[1], priority=PRIORITY, not_before_s=wait))
             return
-        users = sorted(a for a, kind in accounts.items()
-                       if kind == "user" and member(a, media[0]) and a not in avoid)
+        users = [a for a in who.posters if member(a, media[0])]
         if not users:
             raise Refused("нет пользовательского аккаунта" + (" в cbc db" if media[0] else "") + " для отправки боту")
         account = run["account_id"] if run["account_id"] in users else users[0]
@@ -2235,13 +2310,14 @@ async def _current_key(pool: Any, run_id: str, at: datetime) -> str:
     return f"{_send_key(run_id, at, n)}:0"
 
 
-async def _cancel(pool: Any, key: str, author: int | str) -> bool:
-    """As /cancel does: a task not being sent is finished; a worker that wakes for it drops it."""
+async def _cancel(pool: Any, key: str, author: int | str, *, retrying: bool = False) -> bool:
+    """As /cancel does: a task not being sent is finished; a worker that wakes for it drops it. `retrying` - also one
+    refused by Telegram that waits for its next try (its stage stays `sending`): for an edit, which harms nothing."""
     done = await pool.fetchval(
         "UPDATE outbound_tasks SET status = 'cancelled', reason_code = $2, finished_at = now(), "
         "cancelled_by = $3, wait_until = NULL "
-        "WHERE dedup_key = $1 AND finished_at IS NULL AND stage <> 'sending' RETURNING id",
-        key, str(Reason.CANCELLED_BY_USER), str(author))
+        "WHERE dedup_key = $1 AND finished_at IS NULL AND (stage <> 'sending' OR ($4 AND status = 'waiting')) "
+        "RETURNING id", key, str(Reason.CANCELLED_BY_USER), str(author), retrying)
     return done is not None
 
 

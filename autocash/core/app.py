@@ -323,6 +323,7 @@ class App:
                              emoji_sets=self._emoji_sets, emoji_set=self._emoji_set,
                              emoji_sets_of=self._emoji_sets_of, commands=lambda: set(self.gateway.all_commands),
                              chats=self._chats, resolve=self._resolve, rights=self._rights,
+                             write_wait=self._write_wait,
                              user_names=self._user_names,
                              accounts=self._active_accounts, usernames=self._usernames,
                              read_messages=self._read_messages,
@@ -438,7 +439,22 @@ class App:
         acc = self.pool.accounts.get(account_id)
         if acc is None:
             raise TelegramError("ACCOUNT_GONE", f"account {account_id} is not in the pool")
-        return await acc.limiter.call(READ, "getParticipant", partial(acc.client.get_rights, chat_id))
+        return await self.pool.read_rights(acc, chat_id)
+
+    def _write_wait(self, account_id: int, chat_id: int) -> float | None:
+        """Seconds until the account may write to the chat: its FloodWait and the antiflood; None - it may not at all
+        (not connected, limited, «Outbox» off, no right to write there as the Outbox knows it) (D-CBC-27)."""
+        acc = self.pool.accounts.get(account_id)
+        if acc is None or self.pool.state(account_id) not in (AccountState.ACTIVE, AccountState.PAUSED):
+            return None
+        if not self.outbox.switches.may_write(account_id):
+            return None
+        if chat_id < 0 and not self.pool.membership.members(chat_id).get(account_id, False):
+            return None
+        cfg = self.store.current.config.outbox.antiflood.get(acc.kind)
+        wait = self.outbox.antiflood.delay(cfg, account_id, chat_id, self.outbox.fuse.factor(account_id))
+        until = acc.limiter.paused_until()
+        return max(wait, until - time.time()) if until is not None else wait
 
     async def _read_history(self, account_id: int, chat_id: int, after_id: int, limit: int) -> list[RawEvent]:
         """One page of the history of a chat, forward in time, through the limiter of the account at the

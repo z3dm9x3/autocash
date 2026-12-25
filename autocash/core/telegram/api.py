@@ -224,7 +224,8 @@ class TelegramClient(Protocol):
         ...
 
     async def get_rights(self, chat_id: int) -> dict[str, bool]:
-        """The rights of this account in a group or a channel (a read): `admin`, `post` (publish in a channel),
+        """The rights of this account in a group or a channel (a read): `admin`, `send` (may write there: in a
+        channel - an admin; in a group - not muted, by itself or with everyone), `post` (publish in a channel),
         `edit` (edit the messages of others), `delete` (delete them). Content 3.0 (D-BOT-12)."""
         ...
 

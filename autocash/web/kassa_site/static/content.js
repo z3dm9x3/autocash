@@ -293,7 +293,7 @@ window.Content = (() => {
     const off = !done && stop === OFF;  // the press opens the settings
     b.className = `send${done ? " done" : stop || s.busy ? " wait" : ""}${off ? " off" : ""}`;
     b.disabled = Boolean(s.busy || done?.now || done?.cancelled || done?.edited || (!done && stop && !off));
-    const [head, sub] = s.busy ? ["Отправляю…", ""] : done?.edited && !done.cancelled ? ["Сохранено", runs] : done?.now ? ["Отправляется сейчас", `№${done.now.id} · ${done.now.at}`]
+    const [head, sub] = s.busy ? ["Проверяю права и отправляю…", ""] : done?.edited && !done.cancelled ? ["Сохранено", runs] : done?.now ? ["Отправляется сейчас", `№${done.now.id} · ${done.now.at}`]
       : done?.cancelled ? ["Отменено", runs] : done ? ["Запланировано", `${runs}. Нажмите ещё раз — отправить сейчас`]
         : stop ? [s.edit ? "Сохранить" : s.mode === "regular" ? "Запустить" : "Отправить", off ? `${stop} — открыть настройки` : stop]
           : s.edit ? ["Сохранить", keptWhen() ? `${s.edit.words} · ${target().title}` : `${when()} в ${join(uniq(s.times))} МСК · ${target().title}`]
@@ -564,6 +564,12 @@ window.Content = (() => {
     im.src = url;
   }
 
+  // the check of CBC before a post: the rights in the channel and FloodWait
+  function checked(made) {
+    if (made.check?.ok === false) toast(`Пост не уйдёт: ${made.check.error}. Исправьте — проверю снова перед отправкой`, {bad: true, ms: 15000});
+    else if (made.check && made.check.ok === null) toast("Проверка прав ещё идёт: без них пост не уйдёт", {ms: 8000});
+    return made.check?.ok !== false;
+  }
   function sendNow() {
     const n = s.made.runs.length * uniq(s.times).length;
     ask(`Отправить прямо сейчас?${s.mode === "once" ? n > 1 ? " Все запланированные отправки будут сняты" : " Запланированная отправка будет снята"
@@ -572,7 +578,7 @@ window.Content = (() => {
       s.busy = true;
       fail(null);
       drawSend();
-      try { s.made = await call("/api/content/now", {token: s.token}); } catch (e) { fail(e); }
+      try { s.made = await call("/api/content/now", {token: s.token}); checked(s.made); } catch (e) { fail(e); }
       s.busy = false;
       drawSend();
     });
@@ -599,12 +605,12 @@ window.Content = (() => {
         const {same, runs} = s.made, own = `№${was.id}`;
         // the next change edits the same mailing; several made of one - they are edited from the list
         s.edit = runs.length === 1 ? {...was, id: runs[0].id, at: runs[0].at, name, words, form: was.form || !keptWhen(), first: whenKey(), series: s.pic?.series ?? null} : null;
-        toast(same ? `${name ? `«${name}»` : own} сохранено, вы восхитительны!`
+        if (checked(s.made)) toast(same ? `${name ? `«${name}»` : own} сохранено, вы восхитительны!`
           : `${name ? `«${name}»` : own} сохранено, новый номер: ${runs.map((x) => `№${x.id}`).join(", ")}. Вы восхитительны!`, {ms: 6000});
       } else {
         s.made = await call("/api/content/send", body);
         const many = !name && s.made.runs.length > 1;
-        toast(`${name ? `«${name}»` : s.made.runs.map((x) => `№${x.id}`).join(", ")} ${many ? "будут отправлены" : "будет отправлено"}, вы восхитительны!`, {ms: 5000});
+        if (checked(s.made)) toast(`${name ? `«${name}»` : s.made.runs.map((x) => `№${x.id}`).join(", ")} ${many ? "будут отправлены" : "будет отправлено"}, вы восхитительны!`, {ms: 5000});
       }
     } catch (e) { fail(e); }
     s.busy = false;

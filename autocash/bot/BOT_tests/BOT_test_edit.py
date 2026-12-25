@@ -25,6 +25,7 @@ from autocash.bot.BOT_tests.BOT_test_content3 import WRITER, group_answer, group
 from autocash.bot.BOT_tests.BOT_test_content3 import press as press_group
 from autocash.modules.combinator.CBC import CBC_contract as C
 from autocash.modules.combinator.CBC import CBC_links as L
+from autocash.modules.combinator.CBC import CBC_module
 from autocash.modules.combinator.CBC import CBC_publish as publish
 from tests.conftest import ACCOUNT, AppFactory
 from tests.fake_telegram.server import FakeTelegram
@@ -118,8 +119,9 @@ async def make(pool: Any, target: str, text: str, link: str | None, name: str | 
 
 
 async def test_edit_in_private(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any],
-                               tmp_path: Any) -> None:
+                               tmp_path: Any, monkeypatch: Any) -> None:
     publish.forget()
+    monkeypatch.setattr(CBC_module, "CHECK_S", 10800.0)  # given to the Outbox long before its time
     app = await content_app(app_factory, fake, config, tmp_path)
     pool = app.db.pool
     app.store.directory.users[MANAGER] = "manager"

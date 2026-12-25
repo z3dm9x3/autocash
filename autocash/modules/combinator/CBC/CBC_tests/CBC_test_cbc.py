@@ -349,7 +349,7 @@ async def test_a_regular_post_sends_on_each_of_its_days(app_factory: AppFactory,
     assert "🔁 каждый день" in answer(fake, "CBC очередь:").text
     priorities = {r["priority"] for r in await app.db.pool.fetch(
         "SELECT priority FROM outbound_tasks WHERE module = 'cbc' OR rule LIKE 'command.cbc%'")}
-    assert priorities == {10}
+    assert priorities == {2, 10}  # the posts and their commands - 2 (customer 2026-12-25), the rest - 10
     fake.post(GROUP, ADMIN, f"/cbc del {run['id']}")
     await wait_for(lambda: answer(fake, f"CBC ✅ #{run['id']} снят") is not None, what="stopped")
 

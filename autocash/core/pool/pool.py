@@ -481,6 +481,14 @@ class AccountPool:
         acc.dialogs_loaded = True
         self._changed()
 
+    async def read_rights(self, acc: Account, chat_id: int) -> dict[str, bool]:
+        """The rights of the account in a group or a channel as Telegram has them now (a read). The membership map, by
+        which the Outbox chooses who writes, learns them at once: it is made at the connection, and a ban learned from
+        an error stayed in it for good (D-OBX-24)."""
+        got = await acc.limiter.call(READ, "getParticipant", partial(acc.client.get_rights, chat_id))
+        self.membership.set(chat_id, acc.account_id, bool(got.get("send") or got.get("admin")))
+        return got
+
     # ---- incoming updates ----------------------------------------------------------------
     async def _on_event(self, acc: Account, ev: RawEvent) -> None:
         if not self.intake or self._handler is None:

@@ -7,11 +7,13 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import pytest
+
 from autocash.bot.BOT_tests.BOT_test_content import BOT, DB, GROUP, MANAGER, TZ, answer, bot_sent, buttons, content_app
 from autocash.bot.BOT_tests.BOT_test_content import T as TEXTS
 from autocash.bot.BOT_tests.BOT_test_content import press as press_private
 from autocash.bot.BOT_tests.BOT_test_content3 import WRITER, group_answer, group_sent, press
-from autocash.modules.combinator.CBC import CBC_mailings
+from autocash.modules.combinator.CBC import CBC_mailings, CBC_module
 from autocash.modules.combinator.CBC import CBC_publish as publish
 from autocash.modules.combinator.CBC.CBC_rule import TIME_HELP
 from tests.conftest import ACCOUNT, AppFactory
@@ -30,7 +32,7 @@ async def say(fake: FakeTelegram, text: str, wanted: str, who: int = MANAGER) ->
 
 
 async def test_a_named_mailing(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any],
-                               tmp_path: Any) -> None:
+                               tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     publish.forget()
     app = await content_app(app_factory, fake, config, tmp_path)
     pool = app.db.pool
@@ -91,6 +93,7 @@ async def test_a_named_mailing(app_factory: AppFactory, fake: FakeTelegram, conf
     assert any("«Бонус дня пикча»" in m.text for m in fake.chats[DB].messages)
 
     # stop: the send already with the Outbox is taken back; start: the same moment is sent, though its key was cancelled
+    monkeypatch.setattr(CBC_module, "CHECK_S", 7200.0)  # given to the Outbox long before its time
     soon = datetime.now(UTC) + timedelta(hours=1)
     await pool.execute("UPDATE cbc.runs SET run_at = $1 WHERE id = 1", soon)
     await wait_for(lambda: pool.fetchval("SELECT 1 FROM outbound_tasks WHERE rule = 'cbc.content'"), what="queued")

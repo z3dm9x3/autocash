@@ -73,6 +73,8 @@ from autocash.core.trace.codes import Reason, Status
 log = logging.getLogger(__name__)
 MUTED_RECHECK_S = 30.0  # a task bound to an account with the switch «Outbox» off looks again this often
 
+RIGHTS_AGAIN_S = 60.0  # nobody may write to the chat, by our map: the rights are read in Telegram this often (D-OBX-24)
+RIGHTS_READ_S = 15.0
 NO_MESSAGE = "сообщение не найдено"  # the check of a reaction: the message is gone
 
 # Methods that write to Telegram: paced by the Outbox queue; every other method is a read (D-OBX-7).
@@ -221,6 +223,8 @@ class Outbox:
         # task checked by a read. The core knows no orders: only this hook.
         self.reaction_book: Any = None
         self._checks: set[asyncio.Task[None]] = set()
+        self._changes = 0  # changes of the pool: one that came while a task was being parked is not lost
+        self._rights_read: dict[tuple[int, int], float] = {}  # (account, chat) -> when its rights were read last
         self._failure_last = 0.0
         self._failure_count = 0
         self.delivered = 0
@@ -282,6 +286,7 @@ class Outbox:
         """An account or a membership link changed: waiting and queued tasks are routed again (FT-11.8)."""
         if not self._started:
             return
+        self._changes += 1
         for task in list(self._tasks.values()):
             if task.sending or task.in_inbox:
                 continue
@@ -469,10 +474,15 @@ class Outbox:
             except Exception:
                 log.exception("outbox: the reaction book of %s/%s", task.chat_id, task.target)
                 task.reacted = {}
+        changes = self._changes
         decision, reason, until = self._choose(task)
         if decision is None:
             assert reason is not None
+            if reason is Reason.NO_ACCOUNT_IN_CHAT and until is None and self._read_rights(task):
+                until = time.time() + RIGHTS_AGAIN_S
             await self._park(task, str(reason), until)
+            if self._changes != changes and not task.in_inbox:
+                self._wake(task)  # the pool changed while the wait was being written
             return
         account_id = decision.account_id
         task.account, task.wait_reason = account_id, None
@@ -695,6 +705,49 @@ class Outbox:
                        lambda a: self._queues[a].qsize() if a in self._queues else 0,
                        self._scheduler.account_for(SEND, task.chat_id))
         return (found, None, None) if found is not None else (None, Reason.NO_ACCOUNT_IN_CHAT, None)
+
+    # ---- the rights read anew (D-OBX-24) ------------------------------------------------------------
+    def _read_rights(self, task: _Task) -> bool:
+        """Our map says nobody may write to the group: it may be out of date (a right given, a ban lifted since the
+        connection). The accounts that could take the task ask Telegram, in the background; a right found wakes the
+        task (`on_pool_change`). False: there is nobody to ask."""
+        if task.chat_id > 0 or task.action == "delete":
+            return False
+        pool = self._pool
+        if task.pinned is not None or (task.bound and not task.resend):
+            wanted = [a for a in (task.pinned, task.dialog_account_id) if a is not None][:1]
+        else:
+            wanted = [a for a in pool.membership.members(task.chat_id) if a in pool.accounts
+                      and task.sender in ("any", pool.accounts[a].kind)]
+        wanted = [a for a in wanted if pool.state(a) is AccountState.ACTIVE and self.switches.may_write(a)]
+        now = time.monotonic()
+        for account in wanted:
+            key = (account, task.chat_id)
+            if now - self._rights_read.get(key, -1e9) < RIGHTS_AGAIN_S - 1.0:
+                continue
+            self._rights_read[key] = now
+            check = asyncio.create_task(self._ask_rights(account, task.chat_id), name=f"outbox-rights-{account}")
+            self._checks.add(check)
+            check.add_done_callback(self._checks.discard)
+        return bool(wanted)
+
+    async def _ask_rights(self, account: int, chat_id: int) -> None:
+        acc = self._pool.accounts.get(account)
+        if acc is None:
+            return
+        had = self._pool.membership.members(chat_id).get(account, False)
+        try:
+            got = await asyncio.wait_for(self._pool.read_rights(acc, chat_id), RIGHTS_READ_S)
+        except (FloodWait, TimeoutError, OSError):
+            return  # asked again in RIGHTS_AGAIN_S
+        except TelegramError as exc:
+            log.info("outbox: the rights of %s in %s are not read: %s", account, chat_id, exc.code)
+            return
+        except Exception:
+            log.exception("outbox: the rights of %s in %s", account, chat_id)
+            return
+        if got.get("send") and not had:
+            log.info("outbox: account %s may write to %s again, its tasks go on", account, chat_id)
 
     async def _park(self, task: _Task, reason: str, until: float | None, retry: bool = False) -> None:
         task.account = None
