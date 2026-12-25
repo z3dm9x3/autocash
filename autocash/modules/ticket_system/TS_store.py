@@ -73,6 +73,16 @@ async def close(conn: Any, appeal_id: int, reason: str, actor: str) -> None:
         "FROM ts_appeals a WHERE a.id = $1 AND a.status IN ('open', 'operator')", appeal_id, reason, actor)
 
 
+async def set_flag(conn: Any, appeal_id: int, flag: str, source: str, reason: str | None = None) -> bool:
+    """A flag of the appeal (D-TS-19): True - set now, False - it stands already."""
+    return bool(await conn.fetchval("SELECT ts_set_flag($1, $2, $3, $4)", appeal_id, flag, source, reason))
+
+
+async def clear_flag(conn: Any, appeal_id: int, flag: str, source: str, reason: str | None = None) -> bool:
+    """The flag of this source is taken off, its row stays as the history: True - now, False - it did not stand."""
+    return bool(await conn.fetchval("SELECT ts_clear_flag($1, $2, $3, $4)", appeal_id, flag, source, reason))
+
+
 async def merge(conn: Any, keep_id: int, gone_id: int, reason: str, actor: str) -> int:
     """Two appeals become one: the smaller number stays. Returns it."""
     keep, gone = min(keep_id, gone_id), max(keep_id, gone_id)

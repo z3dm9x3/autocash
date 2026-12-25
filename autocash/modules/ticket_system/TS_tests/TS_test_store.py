@@ -152,3 +152,32 @@ async def test_a_ticket_of_a_new_appeal_takes_its_proof(db: Any) -> None:
     assert await TS_ticket.add_proof(db, t.code, -100500, 7, 8, 42, "photo") is None  # once
     assert await db.fetchval("SELECT count(*) FROM protocol_runs WHERE protocol = 'ticket.proof'") == 1
     assert await db.fetchval("SELECT appeal_id FROM ts_v_tickets WHERE code = $1 AND NOT legacy", t.code) == a
+
+
+async def test_flags_stand_are_cleared_and_keep_their_history(db: Any) -> None:
+    """D-TS-19: a flag of a source stands once; set again later - a new row, the old one stays."""
+    async with db.acquire() as conn:
+        a = await TS_store.open(conn, P1, A1, origin="pool", actor="AS1")
+        assert (await _appeal(conn, a))["flags"] == []
+        assert await TS_store.set_flag(conn, a, "duplicate", "chat", "писал в чат 1")
+        assert not await TS_store.set_flag(conn, a, "duplicate", "chat", "ещё раз")
+        assert await TS_store.set_flag(conn, a, "duplicate", "operator")  # another source has its own
+        assert (await _appeal(conn, a))["flags"] == ["duplicate"]
+        assert await TS_store.clear_flag(conn, a, "duplicate", "operator")
+        assert (await _appeal(conn, a))["flags"] == ["duplicate"]  # the one of the chat stands
+        assert await TS_store.clear_flag(conn, a, "duplicate", "chat", "тишина 3 ч")
+        assert not await TS_store.clear_flag(conn, a, "duplicate", "chat")
+        assert (await _appeal(conn, a))["flags"] == []
+        assert await TS_store.set_flag(conn, a, "duplicate", "chat", "снова")
+        assert not await TS_store.set_flag(conn, 999999, "duplicate", "chat")  # no such appeal
+    rows = await db.fetch("SELECT reason, cleared_at IS NULL AS stands, clear_reason FROM ts_v_appeal_flags "
+                          "WHERE appeal_id = $1 AND source = 'chat' ORDER BY id", a)
+    assert [tuple(r) for r in rows] == [("писал в чат 1", False, "тишина 3 ч"), ("снова", True, None)]
+
+
+async def test_a_debug_appeal_is_dropped_with_its_flags(db: Any) -> None:
+    async with db.acquire() as conn:
+        d = await TS_store.open(conn, P1, A1, origin="pool", actor="AS1", debug=True)
+        await TS_store.set_flag(conn, d, "duplicate", "chat")
+        await conn.execute("SELECT ts_drop_debug($1)", d)
+    assert await db.fetchval("SELECT count(*) FROM ts_v_appeal_flags") == 0
