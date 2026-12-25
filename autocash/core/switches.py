@@ -1,4 +1,4 @@
-"""The switch registry (customer 2026-12-21, D-CORE-1): every global `/<name> on|off` of Autocash in one table.
+"""The switch registry (customer 2026-12-21, D-CORE-1): every global on / off of Autocash in one table.
 
   * a module registers its switch at start (`register`): a new row takes the module's current state when it has one
     (the state of before the registry is migrated, never reset), else the default;
@@ -6,6 +6,7 @@
   * `set` writes the row and sends the card of `logs` «[<Модуль>] ✅ <title> — включено / ⚠️ … — выключено»;
   * the table is read again every `refresh_s` (≤ 10 s): a change made outside Autocash (the kassa site writes the row
     with `write`, `changed_by` = `site:<login>`) applies without a restart and gets the same card;
+  * a new function is turned on and off on the kassa site only: `command=""`, no command in Telegram (D-CORE-4);
   * a module may listen to the changes of its switch (`listen`): called after the change, whoever made it.
 
 Per-group and per-account switches (`/ck`, `/fc off|on`, `/asd …`) are not here.
@@ -37,7 +38,7 @@ class Switch:
     on: bool
     changed_at: datetime
     changed_by: str | None
-    command: str
+    command: str  # "": the site only
     site: bool = True  # False: the site shows it but may not change it
     module: str = "Ядро"  # the module of its cards in `logs`
 
@@ -50,7 +51,8 @@ def card(sw: Switch) -> logcard.Card:
     """The card of a change: the same for a command and for a change from outside."""
     c = logcard.card(sw.module, f"{sw.title} — {'включено' if sw.on else 'выключено'}",
                      logcard.SUCCESS if sw.on else logcard.NOTICE)
-    c.row("команда", logcard.Code(f"{sw.command} {'on' if sw.on else 'off'}"))
+    if sw.command:
+        c.row("команда", logcard.Code(f"{sw.command} {'on' if sw.on else 'off'}"))
     by = sw.changed_by
     if by is not None:
         c.row("кто", logcard.User(int(by)) if by.lstrip("-").isdigit() else logcard.Code(by))
@@ -93,8 +95,8 @@ class Switches:
     async def register(self, name: str, *, title: str, command: str | None = None, default: bool = False,
                        initial: bool | None = None, site: bool = True, module: str = "Ядро") -> Switch:
         """The switch of a module: the row as it is, or a new row with `initial` (the state of before the registry)
-        or else `default`. Title, command and `site` follow the code."""
-        command = command or f"/{name}"
+        or else `default`. Title, command and `site` follow the code. `command=""`: no command, the site only."""
+        command = f"/{name}" if command is None else command
         self._meta[name] = (title, command, site, module)
         start = default if initial is None else initial
         if self.pool is None:

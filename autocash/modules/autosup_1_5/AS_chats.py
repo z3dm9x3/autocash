@@ -39,7 +39,6 @@ RECENT = timedelta(days=30)  # a chat with a new message is computed from its me
 EPISODE = timedelta(hours=48)  # the messages looked through for the flag «duplicate»
 CHECK_PAGES, PAGE = 5, 100  # one comparison: at most this many pages of the history
 SLOW_S = 300.0  # the timeout of the queries over the whole base (the first run)
-HISTORY = {"unknown": "неизвестно", "whole": "целая", "partial": "удалена частично", "full": "удалена полностью"}
 
 # Who wrote a message of the account. NULL - not an answer: a command, away, a notice of another module.
 _WHO = """
@@ -477,17 +476,6 @@ class Chats:
             return None
         await self.sync()
         return await of(self.pool, tg_id, account_id)
-
-    async def summary(self) -> str:
-        """For /chats."""
-        rows = await self.pool.fetch("SELECT history, count(*) AS n FROM as15_chats GROUP BY 1")
-        by = {r["history"]: int(r["n"]) for r in rows}
-        if not by:
-            return "Чатов пока нет"
-        flags = await self.pool.fetchval("SELECT count(*) FROM ts_v_appeal_flags WHERE flag = $1 AND source = $2 "
-                                         "AND cleared_at IS NULL", DUPLICATE, SOURCE)
-        return (f"Чатов: {sum(by.values())}\nИстория: "
-                + ", ".join(f"{HISTORY[k]} — {by[k]}" for k in HISTORY if k in by) + f"\nФлаг «дубль»: {flags}")
 
 
 def talk(said: dict[int, list[datetime]], gap: timedelta) -> tuple[int | None, datetime | None, set[int]]:

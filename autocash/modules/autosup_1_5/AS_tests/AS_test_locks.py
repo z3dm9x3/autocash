@@ -35,7 +35,7 @@ async def _app(app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any])
     mod = Autosup15Module()
     app = await started(app_factory(cfg=cfg, modules=[RoleManagerModule({p: "user" for p in PLAYERS}),
                                                       PlayersModule(), OrdersModule(), mod]))
-    await app.switches.set("as15", True, None)  # /as15 on: off by default (D-AS-54)
+    await app.switches.set("as15", True, None)  # off by default (D-AS-54)
     return app, mod
 
 

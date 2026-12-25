@@ -65,6 +65,11 @@ async def test_default_set_and_a_change_from_outside(app_factory: AppFactory, fa
     assert in_logs(fake, "site:dmitry")
     assert await sw.refresh() == []  # read again: nothing new
 
+    # a new function: the site only, the card names no command (D-CORE-4)
+    quiet = await sw.register("quiet", title="Новая", command="")
+    assert (quiet.command, quiet.on, quiet.site) == ("", False, True) and "команда" not in str(registry.card(quiet))
+    assert "команда" in str(registry.card(again))
+
     # a switch the site may not change
     await sw.register("locked", title="Замок", default=True, site=False)
     async with app.db.pool.acquire() as con:

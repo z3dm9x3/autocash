@@ -47,7 +47,7 @@ async def as15_app(app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, A
     mod = Autosup15Module()
     app = await started(app_factory(cfg=cfg, modules=[RoleManagerModule({PLAYER: "user", DEV: "dev"}),
                                                       PlayersModule(), OrdersModule(), mod]))
-    await app.switches.set("as15", True, None)  # /as15 on: off by default (D-AS-54)
+    await app.switches.set("as15", True, None)  # off by default (D-AS-54)
     if kpi or focus:
         fake.post(KPI, DEV, f"/grole {str(KPI)[4:]} focus")
         await wait_for(lambda: app.store.current.group_role(KPI) == "focus", timeout=30, what="the role kpi")

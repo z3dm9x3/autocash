@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+from autocash.core import switches as registry
 from autocash.core.app import App
 from autocash.core.pool import hours
 from autocash.modules.autosup_1_5 import AS_chats
@@ -107,21 +108,20 @@ async def test_off_by_default_then_the_stored_dialogs_become_chats_once(make: An
     await app.idle()
     assert await app.db.pool.fetchval("SELECT count(*) FROM as15_chats") == 0
 
-    fake.post(SUPPORT, SUPPORT, "/chats on")  # no rights: silence
-    fake.post(ADMIN, ADMIN, "/chats on")
-    await wait_for(lambda: any("Чаты Autosup 1.5 включены" in t for _, c, t, _ in fake.sent if c == ADMIN), what="on")
+    fake.post(ADMIN, ADMIN, "/chats on")  # there is no such command: the switch is on the site (D-CORE-4)
+    await app.idle()
+    assert not app.switches.is_on("chats") and not [c for _, c, _, _ in fake.sent if c == ADMIN]
+    async with app.db.pool.acquire() as con:
+        assert await registry.write(con, "chats", True, "site:dmitry")
     await wait_for(lambda: app.db.pool.fetchval("SELECT 1 FROM as15_chat_cursor"), 30, "the stored dialogs")
     one, two = await chat(app), await chat(app, TWIN)
     assert one["chat_no"] == 1 and two["chat_no"] == 2  # by the time of the first message
     assert one["first_in_at"] == ago(50) and one["last_in_at"] > ago(1) and one["role"] == "user"
-    assert not [c for _, c, _, _ in fake.sent if c == SUPPORT]
     # ... and new dialogs join by themselves; the user has the list of his chats in players.
     await base.say(PLAYER, ago(0), acc=ACC2)
     await wait_for(lambda: AS15.chat_of(app.db.pool, PLAYER, ACC2), 30, "the chat on the other account")
     assert [r["account_id"] for r in await players.chats_of(app.db.pool, [PLAYER])] == [ACCOUNT, ACC2]
     assert await app.db.pool.fetchval("SELECT count(*) FROM errors") == 0
-    fake.post(ADMIN, ADMIN, "/chats")
-    await wait_for(lambda: any("Чатов: " in t for _, c, t, _ in fake.sent if c == ADMIN), what="the state")
 
 
 async def test_the_time_of_the_answer_and_who_gave_it(make: Any) -> None:

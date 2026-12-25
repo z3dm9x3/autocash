@@ -360,7 +360,7 @@ function drawSwitches(rows) {  // the server sends them sorted by title
     toggle.append(input, Object.assign(document.createElement("span"), {className: "slider"}));
     const act = document.createElement("td");
     act.append(toggle);
-    tr.append(cell(r.title), cell(`${r.command} on|off`, "mono"),
+    tr.append(cell(r.title), cell(r.command ? `${r.command} on|off` : "—", "mono"),
       cell(r.on ? "включено" : "выключено", r.on ? "on" : "off"), cell(r.since, "mono"), cell(switchedBy(r.by)), act);
     return tr;
   }));

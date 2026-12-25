@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from autocash.core import switches as registry
 from autocash.core.app import App, module_migrations
 from autocash.core.pool import hours
 from autocash.core.storage.pg import Database
@@ -99,22 +100,20 @@ async def test_the_directories_and_the_tables_are_those_of_1_0(pg_dsn: str) -> N
         await db.close()
 
 
-async def test_off_by_default_then_as15_on_answers_and_1_0_has_no_appeal(
+async def test_off_by_default_then_turned_on_on_the_site_answers_and_1_0_has_no_appeal(
         app_factory: AppFactory, fake: FakeTelegram, cfg: dict[str, Any]) -> None:
     app = await both(app_factory, fake, cfg)
     fake.post(PLAYER, PLAYER, "Здравствуйте")
     await app.idle()
     assert to(fake) == [] and await app.db.pool.fetchval("SELECT count(*) FROM ts_appeals") == 0
 
-    fake.post(SUPPORT, SUPPORT, "/as15 on")  # no rights: nothing in the chat, the switch stays off
+    fake.post(ADMIN, ADMIN, "/as15 on")  # there is no such command: the switch is on the site (D-CORE-4)
     await app.idle()
-    assert to(fake, SUPPORT) == [] and not app.switches.is_on("as15")
-
-    fake.post(ADMIN, ADMIN, "/as15")
-    await wait_for(lambda: count(fake, "Autosup 1.5 выключен", ADMIN) == 1, what="the state")
-    fake.post(ADMIN, ADMIN, "/as15 on")
-    await wait_for(lambda: count(fake, "Autosup 1.5 включён", ADMIN) == 1, what="turned on")
-    assert app.switches.is_on("as15") and not app.switches.get("as15").site  # type: ignore[union-attr]
+    assert to(fake, ADMIN) == [] and not app.switches.is_on("as15")
+    async with app.db.pool.acquire() as con:
+        assert await registry.write(con, "as15", True, "site:dmitry")
+    await app.switches.refresh()
+    assert app.switches.is_on("as15") and app.switches.get("as15").command == ""  # type: ignore[union-attr]
     fake.post(PLAYER, PLAYER, "Здравствуйте")
     await wait_for(lambda: count(fake, TOPIC) == 1, timeout=30, what="the answer of 1.5")
     assert (await number(app, "as15_v_appeals"), await number(app, "as1_v_appeals")) == (1, 0)
@@ -130,8 +129,6 @@ async def test_both_on_for_one_account_only_1_0_answers_once(
     await app.switches.set("as15", True, None)
     fake.post(PLAYER, PLAYER, "Здравствуйте")
     await wait_for(lambda: count(fake, TOPIC) == 1, timeout=30, what="the answer of 1.0")
-    fake.post(ADMIN, ADMIN, "/as15")
-    await wait_for(lambda: count(fake, "ведёт Autosup 1.0", ADMIN) == 1, what="the state names who leads")
     fake.post(PLAYER, ACCOUNT, "/asd15")  # not beside a working 1.0
     await wait_for(lambda: count(fake, "отвечает Autosup 1.0") == 1, what="the refusal of the debug")
     await app.idle()
@@ -151,7 +148,7 @@ async def test_asd15_leads_alone_and_keeps_silent_under_asd(
     cfg.setdefault("pool", {})["accounts_dir"] = str(tmp_path / "closed")
     cfg["modules"]["away"] = {"config": {"away_text": AWAY, "templates_file": str(tmp_path / "away.json")}}
     app = await both(app_factory, fake, cfg, AwayModule())
-    fake.post(PLAYER, ACCOUNT, "/asd15")  # /as15 is off: the debug works anyway
+    fake.post(PLAYER, ACCOUNT, "/asd15")  # 1.5 is off: the debug works anyway
     await wait_for(lambda: count(fake, "Отладка AS 1.5 включена") == 1, timeout=30, what="debug on")
     fake.post(PLAYER, PLAYER, "Здравствуйте")
     await wait_for(lambda: count(fake, TOPIC) == 1, timeout=30, what="the answer of the debug")
