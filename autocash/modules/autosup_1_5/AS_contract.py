@@ -2,7 +2,10 @@
 same functions as in the contract of Autosup 1.0 over the data of 1.5, without the test drive (it is in 1.0). Nobody
 uses it yet: the bot, botsup and the templates of orders stay on 1.0 (D-AS-54).
 
-Read: the views as15_v_appeals, as15_v_messages, as15_v_categories, as15_v_case_types, as15_v_stages, as15_v_debug.
+The chats «user + account» (D-AS-55): `chat_of`, `find_chats`; the processing tells them `set_pinned`, `add_redirect`.
+
+Read: the views as15_v_appeals, as15_v_messages, as15_v_categories, as15_v_case_types, as15_v_stages, as15_v_debug,
+as15_v_chats, as15_v_chat_appeals, as15_v_chat_messages.
 """
 
 from typing import Any
@@ -26,6 +29,9 @@ from autocash.modules.autosup_1_5.AS_api import (
     set_stack,
     take_bot,
 )
+from autocash.modules.autosup_1_5.AS_chats import add_redirect, set_pinned
+from autocash.modules.autosup_1_5.AS_chats import find as find_chats
+from autocash.modules.autosup_1_5.AS_chats import of as chat_of
 from autocash.modules.autosup_1_5.AS_debug import MARK as DEBUG_MARK
 from autocash.modules.autosup_1_5.AS_debug import State as DebugState
 from autocash.modules.autosup_1_5.AS_engine import fields_of
@@ -75,6 +81,7 @@ async def cancel_template(pool: Any, dedup_key: str) -> bool:
     return row is None or (row["finished_at"] is not None and row["status"] != "delivered")
 
 
-__all__ = ["CHANNELS", "DEBUG_MARK", "AppealOpen", "Channel", "DebugState", "active_bot", "bind", "bound",
-           "cancel_template", "channel", "close_bot", "debug_as", "debug_off", "debug_on", "fields_of",
-           "open_bot", "pick", "push_stack", "send_template", "set_stack", "take_bot", "template_state"]
+__all__ = ["CHANNELS", "DEBUG_MARK", "AppealOpen", "Channel", "DebugState", "active_bot", "add_redirect", "bind",
+           "bound", "cancel_template", "channel", "chat_of", "close_bot", "debug_as", "debug_off", "debug_on",
+           "fields_of", "find_chats", "open_bot", "pick", "push_stack", "send_template", "set_pinned",
+           "set_stack", "take_bot", "template_state"]

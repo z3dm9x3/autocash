@@ -86,7 +86,12 @@ async def test_the_directories_and_the_tables_are_those_of_1_0(pg_dsn: str) -> N
 
         old_tables, new_tables = await tables("as1_"), await tables("as15_")
         assert {c[0] for c in new_tables.pop("v_debug")} == {c[0] for c in new_tables["debug"]}
-        assert new_tables == {n: c for n, c in old_tables.items() if n not in NOT_COPIED | {"v_drive"}}
+        # The part «Chat» is of 1.5 only (D-AS-55).
+        chats = {n for n in new_tables if n.startswith(("chat", "v_chat"))}
+        assert chats == {"chats", "chat_deletions", "chat_redirects", "chat_cursor", "v_chats", "v_chat_appeals",
+                         "v_chat_messages"}
+        kept = {n: c for n, c in new_tables.items() if n not in chats}
+        assert kept == {n: c for n, c in old_tables.items() if n not in NOT_COPIED | {"v_drive"}}
         # The next trigger added gets a free number.
         assert await db.pool.fetchval("SELECT nextval(pg_get_serial_sequence('as15_triggers', 'id')) > "
                                       "(SELECT max(id) FROM as15_triggers)")

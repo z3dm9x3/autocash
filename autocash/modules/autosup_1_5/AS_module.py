@@ -31,7 +31,7 @@ from autocash.core.pool import hours as AS_accounts
 from autocash.core.trace.codes import Reason, Status
 from autocash.modules.api import Context, Event, Module, Services
 from autocash.modules.autosup_1_0 import AS_contract as AS10
-from autocash.modules.autosup_1_5 import AS_api, AS_debug, AS_directory, AS_locks, AS_receipt
+from autocash.modules.autosup_1_5 import AS_api, AS_chats, AS_debug, AS_directory, AS_locks, AS_receipt
 from autocash.modules.autosup_1_5.AS_engine import Engine, fields_of
 from autocash.modules.role_manager.RM_contract import SERVICE_USERS
 
@@ -41,6 +41,7 @@ NAME = "autosup_1_5"
 COMMAND = SWITCH = "as15"  # /as15 on | off: the switch of the whole module, off by default
 COMMAND_ROLES = frozenset({"admin", "dev"})  # as /drive
 HELP = "/as15 on — включить\n/as15 off — выключить\n/as15 — состояние"
+CHATS_HELP = "/chats on — включить\n/chats off — выключить\n/chats — состояние"
 PLAYER_ROLES = ("guest", "user", "user_vip")  # the only roles Autosup answers (customer, 2026-12-01)
 BOT_ROLES = ("bot", "kassa_bot")  # sender roles of bots (Telegram's flag; defaults.senders)
 WATCH_EVERY_S = 5.0  # the watching of DOP<30 and of hanging appeals
@@ -81,6 +82,9 @@ class AS15Config(BaseModel):
     # The accounts of the test drive of Autosup 1.0 (D-AS-34); the first is the test player: its side of these dialogs
     # is never led by Autosup.
     drive_accounts: list[int] = []
+    # The part «Chat» (AS_chats, D-AS-55), switched by /chats.
+    duplicate_hours: float = 3.0  # the flag «duplicate»: the player writes into several of his chats within this term
+    history_gap_min: int = 60  # messages older than this before the last one are a history to compare with
 
 
 class Autosup15Module(Module):
@@ -95,16 +99,18 @@ class Autosup15Module(Module):
     timeout_s: ClassVar[float] = 15.0  # handle(): a dialog waits for its own lock only (TZ-06)
     # A message to the player that the Outbox could not send at all (TZ-09): the appeal goes to the operator.
     protocols: ClassVar[list[str]] = [FAILED_PROTOCOL]
-    # /asd15 - the debug mode, in private dialogs (D-AS-30); /as15 on|off - the switch of the module (D-AS-54).
-    commands: ClassVar[list[str]] = [*AS_debug.COMMANDS, COMMAND]
-    subscriptions: ClassVar[list[str]] = [f"command.{COMMAND}"]
-    commands_any_chat: ClassVar[list[str]] = [COMMAND]
-    commands_logs_chat: ClassVar[list[str]] = [COMMAND]
+    # /asd15 - the debug mode, in private dialogs (D-AS-30); /as15 on|off - the switch of the module (D-AS-54);
+    # /chats on|off - the part «Chat», for all accounts whatever /as15 says (D-AS-55).
+    commands: ClassVar[list[str]] = [*AS_debug.COMMANDS, COMMAND, AS_chats.SWITCH]
+    subscriptions: ClassVar[list[str]] = [f"command.{COMMAND}", f"command.{AS_chats.SWITCH}"]
+    commands_any_chat: ClassVar[list[str]] = [COMMAND, AS_chats.SWITCH]
+    commands_logs_chat: ClassVar[list[str]] = [COMMAND, AS_chats.SWITCH]
 
     def __init__(self) -> None:
         self.directory = AS_directory.Directory()
         self.engine = Engine(self)
         self.debug = AS_debug.Debug(self)
+        self.chats = AS_chats.Chats(self)
         # A lock per dialog (tg_id, account) instead of one of the module (TZ-06, D-AS-45); the PDF of a receipt is
         # read outside of them.
         self.locks = AS_locks.DialogLocks()
@@ -138,13 +144,19 @@ class Autosup15Module(Module):
 
     async def start(self) -> None:
         await self.svc.switches.register(SWITCH, title="Autosup 1.5", default=False, site=False, module="AS1.5")
+        await self.svc.switches.register(AS_chats.SWITCH, title="Чаты Autosup 1.5", default=False, site=False,
+                                         module="AS1.5")
         await self.reload()
         await self.debug.load()
+        self.chats.start()
         AS_api.bind(self)
         if self.cfg().catchup_since is not None and self.cfg().accounts:
             since = self.cfg().catchup_since
             assert since is not None
             self._catchup_task = asyncio.create_task(self.catchup(since))
+
+    async def stop(self) -> None:
+        await self.chats.stop()
 
     async def catchup(self, since: datetime) -> None:
         """Take the unanswered messages of players since `since` (D-AS-37): per dialog, the messages after the last
@@ -223,15 +235,23 @@ class Autosup15Module(Module):
         await self.svc.outbox(draft, NAME)
 
     def opens_at(self, account_id: int, at: datetime) -> datetime | None:
-        """None - the account works at `at` (account.yaml, as Autosup 0.5 and away read it); else the start of its
-        next working hours. A broken file - the default hours."""
+        """None - the account works at `at`; else the start of its next working hours."""
+        schedule = self.schedule(account_id)
+        return None if schedule.is_open(at) else schedule.next_open(at)
+
+    @property
+    def service_users(self) -> frozenset[int]:
+        return frozenset(SERVICE_USERS)
+
+    def schedule(self, account_id: int) -> AS_accounts.Schedule:
+        """The working hours (account.yaml, as Autosup 0.5 and away read it). A broken file - the default hours."""
         try:
             schedule, _ = AS_accounts.load(AS_accounts.accounts_dir(self.svc.runtime(), self.cfg().accounts_dir),
                                            account_id)
         except AS_accounts.ScheduleError:
             log.warning("AS1.5: account.yaml of %s is broken, the default hours", account_id)
             schedule = AS_accounts.DEFAULT
-        return None if schedule.is_open(at) else schedule.next_open(at)
+        return schedule
 
     def person(self, tg_id: int, sender_role: str | None) -> bool:
         """A player: the role guest or user - not staff, not a bot, not a service account (D-AS-12)."""
@@ -327,28 +347,35 @@ class Autosup15Module(Module):
 
     # ---- the switch -----------------------------------------------------------------------------------------------
     async def _switch_command(self, event: Event, ctx: Context) -> None:
-        """/as15 on | off, /as15 - the state (the rights and the places of /drive)."""
+        """/as15 on | off, /as15 - the state (the rights and the places of /drive); /chats - the same."""
         rec = event.record
+        chats = event.msg_type == f"command.{AS_chats.SWITCH}"
+        name, title, one = ((AS_chats.SWITCH, "Чаты Autosup 1.5", "ы") if chats else (SWITCH, "Autosup 1.5", ""))
         if rec.origin == "system" or rec.source != "live":
             return
         rt = self.svc.runtime()
         if rt.directory.user_role(rec.sender_id) not in COMMAND_ROLES:
-            deny(self.svc.notify, rt, rec.sender_id, rec.chat_id, COMMAND)  # the chat gets nothing (D-RM-8)
+            deny(self.svc.notify, rt, rec.sender_id, rec.chat_id, name)  # the chat gets nothing (D-RM-8)
             ctx.finish(Status.CANCELLED, Reason.ACCESS_DENIED)
             return
         args = (rec.text or "").split()[1:]
         word = args[0].lower() if len(args) == 1 else ""
         if word in ("on", "off"):
-            changed = await self.svc.switches.set(SWITCH, word == "on", rec.sender_id or 0)
-            text = f"Autosup 1.5 {'' if changed else 'уже '}{'включён' if word == 'on' else 'выключен'}"
-            if word == "on":
+            changed = await self.svc.switches.set(name, word == "on", rec.sender_id or 0)
+            text = f"{title} {'' if changed else 'уже '}{self._state(word == 'on', one)}"
+            if word == "on" and not chats:
                 text += f"\n{self._where()}"
         elif args:
-            text = HELP
+            text = CHATS_HELP if chats else HELP
         else:
-            state = "включён" if self.svc.switches.is_on(SWITCH) else "выключен"
-            text = f"Autosup 1.5 {state}\n{self._where()}\n{HELP}"
-        ctx.reply(text, rule=f"command.{COMMAND}", kind="command_reply")
+            state = self._state(self.svc.switches.is_on(name), one)
+            text = (f"{title} {state}\n{await self.chats.summary()}\n{CHATS_HELP}" if chats else
+                    f"{title} {state}\n{self._where()}\n{HELP}")
+        ctx.reply(text, rule=f"command.{name}", kind="command_reply")
+
+    @staticmethod
+    def _state(on: bool, many: str) -> str:
+        return ("включены" if on else "выключены") if many else ("включён" if on else "выключен")
 
     def _where(self) -> str:
         accounts = self.cfg().accounts
@@ -359,7 +386,7 @@ class Autosup15Module(Module):
     # ---- intake -------------------------------------------------------------------------------------------------
     async def handle(self, event: Event, ctx: Context) -> None:
         rec = event.record
-        if event.msg_type == f"command.{COMMAND}":
+        if event.msg_type in self.subscriptions:
             await self._switch_command(event, ctx)
             return
         if rec.chat_id <= 0 or rec.event != "new" or rec.source == "backfill":
