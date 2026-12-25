@@ -2,13 +2,16 @@
 
   * aiohttp, listens on 127.0.0.1 only; published by `tailscale funnel --bg 8080` (customer, 2026-12-15);
   * PostgreSQL of Autocash read only (`default_transaction_read_only`), through the contract of orders (D-ARCH-4);
-  * the login: auth.py (5 wrong attempts from one address -> a ban of 3 minutes);
+  * the login: auth.py (5 wrong attempts from one address -> a ban of 3 minutes) or, while /web tg is on, a code from
+    Telegram (logins.py, D-WEB-11); who may see what - `door` here and WEB_access.py;
   * the tab Accounts (accounts.py): the accounts of the pool and their parameters (files under the data folder,
     not the database; D-AW-3, D-POOL-SW-1, D-RM-33, customer 2026-12-21); the request of a restart of Autocash
     (`rac.request`, taken by the module web_site like /rac, D-WEB-3);
   * the tab Support (support.py): the report of /endwork now;
-  * the tab «Переключатели»: the switches of the registry of the core (D-WEB-4, D-CORE-1) - the only thing the
-    site writes to the database.
+  * the tab «Переключатели»: the switches of the registry of the core (D-WEB-4, D-CORE-1);
+  * the tabs of Dmitry (l0.py, D-WEB-5): his program in a frame, its data in a file of the data folder;
+  * the tab Content (content.py, D-WEB-6): a mailing made by the contract of CBC. The switches and the mailings are
+    the only things the site writes to the database.
 
 Run: the command /web on of Autocash (module web_site); by hand, from the project root:
     python -m autocash.web.kassa_site.server [port]      (default 8080)
@@ -21,6 +24,8 @@ import asyncio
 import json
 import logging
 import os
+import re
+import secrets
 import sys
 from datetime import date, datetime
 from pathlib import Path
@@ -30,30 +35,50 @@ import asyncpg
 from aiohttp import web
 
 from autocash.modules.autosup_1_0.AW import AW_templates
+from autocash.modules.combinator.CBC import CBC_archive, CBC_contract
+from autocash.modules.web_site import WEB_access as access
 from autocash.web.kassa_site.accounts import AccountsData, ChangeError
 from autocash.web.kassa_site.auth import ROOT, SESSION_SECONDS, SESSIONS_FILE, Guard, load_guard
+from autocash.web.kassa_site.commands import CommandData, CommandError
+from autocash.web.kassa_site.content import MAX_UPLOAD, WHO, ContentData, ContentError
 from autocash.web.kassa_site.data import MSK, BoardData
+from autocash.web.kassa_site.l0 import MAX_SAVE, L0Data, SaveError
+from autocash.web.kassa_site.logins import LoginData, LoginError
 from autocash.web.kassa_site.support import SupportData
 
 log = logging.getLogger("kassa_site")
 STATIC = Path(__file__).resolve().parent / "static"
 COOKIE = "ks_session"
+TRY = "ks_try"  # the browser that asked for a code
 FAIL_DELAY_S = 0.5  # a wrong password is answered this much slower
 MAX_BODY = 32768  # an away template is up to 4000 characters (UTF-8, JSON)
 MAX_DAYS = 400  # the longest period of one request
 GUARD: web.AppKey[Guard] = web.AppKey("guard", Guard)
 DATA: web.AppKey[Any] = web.AppKey("data", object)
 ACCOUNTS: web.AppKey[Any] = web.AppKey("accounts", object)
+COMMANDS: web.AppKey[Any] = web.AppKey("commands", object)
+LOGINS: web.AppKey[Any] = web.AppKey("logins", object)
 SUPPORT: web.AppKey[Any] = web.AppKey("support", object)
+L0: web.AppKey[Any] = web.AppKey("l0", object)
+CONTENT: web.AppKey[Any] = web.AppKey("content", object)
 
 SECURITY_HEADERS = {
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; "
-                               "connect-src 'self'; "
+                               "connect-src 'self'; frame-src 'self'; img-src 'self' blob: data:; "
                                "form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
     "Cache-Control": "no-store",
 }
+
+# The frame of the tabs of Dmitry: styles in the markup, the short links of Afterburner (clck.ru), shown only by the
+# site itself. Scripts - files of the site only, as everywhere.
+L0_CSP = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; "
+          "img-src 'self' blob: data:; connect-src 'self' https://clck.ru; form-action 'self'; base-uri 'none'; "
+          "frame-ancestors 'self'")
+L0_FILES = {"l0.css": "text/css", "l0-site.css": "text/css", "l0.js": "text/javascript",
+            "l0-site.js": "text/javascript", "xlsx.full.min.js": "text/javascript"}
+FONTS = {f"m-{s}-{w}.woff2" for s in ("latin", "cyrillic") for w in (400, 600, 700)}
 
 
 def page(name: str) -> str:
@@ -70,7 +95,83 @@ def who(request: web.Request) -> str:
 
 
 def signed_in(request: web.Request) -> bool:
-    return request.app[GUARD].valid(request.cookies.get(COOKIE))
+    return request.get("who") is not None
+
+
+def person(request: web.Request) -> access.Person:
+    found = request["who"]
+    assert isinstance(found, access.Person)
+    return found
+
+
+# What a path needs (D-WEB-11): the sections, one of them is enough; () - any login; None - admin or dev. The first
+# match counts; a path that is in neither list is closed for everybody but admin and dev.
+L0_SECTIONS = ("tickets", "templates", "kassas", "database", "afterburner")
+PUBLIC = ("/style.css", "/fraktur.woff2", "/fonts/", "/night.webp", "/night-clear.webp", "/login", "/login.js",
+          "/api/login/",
+          "/logout", "/autocash/web")
+NEEDS: tuple[tuple[str, tuple[str, ...] | None], ...] = (
+    ("/api/board", ("rucash",)), ("/api/content", ("content",)), ("/content.js", ("content",)),
+    ("/editor.js", ("content",)), ("/l0/", L0_SECTIONS), ("/api/l0", L0_SECTIONS),
+    ("/api/accounts", ("accounts",)), ("/api/account", ("accounts",)), ("/accounts.js", ("accounts",)),
+    ("/api/support", ("support",)), ("/api/switches", ("switches",)), ("/api/switch", ("switches",)),
+    ("/api/changelog", ("changelog",)), ("/changelog.js", ("changelog",)),
+    ("/api/command", ("commands",)), ("/command.js", ("commands",)),
+    ("/app.js", ()), ("/odometer.js", ()), ("/api/sync", ()))
+
+
+def may(who: access.Person, path: str) -> bool:
+    needs = next((n for prefix, n in NEEDS if path.startswith(prefix)), None)
+    return who.boss if needs is None else not needs or bool(who.open & set(needs))
+
+
+@web.middleware
+async def door(request: web.Request, handler: Any) -> web.StreamResponse:
+    """Who is it and may he: by the password (auth.py) or, while `/web tg` is on, by Telegram (logins.py)."""
+    logins, token = request.app[LOGINS], request.cookies.get(COOKIE)
+    path = request.path
+    public = path == "/" or any(path.startswith(p) for p in PUBLIC)
+    try:
+        if logins is not None and logins.on():
+            request.app[GUARD].forget()  # the sessions by the password do not come back (D-WEB-11)
+            who_is = await logins.person(token)
+        else:
+            guard = request.app[GUARD]
+            who_is = access.Person(None, guard.login, "dev", access.ALL) if guard.valid(token) else None
+    except (asyncpg.PostgresError, OSError, access.AccessError) as exc:
+        log.warning("login: %s", type(exc).__name__)
+        if public and path != "/" and not path.startswith("/autocash/web"):
+            who_is = None
+        elif public:
+            return web.Response(status=503, text="База недоступна, обновите страницу позже")
+        else:
+            return web.json_response({"error": "База недоступна, повторите позже"}, status=503)
+    request["who"] = who_is
+    if who_is is not None and who_is.tg_id is not None:
+        WHO.set(who_is.tg_id)
+    if not public:
+        if who_is is None:
+            return (web.json_response({"error": "login"}, status=401) if path.startswith("/api/")
+                    else web.Response(status=401))
+        if not may(who_is, path):
+            return web.json_response({"error": "Нет доступа к разделу"}, status=403)
+    response: web.StreamResponse = await handler(request)
+    return response
+
+
+def board_page(who_is: access.Person) -> str:
+    """The page without the menu and the scripts of the closed sections."""
+    text = page("board.html")
+    for section in access.ALL - who_is.open:
+        text = re.sub(rf'[ \t]*<button[^>]*data-page="{section}"[^>]*>[^<]*</button>\n', "", text)
+    text = re.sub(r'<script src="([^"]+)"></script>\n', lambda m: m[0] if may(who_is, m[1]) else "", text)
+    if "commands" not in who_is.open:
+        text = re.sub(r'[ \t]*<input[^>]*id="search"[^>]*>\n', '  <span class="search"></span>\n', text)
+    if "content" not in who_is.open:  # the settings are those of Content
+        text = re.sub(r'[ \t]*<button[^>]*id="settings"[^>]*>[^<]*</button>\n', "", text)
+    names = " ".join(s for s in access.SECTIONS if s in who_is.open)
+    return text.replace('<body class="shell">',
+                        f'<body class="shell" data-open="{names}" data-boss="{int(who_is.boss)}">', 1)
 
 
 def cookie(response: web.StreamResponse, request: web.Request, token: str, max_age: int) -> None:
@@ -93,8 +194,90 @@ async def headers(request: web.Request, handler: Any) -> web.StreamResponse:
 
 async def index(request: web.Request) -> web.Response:
     if signed_in(request):
-        return web.Response(text=page("board.html"), content_type="text/html")
+        return web.Response(text=board_page(person(request)), content_type="text/html")
+    if by_telegram(request):
+        return web.Response(text=page("login_tg.html"), content_type="text/html")
     return login_page(200)
+
+
+def by_telegram(request: web.Request) -> bool:
+    logins = request.app[LOGINS]
+    return logins is not None and bool(logins.on())
+
+
+def login_call(work: Any) -> Any:
+    """A step of the login by Telegram: JSON only, the cookie `ks_try` ties the code to the browser that asked."""
+    async def handler(request: web.Request) -> web.StreamResponse:
+        if not by_telegram(request):
+            return web.json_response({"error": "Обновите страницу"}, status=409)
+        body: Any = {}
+        if request.method == "POST":
+            if request.content_type != "application/json":
+                return web.json_response({"error": "JSON"}, status=415)
+            try:
+                body = await request.json()
+            except ValueError:
+                body = None
+            if not isinstance(body, dict):
+                return web.json_response({"error": "JSON"}, status=400)
+        browser = request.cookies.get(TRY) or ""
+        fresh = not re.fullmatch(r"[\w-]{40,64}", browser)
+        if fresh:
+            browser = secrets.token_urlsafe(32)
+        try:
+            answer = await work(request.app[LOGINS], body, browser, who(request))
+        except LoginError as exc:
+            await asyncio.sleep(FAIL_DELAY_S)
+            return web.json_response({"error": str(exc)}, status=exc.status)
+        except (asyncpg.PostgresError, OSError) as exc:
+            log.warning("login: %s", type(exc).__name__)
+            return web.json_response({"error": "База недоступна, повторите позже"}, status=503)
+        token = answer.pop("token", None)
+        response = web.json_response({"state": "in"} if token else answer)
+        if token:
+            cookie(response, request, token, SESSION_SECONDS)
+        if fresh:
+            secure = request.headers.get("X-Forwarded-Proto", "").lower() == "https"
+            response.set_cookie(TRY, browser, max_age=3600, path="/api/login", httponly=True, samesite="Strict",
+                                secure=secure)
+        return response
+
+    return handler
+
+
+async def login_start(logins: Any, body: Any, browser: str, ip: str) -> Any:
+    return await logins.start(body.get("login"), browser, ip)
+
+
+async def login_state(logins: Any, body: Any, browser: str, ip: str) -> Any:
+    return await logins.state(browser)
+
+
+async def login_code(logins: Any, body: Any, browser: str, ip: str) -> Any:
+    return {"token": await logins.code(body.get("code"), browser, ip)}
+
+
+async def access_table(request: web.Request) -> web.Response:
+    """Accounts -> «Доступы»: only admin and dev (`door`)."""
+    logins = request.app[LOGINS]
+    try:
+        if request.method == "GET":
+            return web.json_response(await logins.table())
+        if request.content_type != "application/json":
+            return web.json_response({"error": "JSON"}, status=415)
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise access.AccessError("JSON")
+        return web.json_response(await logins.allow(body, person(request), who(request)))
+    except access.AccessError as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+    except ValueError:
+        return web.json_response({"error": "JSON"}, status=400)
+    except asyncpg.UndefinedTableError:
+        return web.json_response({"error": "Заработает после перезапуска Autocash"}, status=503)
+    except (asyncpg.PostgresError, OSError) as exc:
+        log.warning("access: %s", type(exc).__name__)
+        return web.json_response({"error": "Не записалось, повторите"}, status=503)
 
 
 async def style(request: web.Request) -> web.Response:
@@ -107,6 +290,210 @@ async def font(request: web.Request) -> web.Response:
                         headers={"Cache-Control": "public, max-age=86400"})
 
 
+async def montserrat(request: web.Request) -> web.Response:
+    """The font of the design (Montserrat, OFL: static/fonts/montserrat-OFL.txt); public like the CSS."""
+    name = request.match_info["name"]
+    if name not in FONTS:
+        raise web.HTTPNotFound()
+    return web.Response(body=(STATIC / "fonts" / name).read_bytes(), content_type="font/woff2",
+                        headers={"Cache-Control": "public, max-age=604800"})
+
+
+async def night(request: web.Request) -> web.Response:
+    """The sky behind the empty field of the picture (Content): the stars of Van Gogh's «The Starry Night» (public
+    domain), blurred, as a mask the theme gives its colour to; `night-clear` - the painting as it is (the button 🖼️)."""
+    return web.Response(body=(STATIC / request.path[1:]).read_bytes(), content_type="image/webp",
+                        headers={"Cache-Control": "public, max-age=604800"})
+
+
+def packed(text: str, content_type: str, headers: dict[str, str] | None = None) -> web.Response:
+    response = web.Response(text=text, content_type=content_type, headers=headers)
+    response.enable_compression()
+    return response
+
+
+async def l0_page(request: web.Request) -> web.Response:
+    if not signed_in(request):
+        return web.Response(status=401)
+    return packed(await asyncio.to_thread(request.app[L0].page), "text/html", {"Content-Security-Policy": L0_CSP})
+
+
+async def l0_file(request: web.Request) -> web.Response:
+    """The files of the tabs of Dmitry; `data.js` - his base, cards and templates. All behind the login."""
+    if not signed_in(request):
+        return web.Response(status=401)
+    name = request.match_info["name"]
+    if name == "data.js":
+        try:
+            return packed(await asyncio.to_thread(request.app[L0].script, person(request).open), "text/javascript")
+        except (OSError, ValueError) as exc:
+            log.warning("l0: the saved data are not read: %s", type(exc).__name__)
+            return web.Response(status=500)
+    if name not in L0_FILES:
+        raise web.HTTPNotFound()
+    text = await asyncio.to_thread(page, f"l0/{name}")
+    keep = {"Cache-Control": "private, max-age=604800"} if name.startswith("xlsx") else None
+    return packed(text, L0_FILES[name], keep)
+
+
+async def l0_save(request: web.Request) -> web.Response:
+    if not signed_in(request):
+        return web.json_response({"error": "login"}, status=401)
+    if request.content_type != "application/json":
+        return web.json_response({"error": "JSON"}, status=415)
+    raw = bytearray()
+    async for chunk in request.content.iter_chunked(65536):  # its own limit: the base is bigger than MAX_BODY
+        raw += chunk
+        if len(raw) > MAX_SAVE:
+            return web.json_response({"error": "Больше 16 МБ: уберите крупные файлы из карточек"}, status=413)
+    try:
+        await asyncio.to_thread(lambda: request.app[L0].save(json.loads(raw), person(request).open))
+    except SaveError as exc:
+        return web.json_response({"error": str(exc)[:300]}, status=400)
+    except ValueError:
+        return web.json_response({"error": "JSON"}, status=400)
+    except OSError as exc:
+        log.warning("l0: %s", type(exc).__name__)
+        return web.json_response({"error": "Не записалось, повторите"}, status=503)
+    return web.json_response({"ok": True})
+
+
+def content_call(work: Any, post: bool = True) -> Any:
+    """A request of the tab Content: the login, JSON only for a change, the errors as text."""
+    async def handler(request: web.Request) -> web.Response:
+        if not signed_in(request):
+            return web.json_response({"error": "login"}, status=401)
+        body: Any = None
+        if post:
+            if request.content_type != "application/json":
+                return web.json_response({"error": "JSON"}, status=415)
+            try:
+                body = await request.json()
+            except ValueError:
+                body = None
+            if not isinstance(body, dict):
+                return web.json_response({"error": "JSON"}, status=400)
+        try:
+            return web.json_response(await work(request, request.app[CONTENT], body))
+        except ContentError as exc:
+            return web.json_response({"error": str(exc)[:300]}, status=400)
+        except (asyncpg.PostgresError, OSError) as exc:
+            log.warning("content: %s", type(exc).__name__)
+            return web.json_response({"error": "База недоступна, повторите позже"}, status=503)
+
+    return handler
+
+
+async def content_view(request: web.Request, data: Any, body: Any) -> Any:
+    return await data.view()
+
+
+async def content_text(request: web.Request, data: Any, body: Any) -> Any:
+    found = await data.text(int(request.match_info["id"]))
+    if found is None:
+        raise ContentError("Этого текста в CBC уже нет")
+    return found
+
+
+async def content_texts(request: web.Request, data: Any, body: Any) -> Any:
+    return await data.texts()
+
+
+async def content_emoji(request: web.Request, data: Any, body: Any) -> Any:
+    return await data.emoji()
+
+
+async def content_emoji_state(request: web.Request, data: Any, body: Any) -> Any:
+    return await data.emoji_state(request.query.get("since"))
+
+
+def archive_pic(name: str) -> Path:
+    return CBC_archive.pic_file(int(name))
+
+
+def bank_file(find: Any, keep: bool = True) -> Any:
+    """A file of CBC Bank, behind the login; `keep`: its name never gets another content, so the browser keeps it."""
+    async def handler(request: web.Request) -> web.StreamResponse:
+        if not signed_in(request):
+            return web.Response(status=401)
+        path = find(request.match_info["name"])
+        if not await asyncio.to_thread(path.is_file):
+            raise web.HTTPNotFound()
+        kind = "image/webp" if path.suffix == ".webp" else "image/jpeg"
+        return web.FileResponse(path, headers={
+            "Content-Type": kind, "Cache-Control": "private, max-age=604800" if keep else "private, no-cache"})
+
+    return handler
+
+
+async def content_add_pic(request: web.Request) -> web.Response:
+    """A picture of the page for the bank: the body is the JPG itself, `title` - its name (URL-encoded)."""
+    if not signed_in(request):
+        return web.json_response({"error": "login"}, status=401)
+    if request.content_type != "image/jpeg":  # a page of another site cannot send this without asking us
+        return web.json_response({"error": "JPG"}, status=415)
+    data = bytearray()
+    async for chunk in request.content.iter_chunked(65536):  # its own limit: a picture is bigger than MAX_BODY
+        data += chunk
+        if len(data) > MAX_UPLOAD:
+            return web.json_response({"error": "Картинка слишком большая"}, status=413)
+    try:
+        made = await request.app[CONTENT].add_pic(bytes(data), request.query.get("title"))
+    except ContentError as exc:
+        return web.json_response({"error": str(exc)[:300]}, status=400)
+    except (asyncpg.PostgresError, OSError) as exc:
+        log.warning("content: %s", type(exc).__name__)
+        return web.json_response({"error": "Не записалось, повторите"}, status=503)
+    log.info("content: picture %s added from the site", made["id"])
+    return web.json_response(made)
+
+
+async def content_pic_state(request: web.Request, data: Any, body: Any) -> Any:
+    return await data.pic_state(request.match_info["name"])
+
+
+async def content_send(request: web.Request, data: Any, body: Any) -> Any:
+    made = await data.send(body)
+    log.info("content: mailings %s from the site", [r["id"] for r in made["runs"]])
+    return made
+
+
+async def content_now(request: web.Request, data: Any, body: Any) -> Any:
+    made = await data.send_now(body.get("token"))
+    log.info("content: mailing %s goes now from the site", made["now"]["id"])
+    return made
+
+
+async def content_by_link(request: web.Request, data: Any, body: Any) -> Any:
+    return await data.text_by_link(body.get("link"))
+
+
+async def content_mailings(request: web.Request, data: Any, body: Any) -> Any:
+    return await data.mailings()
+
+
+async def content_edit(request: web.Request, data: Any, body: Any) -> Any:
+    made = await data.edit(body)
+    log.info("content: mailing %s edited from the site: %s", body.get("id"), [r["id"] for r in made["runs"]])
+    return made
+
+
+async def content_cancel(request: web.Request, data: Any, body: Any) -> Any:
+    return await data.cancel(body.get("ids"))
+
+
+async def content_sending(request: web.Request, data: Any, body: Any) -> Any:
+    if not isinstance(body.get("on"), bool):
+        raise ContentError("on — true или false")
+    await asyncio.to_thread(data.set_sending, body["on"])
+    log.info("content: sending from the site %s", "on" if body["on"] else "off")
+    return {"sending": body["on"]}
+
+
+async def login_script(request: web.Request) -> web.Response:
+    return web.Response(text=page("login.js"), content_type="text/javascript")
+
+
 def script_of(name: str) -> Any:
     async def handler(request: web.Request) -> web.Response:
         if not signed_in(request):
@@ -117,6 +504,8 @@ def script_of(name: str) -> Any:
 
 
 async def login(request: web.Request) -> web.StreamResponse:
+    if by_telegram(request):
+        return web.HTTPSeeOther("/")
     guard = request.app[GUARD]
     client = who(request)
     left = guard.banned_for(client)
@@ -137,7 +526,14 @@ async def login(request: web.Request) -> web.StreamResponse:
 
 
 async def logout(request: web.Request) -> web.StreamResponse:
-    request.app[GUARD].logout(request.cookies.get(COOKIE))
+    if by_telegram(request):
+        try:
+            await request.app[LOGINS].logout(request.cookies.get(COOKIE))
+        except (asyncpg.PostgresError, OSError) as exc:
+            log.warning("logout: %s", type(exc).__name__)
+            return web.Response(status=503, text="Не получилось выйти: база недоступна, повторите")
+    else:
+        request.app[GUARD].logout(request.cookies.get(COOKIE))
     response = web.HTTPSeeOther("/")
     cookie(response, request, "", 0)
     return response
@@ -203,6 +599,8 @@ async def change_account(request: web.Request) -> web.Response:
         return web.json_response({"error": "JSON"}, status=400)
     if not isinstance(body, dict):
         return web.json_response({"error": "JSON"}, status=400)
+    if "role" in body and not person(request).boss:
+        return web.json_response({"error": "Роли меняют только admin и dev"}, status=403)
     try:
         await request.app[ACCOUNTS].change(body)
     except ChangeError as exc:
@@ -227,7 +625,7 @@ async def restart(request: web.Request) -> web.Response:
     if request.content_type != "application/json":
         return web.json_response({"error": "JSON"}, status=415)
     try:
-        await asyncio.to_thread(request.app[ACCOUNTS].restart, f"сайт касс ({who(request)})")
+        await asyncio.to_thread(request.app[ACCOUNTS].restart, f"сайт касс ({person(request).name}, {who(request)})")
     except OSError as exc:
         log.warning("restart: %s", type(exc).__name__)
         return web.json_response({"error": "Не записалось, повторите"}, status=503)
@@ -271,7 +669,7 @@ async def switch(request: web.Request) -> web.Response:
     if not isinstance(on, bool):
         return web.json_response({"error": "on — true или false"}, status=400)
     try:
-        done = await request.app[DATA].set_switch(name, on, request.app[GUARD].login)
+        done = await request.app[DATA].set_switch(name, on, person(request).name)
     except (asyncpg.PostgresError, OSError) as exc:
         log.warning("switch: %s", type(exc).__name__)
         return web.json_response({"error": "База недоступна, повторю позже"}, status=503)
@@ -281,12 +679,63 @@ async def switch(request: web.Request) -> web.Response:
     return web.json_response({"ok": True})
 
 
-def make_app(guard: Guard, data: Any, accounts_data: Any = None, support_data: Any = None) -> web.Application:
-    app = web.Application(middlewares=[headers], client_max_size=MAX_BODY)
+async def changelog(request: web.Request) -> web.Response:
+    """«Что нового»: static/changelog.json, read every time - a new record needs no restart (D-WEB-8)."""
+    if not signed_in(request):
+        return web.json_response({"error": "login"}, status=401)
+    try:
+        days = json.loads(await asyncio.to_thread(page, "changelog.json"))
+        days = sorted(({"date": str(d["date"]), "items": [{"title": str(i["title"]), "text": str(i["text"])}
+                                                          for i in d["items"]]} for d in days),
+                      key=lambda d: d["date"], reverse=True)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        log.warning("changelog: %r", exc)
+        return web.json_response({"error": "Список изменений не читается"}, status=503)
+    return web.json_response({"days": days})
+
+
+async def command_add(request: web.Request) -> web.Response:
+    """A command from the search: JSON only, as every change; it is run by Autocash (D-WEB-10)."""
+    if not signed_in(request):
+        return web.json_response({"error": "login"}, status=401)
+    if request.content_type != "application/json":
+        return web.json_response({"error": "JSON"}, status=415)
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise CommandError("JSON")
+        return web.json_response(await request.app[COMMANDS].add(body, person(request).name, person(request).tg_id))
+    except ValueError as exc:  # CommandError too
+        return web.json_response({"error": str(exc)[:300] if isinstance(exc, CommandError) else "JSON"}, status=400)
+    except (asyncpg.PostgresError, OSError) as exc:
+        log.warning("command: %s", type(exc).__name__)
+        return web.json_response({"error": "База недоступна, повторите позже"}, status=503)
+
+
+async def command_state(request: web.Request) -> web.Response:
+    if not signed_in(request):
+        return web.json_response({"error": "login"}, status=401)
+    try:
+        return web.json_response(await request.app[COMMANDS].state(request.match_info["token"]))
+    except CommandError as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+    except (asyncpg.PostgresError, OSError) as exc:
+        log.warning("command: %s", type(exc).__name__)
+        return web.json_response({"error": "База недоступна, повторите позже"}, status=503)
+
+
+def make_app(guard: Guard, data: Any, accounts_data: Any = None, support_data: Any = None,
+             l0_data: Any = None, content_data: Any = None, command_data: Any = None,
+             login_data: Any = None) -> web.Application:
+    app = web.Application(middlewares=[headers, door], client_max_size=MAX_BODY)
     app[GUARD] = guard
     app[DATA] = data
     app[ACCOUNTS] = accounts_data
     app[SUPPORT] = support_data
+    app[L0] = l0_data
+    app[CONTENT] = content_data
+    app[COMMANDS] = command_data
+    app[LOGINS] = login_data
     app.router.add_get("/", index)
     app.router.add_get("/autocash/web", index)  # the pages have real addresses: /autocash/web/rucash/deposits, …
     app.router.add_get("/autocash/web/{tail:.*}", index)
@@ -295,7 +744,44 @@ def make_app(guard: Guard, data: Any, accounts_data: Any = None, support_data: A
     app.router.add_get("/app.js", script_of("app.js"))
     app.router.add_get("/odometer.js", script_of("odometer.js"))
     app.router.add_get("/accounts.js", script_of("accounts.js"))
+    app.router.add_get("/editor.js", script_of("editor.js"))
+    app.router.add_get("/content.js", script_of("content.js"))
+    app.router.add_get("/command.js", script_of("command.js"))
+    app.router.add_post("/api/command", command_add)
+    app.router.add_get(r"/api/command/{token:[\w-]{8,64}}", command_state)
+    app.router.add_get("/changelog.js", script_of("changelog.js"))
+    app.router.add_get("/api/changelog", changelog)
+    app.router.add_get("/fonts/{name}", montserrat)
+    app.router.add_get("/night.webp", night)
+    app.router.add_get("/night-clear.webp", night)
+    app.router.add_get("/l0/", l0_page)
+    app.router.add_get("/l0/{name}", l0_file)
+    app.router.add_post("/api/l0", l0_save)
+    app.router.add_get("/api/content", content_call(content_view, post=False))
+    app.router.add_get(r"/api/content/text/{id:\d{1,9}}", content_call(content_text, post=False))
+    app.router.add_get("/api/content/texts", content_call(content_texts, post=False))
+    app.router.add_get("/api/content/emoji", content_call(content_emoji, post=False))
+    app.router.add_get("/api/content/emoji/state", content_call(content_emoji_state, post=False))
+    app.router.add_get(r"/api/content/archive/{name:\d{1,18}}.jpg", bank_file(archive_pic, keep=False))
+    app.router.add_get(r"/api/content/pic/{name:\d{1,9}-\d{1,12}\.jpg}", bank_file(CBC_contract.bank.find_pic))
+    app.router.add_post("/api/content/pic", content_add_pic)
+    app.router.add_get(r"/api/content/pic/{name:\d{1,9}-\d{1,12}\.jpg}/state",
+                       content_call(content_pic_state, post=False))
+    app.router.add_get(r"/api/content/emoji/{name:\d{1,20}}.webp", bank_file(CBC_contract.bank.emoji_file))
+    app.router.add_post("/api/content/send", content_call(content_send))
+    app.router.add_get("/api/content/mailings", content_call(content_mailings, post=False))
+    app.router.add_post("/api/content/edit", content_call(content_edit))
+    app.router.add_post("/api/content/now", content_call(content_now))
+    app.router.add_post("/api/content/text", content_call(content_by_link))
+    app.router.add_post("/api/content/cancel", content_call(content_cancel))
+    app.router.add_post("/api/content/sending", content_call(content_sending))
     app.router.add_post("/login", login)
+    app.router.add_get("/login.js", login_script)
+    app.router.add_post("/api/login/start", login_call(login_start))
+    app.router.add_get("/api/login/state", login_call(login_state))
+    app.router.add_post("/api/login/code", login_call(login_code))
+    app.router.add_get("/api/access", access_table)
+    app.router.add_post("/api/access", access_table)
     app.router.add_post("/logout", logout)
     app.router.add_get("/api/board", board)
     app.router.add_get("/api/accounts", accounts)
@@ -334,8 +820,9 @@ async def main(port: int, flag: Path | None = None) -> None:
     data_dir = flag.parent if flag is not None else ROOT / "data"  # the folder --data of Autocash
     accounts_data = AccountsData(pool, data_dir, ROOT)
     guard = load_guard(sessions_file=data_dir / SESSIONS_FILE)  # the logins survive a restart (15 days)
-    runner = web.AppRunner(make_app(guard, BoardData(pool), accounts_data, SupportData(pool, accounts_data)),
-                           access_log=log)
+    runner = web.AppRunner(make_app(guard, BoardData(pool), accounts_data, SupportData(pool, accounts_data),
+                                    L0Data(data_dir), ContentData(pool, data_dir), CommandData(pool),
+                                    LoginData(pool, data_dir)), access_log=log)
     await runner.setup()
     await web.TCPSite(runner, "127.0.0.1", port).start()
     print(f"kassa_site: http://127.0.0.1:{port}  (Ctrl+C - stop)", flush=True)

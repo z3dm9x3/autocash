@@ -106,6 +106,24 @@ class DifferenceTooLong(TelegramError):
         self.pts = pts
 
 
+@dataclass(frozen=True, slots=True)
+class CustomEmoji:
+    """A custom emoji (D-CBC-23): `picture` - the file of a still one, the still frame of one that moves."""
+
+    id: int  # document_id
+    alt: str  # the usual emoji under it
+    mono: bool  # of one colour: it takes the colour of the text
+    picture: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class EmojiSet:
+    id: int
+    access_hash: int
+    hash: int  # changes with the set
+    title: str
+
+
 class TelegramClient(Protocol):
     account_id: int  # known after start() at the latest
     kind: str  # "user" | "bot"
@@ -161,6 +179,22 @@ class TelegramClient(Protocol):
         """Save the file of a message to `path` (a read; SS get, D-SS-12); the saved path, None: no file."""
         ...
 
+    async def custom_emoji(self, ids: list[int]) -> list[CustomEmoji]:
+        """The custom emoji with these numbers (a read); one that is gone or has no picture is skipped."""
+        ...
+
+    async def emoji_sets(self) -> list[EmojiSet]:
+        """The sets of custom emoji added to this account (user accounts only; a read)."""
+        ...
+
+    async def emoji_sets_of(self, ids: list[int]) -> dict[int, EmojiSet]:
+        """The set of each of these custom emoji, added to the account or not (D-CBC-24); one with no set is skipped."""
+        ...
+
+    async def emoji_set(self, one: EmojiSet) -> list[int]:
+        """The numbers of the emoji of a set, in its order (a read)."""
+        ...
+
     async def read_history(self, chat_id: int, max_id: int) -> None:
         """Mark the private dialog `chat_id` read up to the message `max_id` (Outbox action "read", D-OBX-12)."""
         ...
@@ -182,6 +216,11 @@ class TelegramClient(Protocol):
     async def resolve_username(self, username: str) -> int:
         """The marked id of a public @username (user, bot, group or channel); a read, one request (D-CB-3).
         The access hash stays in the cache of this account, so it can write there afterwards."""
+        ...
+
+    async def user_names(self, ids: list[int]) -> dict[int, str]:
+        """id -> the @username (no @) of these people now (a read, D-WEB-11); one this account has never met or
+        without a username is skipped."""
         ...
 
     async def get_rights(self, chat_id: int) -> dict[str, bool]:

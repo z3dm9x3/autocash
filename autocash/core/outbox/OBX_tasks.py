@@ -44,11 +44,11 @@ INSERT INTO outbound_tasks (trace_id, parent_trace_id, dedup_key, module, rule, 
     chat_id, reply_to, text, random_id, queued_at, expires_at, config_version, dialog_account_id,
     action, pin_msg_id, pin_after_send, target_type, binding, target_msg_id, not_before, delete_after_s,
     prefer_account_id, fwd_chat_id, fwd_msg_id, chain, entities, media_chat_id, media_msg_id, may_resend, read_after,
-    file_name, file_text, markup, file_path, sender, media_as_photo)
+    file_name, file_text, markup, file_path, sender, media_as_photo, as_human)
 VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now(),
         now() + make_interval(secs => $13::float8), $14, $15, $16, $17, $18, $19, $20, $21,
         CASE WHEN $22::float8 IS NULL THEN NULL ELSE now() + make_interval(secs => $22::float8) END, $23, $24,
-        $25, $26, $27::jsonb, $28::jsonb, $29, $30, $31, $32, $33, $34, $35::jsonb, $36, $37, $38)
+        $25, $26, $27::jsonb, $28::jsonb, $29, $30, $31, $32, $33, $34, $35::jsonb, $36, $37, $38, $39)
 ON CONFLICT (dedup_key) DO NOTHING
 RETURNING id
 """
@@ -117,6 +117,10 @@ class OutboundDraft:
     # natural rule (`natural_sender`: buttons - a bot, react / click / read / invite - an account, else any). A
     # private dialog is always answered by its own account; a bound task (via_account) must be of this kind.
     sender: str | None = None
+    # D-OBX-23: a send that Autocash itself takes as typed by a person from `via_account` (the test drive in cbc): the
+    # text is not marked as own (origin human) and, delivered, comes to the Gateway from its sender too (the echo).
+    # Only a bound send without buttons and a chain.
+    as_human: bool = False
     priority: int = DEFAULT_PRIORITY
     # Generated before sending and stored with the task (invariant 3).
     random_id: int = field(default_factory=lambda: secrets.randbits(63) or 1)
@@ -140,6 +144,8 @@ def chain_step(draft: OutboundDraft, *, reply_prev: bool) -> dict[str, Any]:
     message of the step before it."""
     if draft.action not in CHAIN_ACTIONS:
         raise ValueError(f"a chain step can not be {draft.action!r}")
+    if draft.as_human:
+        raise ValueError("a chain step can not go as a person")
     return {**{name: getattr(draft, name) for name in _STEP_FIELDS}, "reply_prev": reply_prev}
 
 
@@ -192,7 +198,7 @@ async def insert_outbound(
         raise ValueError("a file goes with a plain send only")
     if draft.file_path is not None and (draft.action != "send" or draft.file_name is not None
                                         or draft.media_chat_id is not None or draft.entities is not None
-                                        or draft.via_account is None or draft.chain):
+                                        or draft.via_account is None):
         raise ValueError("a file from the disk goes with a plain send bound to an account")
     if draft.sender is not None and draft.sender not in SENDERS:
         raise ValueError(f"unknown outbound sender {draft.sender!r}")
@@ -207,6 +213,9 @@ async def insert_outbound(
         raise ValueError("a send with media needs media_chat_id, media_msg_id and via_account")
     if draft.chain and (draft.action not in CHAIN_ACTIONS or draft.via_account is None):
         raise ValueError("a chain needs a send or a forward bound to an account")
+    if draft.as_human and (draft.action != "send" or draft.via_account is None or draft.chain
+                           or draft.markup is not None):
+        raise ValueError("as_human goes with a send bound to an account, without a chain and buttons")
     dedup = draft.dedup_key or f"{parent_trace_id}:{module}:{draft.rule}"
     # A task that waits for its time lives that much longer (its TTL counts from not_before).
     if draft.ttl_s is not None:
@@ -223,6 +232,6 @@ async def insert_outbound(
         draft.media_chat_id, draft.media_msg_id, draft.may_resend, draft.read_after,
         draft.file_name, draft.file_text,
         json.dumps(draft.markup, ensure_ascii=False) if draft.markup is not None else None, draft.file_path,
-        draft.sender, draft.media_as_photo,
+        draft.sender, draft.media_as_photo, draft.as_human,
     )
     return task_id

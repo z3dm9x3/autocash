@@ -4,13 +4,13 @@
 <body class="shell">
 <header class="globalbar">
   <nav class="crumbs" id="crumbs" aria-label="Адрес"></nav>
-  <input type="search" class="search" id="search" placeholder="Поиск" disabled title="Поиск — скоро" aria-label="Поиск">
+  <input type="search" class="search" id="search" placeholder="Поиск или команда: /…" maxlength="500" autocomplete="off" spellcheck="false" aria-label="Поиск или команда">
   <div class="global-actions">
     <div class="themes">
       <button type="button" class="gbtn" id="themes">Темы</button>
       <div class="themes-menu" id="themes-menu" hidden></div>
     </div>
-    <button type="button" class="gbtn icon" id="settings" disabled title="Настройки — скоро" aria-label="Настройки">⚙</button>
+    <button type="button" class="gbtn icon" id="settings" title="Настройки" aria-label="Настройки">⚙</button>
     <button type="button" class="sync" id="sync" title="Состояние Autocash">…</button>
     <form method="post" action="/logout" class="logout"><button type="submit" class="gbtn">Выйти</button></form>
   </div>
@@ -18,12 +18,19 @@
 <aside class="side">
   <nav class="nav1">
     <button type="button" class="nav1-item active" data-page="rucash">RUCASH</button>
+    <button type="button" class="nav1-item" data-page="content">Content</button>
+    <button type="button" class="nav1-item" data-page="tickets">Создать тикет</button>
+    <button type="button" class="nav1-item" data-page="templates">Шаблоны</button>
+    <button type="button" class="nav1-item" data-page="kassas">Список касс</button>
+    <button type="button" class="nav1-item" data-page="database">База данных</button>
+    <button type="button" class="nav1-item" data-page="afterburner">Afterburner</button>
     <button type="button" class="nav1-item" data-page="accounts">Accounts</button>
     <button type="button" class="nav1-item" data-page="support">Support</button>
     <button type="button" class="nav1-item" data-page="switches" title="Переключатели">Переключатели</button>
+    <button type="button" class="nav1-item" data-page="changelog">Что нового</button>
     <div class="nav1-free" aria-hidden="true"></div>
   </nav>
-  <nav class="nav2">
+  <nav class="nav2" id="nav2">
     <div class="nav2-group" id="nav2-rucash">
       <button type="button" class="nav2-item tab active" data-tab="deposits"><span class="nav2-title">Депозиты</span></button>
       <button type="button" class="nav2-item tab" data-tab="withdrawals"><span class="nav2-title">Выводы</span></button>
@@ -92,17 +99,106 @@
       выключается — это свернуло бы сам сайт.</p>
   </section>
 </div>
-<div id="toast" class="toast" hidden></div>
+<div class="page" id="page-l0" hidden></div>
+<div class="page" id="page-changelog" hidden>
+  <header class="topbar localbar"><div class="left"><h2 class="local-title">Что нового</h2></div></header>
+  <p id="changelog-error" class="error banner" role="alert" hidden></p>
+  <main class="changelog" id="changelog"></main>
+</div>
+<div class="page" id="page-content" hidden>
+ <div class="ct">
+  <div class="ct-main">
+   <div class="ct-bar">
+    <div class="ct-row" id="ct-days"></div>
+    <input id="ct-date" class="ct-in" inputmode="numeric" placeholder="дд.мм.гггг" aria-label="Дата отправки">
+    <button type="button" class="ct-ico" id="ct-cal-open" aria-label="Открыть календарь"><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="4" width="14" height="13"/><path d="M3 8h14M7 2v4M13 2v4"/></svg></button>
+    <button type="button" class="ct-mode" id="ct-mode">Однократно</button>
+    <div class="calendar" id="ct-cal" hidden></div>
+   </div>
+   <div class="ct-bar">
+    <div class="ct-row" id="ct-times"></div>
+    <input id="ct-time" class="ct-in" inputmode="numeric" placeholder="чч:мм" aria-label="Время отправки">
+    <button type="button" class="ct-ico" id="ct-clock-open" aria-label="Открыть часы"><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M10 6v4l3 2"/></svg></button>
+    <button type="button" class="gbtn ct-reset" id="ct-reset" disabled>🗑️ Сброс</button>
+    <div class="calendar ct-clock" id="ct-clock" hidden></div>
+   </div>
+   <p id="ct-error" class="error banner" role="alert" hidden></p>
+   <div class="ct-body">
+    <section class="ct-drop" id="ct-drop">
+     <div class="ct-pic" id="ct-pic"></div>
+     <div class="ct-pic-empty" id="ct-pic-empty"><b>Перетащите 🖼️ пикчу сюда</b><span>Любой формат, переведём в JPG</span><button type="button" class="ct-peek" id="ct-peek" aria-pressed="false" aria-label="Показать картину без размытия" title="Показать картину">🖼️</button></div>
+     <input type="file" id="ct-file" accept="image/*" hidden>
+     <div class="ct-two"><button type="button" class="gbtn" id="ct-to-bank" disabled>Добавить в банк</button><button type="button" class="gbtn" id="ct-pic-del" hidden>Убрать</button></div>
+     <div class="ct-load">
+      <button type="button" class="primary" id="ct-pic-load" aria-haspopup="menu" aria-expanded="false">Загрузить 🖼️ пикчу</button>
+      <div class="ct-menu" id="ct-menu" role="menu" hidden><button type="button" role="menuitem" id="ct-from-bank">Из банка</button><button type="button" role="menuitem" id="ct-from-file">Новую</button></div>
+     </div>
+    </section>
+    <section class="ct-write">
+     <input id="ct-name" class="ct-name" maxlength="50" placeholder="Название рассылки" aria-label="Название рассылки" autocomplete="off">
+     <div class="ct-editor">
+      <div id="ct-text" class="acc-text" contenteditable="true" role="textbox" aria-multiline="true" data-hint="Текст рассылки или ссылка t.me/c/… на текст из cbc database" aria-label="Текст рассылки"></div>
+      <button type="button" class="ct-smile" id="ct-smile" aria-label="Эмодзи" aria-haspopup="dialog" aria-expanded="false"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5a4.2 4.2 0 0 0 7 0M9 9.5v.5M15 9.5v.5"/></svg></button>
+      <div class="ct-emoji" id="ct-emoji" role="dialog" aria-label="Эмодзи" hidden><div class="ct-emoji-tabs" id="ct-emoji-tabs"></div><p class="ct-emoji-title" id="ct-emoji-title"></p><div class="ct-emoji-grid" id="ct-emoji-grid"></div></div>
+     </div>
+     <p class="error" id="ct-note" role="status" hidden></p>
+     <div class="ct-link-row"><input id="ct-sel" readonly placeholder="Выделите текст" aria-label="Выделенный текст" tabindex="-1"><span>—</span><input id="ct-url" placeholder="Адрес ссылки" aria-label="Адрес ссылки"><button type="button" class="ct-ok" id="ct-link-ok" disabled aria-label="Сделать ссылкой">✔&#xFE0E;</button></div>
+     <div class="ct-link-row join"><input id="ct-label" maxlength="40" placeholder="Название кнопки" aria-label="Название кнопки" autocomplete="off"><span>—</span><input id="ct-link" placeholder="Ссылка кнопки" aria-label="Ссылка кнопки"><button type="button" class="ct-ok" id="ct-button" aria-pressed="false" aria-haspopup="menu" aria-label="Кнопка под постом">✔&#xFE0E;</button><div class="ct-colors" id="ct-colors" role="menu" aria-label="Цвет кнопки" hidden></div></div>
+     <button type="button" class="primary" id="ct-text-bank">Из банка</button>
+    </section>
+   </div>
+   <div class="ct-bar low">
+    <div class="ct-row" id="ct-targets"></div>
+   </div>
+  </div>
+  <aside class="ct-side">
+   <div class="ct-head"><h2 class="local-title">Предпросмотр</h2><button type="button" class="gbtn" id="ct-list">Лист отправок</button></div>
+   <div class="ct-editing" id="ct-editing" hidden><span id="ct-editing-word"></span><button type="button" class="gbtn" id="ct-editing-off">Отменить правку</button></div>
+   <div class="ct-chat" id="ct-chat" tabindex="0" aria-label="Предпросмотр сообщения"><div class="ct-msg"><div id="ct-msg-pic" class="ct-msg-pic"></div><div id="ct-msg-text" class="ct-msg-text"></div></div><div class="ct-msg-button" id="ct-msg-button" hidden>Участвовать</div></div>
+   <div class="ct-sum" id="ct-sum"></div>
+   <div class="ct-two"><button type="button" class="gbtn" id="ct-undo" hidden>Отменить рассылку</button><button type="button" class="gbtn" id="ct-again" hidden>Ещё одна</button></div>
+   <button type="button" class="send wait" id="ct-send" disabled></button>
+  </aside>
+ </div>
+</div>
+<div id="toasts" class="toasts"></div>
+<div class="dialog-back" id="ct-bank" hidden>
+  <div class="dialog ct-bank" role="dialog" aria-modal="true" aria-label="Банк">
+    <div class="seg ct-tabs" id="ct-bank-tabs" role="tablist"></div>
+    <div class="ct-gallery" id="ct-gallery"></div>
+    <div class="ct-full" id="ct-full" hidden><p class="ct-premium" id="ct-full-premium">Обнаружены Premium-эмодзи!</p><div class="ct-msg-text" id="ct-full-text" tabindex="0"></div></div>
+    <div class="dialog-actions">
+      <button type="button" class="primary" id="ct-bank-ok" disabled>Прикрепить</button>
+      <button type="button" class="ghost" id="ct-bank-edit" hidden>Редактировать</button>
+      <button type="button" class="ghost" id="ct-bank-back" hidden>Назад</button>
+      <button type="button" class="ghost no" id="ct-bank-no">Отмена</button>
+    </div>
+  </div>
+</div>
+<div class="dialog-back" id="settings-box" hidden>
+  <div class="dialog settings" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <p id="settings-title">Настройки</p>
+    <h3 class="set-title">CBC</h3>
+    <div class="ct-power"><span id="ct-sending-word">Отправка с сайта</span><label class="switch"><input type="checkbox" id="ct-sending" aria-label="Отправка с сайта"><span class="slider"></span></label></div>
+    <p class="hint">Рассылки вкладки Content. Включено — они уходят настоящим игрокам.</p>
+    <p class="error" id="settings-error" hidden></p>
+    <div class="dialog-actions"><button type="button" class="ghost" id="settings-close">Закрыть</button></div>
+  </div>
+</div>
 <div class="dialog-back" id="dialog" hidden>
   <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-text">
     <p id="dialog-text">Перезагрузить Autocash?</p>
     <div class="dialog-actions">
       <button type="button" class="primary" id="dialog-yes">Да</button>
-      <button type="button" class="ghost" id="dialog-no">Отмена</button>
+      <button type="button" class="ghost no" id="dialog-no">Отмена</button>
     </div>
   </div>
 </div>
 <script src="/odometer.js"></script>
 <script src="/app.js"></script>
 <script src="/accounts.js"></script>
+<script src="/editor.js"></script>
+<script src="/content.js"></script>
+<script src="/changelog.js"></script>
+<script src="/command.js"></script>
 </body></html>

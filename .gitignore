@@ -26,3 +26,6 @@ autocash/modules/silent_seeker/SS_cache/
 # Each copy of the project has its own CLAUDE.md (dev/prefix/); the report of the developer
 /CLAUDE.md
 /REPORT.md
+
+# CBC Bank: pictures, texts and emoji of CBC, made by Autocash (D-CBC-23)
+autocash/modules/combinator/CBC/CBC Bank/

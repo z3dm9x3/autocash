@@ -45,6 +45,7 @@ LIST = "list"  # the queue of sending
 DEL = "del"  # /cbc del N: a run out of the queue
 POST = "post"
 WATCH = "watch"  # /cbc w <channel> <text> [pic] [day] <time> trg="word": a post with the word -> a send (D-CBC-14)
+EMOJI = "emoji"  # /cbc emoji on | off: the sets of custom emoji of the accounts go to CBC Bank (D-CBC-23)
 EDIT = "edit"  # /cbc edit on | off: the buttons of «Лист рассылок» in the bot (D-CBC-20)
 SEND = "send"  # /cbc send N: a mailing of Content now, once more (D-CBC-21)
 FLOW = "flow"  # /cbc 3.0 | 4.0: the flow of Content in the bot (D-CBC-18)
@@ -95,6 +96,7 @@ HELP_TEXT = """CBC команды:
 /cbc send N — отправить рассылку сейчас
 /cbc 3.0 · /cbc 4.0
 /cbc edit on · /cbc edit off
+/cbc emoji on · /cbc emoji off
 /cbc_start · /cbc_stop · /cbc_del имя или номер
 /cbc_time_help
 
@@ -182,6 +184,8 @@ def parse(text: str, now: datetime, tz: str) -> Order:
         return Order(FLOW, topic="3.0" if word in ("3.0", "4.0 off") else "4.0")
     if word in ("edit on", "edit off"):
         return Order(EDIT, topic=word.split(" ")[1])
+    if word in ("emoji on", "emoji off"):
+        return Order(EMOJI, topic=word.split(" ")[1])
     if word in (ADDTEXT, ADDPIC, TEXT_LIST, PIC_LIST, TIME_LIST, LIST):
         return Order(word)
     numbered = _NUMBERED.match(word)

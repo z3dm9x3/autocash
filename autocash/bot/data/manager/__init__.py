@@ -392,6 +392,7 @@ async def add_source(msg: BotMessage) -> None:
     user = msg.user.tg_id  # the message is in msg.chat: the group cbc in Content 3.0 (2026-12-19)
     plain, entities = await content.raw_text(msg.pool, msg.chat, msg.msg_id, msg.text)
     kind, value = content.source_of(plain, msg.media_type)
+    emoji = content.emoji_of(plain, entities) if kind == "text" else None
     answers: list[str] = []
     try:
         if kind == "pic":
@@ -414,6 +415,9 @@ async def add_source(msg: BotMessage) -> None:
             assert value is not None
             _, new = await C.add_link(msg.pool, author=user, url=value)
             answers.append(t.added_link if new else t.link_exists)
+        elif emoji is not None:
+            answers.append(t.usual_emoji if not emoji else t.added_emoji if await C.add_emoji(msg.pool, emoji, user)
+                           else t.emoji_exists)
         else:
             added_text = await C.add_text(msg.pool, author=user, plain=plain, entities=entities, chat=msg.chat,
                                           msg=msg.msg_id)

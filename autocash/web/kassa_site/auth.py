@@ -121,6 +121,13 @@ class Guard:
                 return False
             return True
 
+    def forget(self) -> None:
+        """Ends every session."""
+        with self.lock:
+            if self.sessions:
+                self.sessions = {}
+                self._save()
+
     def logout(self, token: str | None) -> None:
         with self.lock:
             if self.sessions.pop(self._key(token or ""), None) is not None:

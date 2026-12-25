@@ -14,7 +14,7 @@ from autocash.modules.combinator.CBC import CBC_design as design
 from autocash.modules.combinator.CBC.CBC_text import ONCE
 
 _COPIED = ("chat_id, cmd_msg_id, cmd_account_id, how, plain, entities, src_entities, elinks, link, button_url, pic_id, "
-           "pic_src, ctarget")
+           "pic_src, ctarget, button_text, button_color")
 
 
 async def now(pool: Any, run_id: int, author: int, trace_id: Any, tz: str) -> str:

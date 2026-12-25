@@ -37,7 +37,9 @@ python -m autocash.bot.BOT_login --sessions "<каталог sessions пула>"
 сообщению в ней (D-1b-5) — до этого карточкам некуда идти (⚠️ в logs).
 
 Живой тест без человека: `MSYS_NO_PATHCONV=1 python -m autocash.modules.autosup_1_0.AS_cli say 8052249908 <TGID бота> "/start"`
-(бот должен быть в `drive_accounts` AS 1.0 и в `testers`). Кнопки под сообщением так не нажать — только человеком.
+(бот должен быть в `drive_accounts` AS 1.0 и в `testers`). Кнопки в этом диалоге нажимает `BS_cli click`.
+Content в группе `cbc` — `AS_cli say` / `click` / `bot` после `/drive on` (D-AS-53, `AS_readme.md`, «Группа cbc»). Черновики
+привод читает через `bot_v_content_drafts` (`012_bot_v_content_drafts.sql`).
 
 ## Роли (D-BOT-3)
 

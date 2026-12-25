@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import os
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -80,6 +81,16 @@ async def test_a_picture_sent_as_a_file_goes_as_a_photo() -> None:
     assert fake.uploaded == [(b"png", "1_RUCASH.png")]
     assert [type(r.media) for r in fake.requests] == [
         types.InputMediaPhoto, types.InputMediaDocument, types.InputMediaUploadedPhoto]
+
+
+async def test_a_picture_from_the_disk_goes_as_a_photo(tmp_path: Path) -> None:
+    """D-CBC-25: a file of the disk is a document, with `as_photo` - a photo."""
+    fake = FakeTelethon()
+    client = adapter(fake)
+    (tmp_path / "1.jpg").write_bytes(b"jpg")
+    await client._send(5, "", 1, None, False, path=str(tmp_path / "1.jpg"))
+    await client._send(5, "", 2, None, False, path=str(tmp_path / "1.jpg"), as_photo=True)
+    assert [type(r.media) for r in fake.requests] == [types.InputMediaUploadedDocument, types.InputMediaUploadedPhoto]
 
 
 def test_a_heavy_picture_is_made_smaller() -> None:

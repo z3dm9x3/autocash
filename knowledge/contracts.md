@@ -12,6 +12,7 @@
 | role_manager | `rm_v_users`, `rm_v_groups`, `rm_v_roles` (`RM/028_rm_contracts.sql`), `rm_v_sup_kassas` — кассы групп sup (`RM/033_rm_sup_kassas.sql`, D-RM-34) | `rm_register_user(tg, source, username)` — человек, увиденный другим модулем; `rm_auto_role(tg, role, source, from[])` — автоматическая роль (кассир) (`RM/029_rm_functions.sql`) |
 | players | `players_v_players`, `players_v_links`, `players_v_nodes`, `players_v_names` (`players/002_players_contracts.sql`) | функции `players_store` (вызов из Python) |
 | cashcard | `ck_v_cards` (`CK/006_ck_contracts.sql`) — для ORS `/stat sup` | — |
+| bot | `bot_v_content_drafts` — черновики Content (`BOT/012_bot_v_content_drafts.sql`, D-AS-53): читает AS 1.0 | — |
 | ticket_system | `ts_v_tickets`, `ts_v_appeals`, `ts_v_appeal_channels`, `ts_v_appeal_messages` (`TS/018_ts_store.sql`) | `ts_open`, `ts_find_open`, `ts_take`, `ts_update`, `ts_merge` (`TS_store`); `TS_flags.mark`, `TS_codes` (Python) |
 | autosup_1_0 | `as1_v_appeals`, `as1_v_messages`, `as1_v_categories`, `as1_v_case_types`, `as1_v_stages`, `as1_v_drive` (`AS1/018_as1_contracts.sql`) | `AS_api`: обращения бота (`open_bot`, `take_bot`, `close_bot`), `push_stack` / `set_stack`, `debug_on` / `debug_off` / `debug_as`, `drive`; `AS_contract`: шаблон игроку в ЛС аккаунта пула — `send_template`, `template_state`, `cancel_template` (D-ORDERS-28) |
 
@@ -54,7 +55,7 @@ Definition of Done (AGENTS.md, правило 7); сторож сам наход
 | orders | `orders_contract.py` | `cashiers`, `find_kassa`, `media_name`, `settle_cards`; поиск заявки: `find_orders`, `distinct_orders`, `Order` (D-ORDERS-30) | AS 1.0, RM, SS |
 | players | `players_contract.py` | `add_link`, `note_name`, `idents`, `resolve`, `heal` | orders, AS 1.0 |
 | role_manager | `RM_contract.py` | `bare`, `SERVICE_USERS` | AS 1.0, AW, бот |
-| combinator/CBC | `CBC_contract.py` (в папке подмодуля; сторож понимает контракт подмодуля) | `targets`, `target`, `compose`, `create`, `cancel`, `content_runs`, `pics`, `pic_card`, `texts`, `text`, `links`, `link`, `design_series`, `design_card`, `design` (`CBC_design`: «Актуал матч», D-CBC-19), `add_text`, `add_pic`, `add_link`, `add_source`, `address_of`, `channel_ready`, `db_group`, `add_forwarded_text`, `is_v4`, `rule` (`CBC_rule`), `mailings` (`CBC_mailings`), `change`, `edit` (`CBC_edit`), `links_by_emoji` (`CBC_links`), `link_has_place` (D-CBC-20) (Content, D-BOT-10, D-BOT-12, D-CBC-18) | бот |
+| combinator/CBC | `CBC_contract.py` (в папке подмодуля; сторож понимает контракт подмодуля) | `targets`, `target`, `compose`, `create`, `cancel`, `content_runs`, `pics`, `add_upload`, `matches`, `pic_card`, `texts`, `full_texts`, `text`, `bank` (файлы CBC Bank), `mailings_of`, `add_emoji`, `emoji_asked`, `links`, `link`, `design_series`, `design_card`, `design` (`CBC_design`: «Актуал матч», D-CBC-19), `add_text`, `add_pic`, `add_link`, `add_source`, `address_of`, `channel_ready`, `db_group`, `add_forwarded_text`, `is_v4`, `rule` (`CBC_rule`), `mailings` (`CBC_mailings`), `change`, `edit` (`CBC_edit`), `links_by_emoji` (`CBC_links`), `link_has_place` (D-CBC-20) (Content, D-BOT-10, D-BOT-12, D-CBC-18); привод (D-AS-53): `command_of`, `answer_of`, `find_runs` (рассылки по номеру или названию, завершённые тоже) | бот, AS 1.0 (`AS_drive`, `AS_cli`) |
 | informator | `IF_contract.py` | `store` (черновик, группы, `create`), `players` (разбор списка игроков), `text`, `Group`; разовая отправка одному игроку: `send_to_user`, `cancel_send`, `PENDING`, `DELIVERED` | бот (`BOT_informator.py`); orders (реквесты, D-ORDERS-28) |
 | quickkast | `QK_contract.py` | `Catalog`, `Resolved`, `shared` | QK2 |
 | pdf_reader | `PDFR_contract.py` | `to_text`, `to_document`, `PdfDocument`, `PdfError` | AS 1.0, Check Reader |
@@ -67,6 +68,7 @@ Definition of Done (AGENTS.md, правило 7); сторож сам наход
 Таблица `switches` (ядро, `033_switches.sql`) — не данные модуля: модули к ней обращаются только через
 `Services.switches` (`register`, `is_on`, `since`, `set`, `listen`; `autocash/core/switches.py`), SQL к ней в модулях
 нет. Вне Autocash пишет только сайт касс — функцией `autocash.core.switches.write(con, name, on, "site:<логин>")`
-(строка с `site = true`), читает — `SELECT … FROM switches`. Имена: `rq` (orders), `qk`, `qk2`, `web`.
+(строка с `site = true`), читает — `SELECT … FROM switches`. Имена: `rq` (orders), `qk`, `qk2`, `web`, `drive` (AS 1.0).
 Хук ядра `Module.delete_path` / `deleted()` (D-FC-10) — каждое удаление сообщения, как хук реакций.
+
 

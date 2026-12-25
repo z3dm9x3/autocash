@@ -82,6 +82,14 @@ async def of_day(pool: Any, series: str, day: date) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
+async def ready(pool: Any, since: date) -> list[dict[str, Any]]:
+    """The pictures of the days from `since` on whose cards are in cbcdb: the last one posted for each day."""
+    return [dict(r) for r in await pool.fetch(
+        "SELECT DISTINCT ON (d.series, d.actual) d.series, d.actual, d.file_name, d.pic_id, p.created_at, p.card_chat, "
+        "p.card_msg FROM cbc.design_files d JOIN cbc.pics p ON p.id = d.pic_id WHERE d.actual >= $1 "
+        "AND p.card_msg IS NOT NULL ORDER BY d.series, d.actual, d.posted_at DESC, d.id DESC", since)]
+
+
 async def nearest(pool: Any, series: str, day: date) -> dict[str, Any] | None:
     """What a preview shows: the picture of the day, else the next one, else the last one before."""
     row = await pool.fetchrow(

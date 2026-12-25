@@ -13,7 +13,7 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 import asyncpg
@@ -43,7 +43,7 @@ from autocash.core.sorter.sorter import Sorter
 from autocash.core.storage.pg import Database, is_connection_error
 from autocash.core.storage.writer import BatchWriter
 from autocash.core.switches import Switches
-from autocash.core.telegram.api import RawEvent, TelegramClient, TelegramError
+from autocash.core.telegram.api import CustomEmoji, EmojiSet, RawEvent, TelegramClient, TelegramError
 from autocash.core.trace.monitor import TraceMonitor
 from autocash.core.uploader.uploader import Uploader
 from autocash.modules.api import Module, Services
@@ -140,6 +140,7 @@ class App:
         self.pool.pick_reader = self.outbox.pick_reader
         self.gateway = Gateway(self.store, self.buffer, self.own, self.alerts.logs)
         self.gateway.pool_user_ids = self.pool.user_ids
+        self.outbox.on_echo = self.gateway.on_event  # a send «as a person» seen from its sender (D-OBX-23)
         self.pool.bind(self.gateway.on_event, self.alerts.alarm, self.alerts.logs)
         self.pool.subscribe(self.scheduler.request)
         self.pool.subscribe(self.outbox.on_pool_change)
@@ -318,8 +319,11 @@ class App:
                              self._read_dialog,
                              self._express if module.express_path or module.draft_path else None,
                              read_history=self._read_history, deliver_history=self._deliver_history,
-                             download=self._download,
+                             download=self._download, custom_emoji=self._custom_emoji,
+                             emoji_sets=self._emoji_sets, emoji_set=self._emoji_set,
+                             emoji_sets_of=self._emoji_sets_of, commands=lambda: set(self.gateway.all_commands),
                              chats=self._chats, resolve=self._resolve, rights=self._rights,
+                             user_names=self._user_names,
                              accounts=self._active_accounts, usernames=self._usernames,
                              read_messages=self._read_messages,
                              set_reaction_book=lambda book: setattr(self.outbox, "reaction_book", book),
@@ -376,6 +380,8 @@ class App:
     async def _express(self, account_id: int, drafts: list[OutboundDraft], module: str, ttl_s: float, *,
                        clear_draft: bool = False) -> Any:
         """The express lane of the Outbox (D-QK-2) for an exception module."""
+        if any(d.as_human for d in drafts):
+            raise ValueError("the express lane does not send as a person (as_human)")
         return await self.outbox.express.run(account_id, drafts, module, ttl_s=ttl_s, clear_draft=clear_draft)
 
     async def _read_dialog(self, account_id: int, chat_id: int, since: datetime, limit: int) -> list[RawEvent]:
@@ -420,6 +426,13 @@ class App:
             raise TelegramError("ACCOUNT_GONE", f"account {account_id} is not in the pool")
         return await acc.limiter.call(READ, "resolveUsername", partial(acc.client.resolve_username, username))
 
+    async def _user_names(self, account_id: int, ids: list[int]) -> dict[int, str]:
+        """The usernames of people the account has met, as a read (D-WEB-11)."""
+        acc = self.pool.accounts.get(account_id)
+        if acc is None:
+            raise TelegramError("ACCOUNT_GONE", f"account {account_id} is not in the pool")
+        return await acc.limiter.call(READ, "getUsers", partial(acc.client.user_names, ids))
+
     async def _rights(self, account_id: int, chat_id: int) -> dict[str, bool]:
         """The rights of the account in a group or a channel, as a read (D-BOT-12)."""
         acc = self.pool.accounts.get(account_id)
@@ -452,6 +465,31 @@ class App:
             raise TelegramError("ACCOUNT_GONE", f"account {account_id} is not in the pool")
         return await acc.limiter.call(READ if urgent else BACKFILL, "download",
                                       partial(acc.client.download_media, chat_id, msg_id, path))
+
+    def _emoji_account(self, account_id: int) -> Any:
+        acc = self.pool.accounts.get(account_id)
+        if acc is None:
+            raise TelegramError("ACCOUNT_GONE", f"account {account_id} is not in the pool")
+        return acc
+
+    async def _custom_emoji(self, account_id: int, ids: list[int]) -> list[CustomEmoji]:
+        """Custom emoji for CBC Bank, in the background (D-CBC-23)."""
+        acc = self._emoji_account(account_id)
+        return cast("list[CustomEmoji]", await acc.limiter.call(
+            BACKFILL, "download", partial(acc.client.custom_emoji, ids)))
+
+    async def _emoji_sets(self, account_id: int) -> list[EmojiSet]:
+        acc = self._emoji_account(account_id)
+        return cast("list[EmojiSet]", await acc.limiter.call(BACKFILL, "getStickers", acc.client.emoji_sets))
+
+    async def _emoji_sets_of(self, account_id: int, ids: list[int]) -> dict[int, EmojiSet]:
+        acc = self._emoji_account(account_id)
+        return cast("dict[int, EmojiSet]", await acc.limiter.call(
+            BACKFILL, "getStickers", partial(acc.client.emoji_sets_of, ids)))
+
+    async def _emoji_set(self, account_id: int, one: EmojiSet) -> list[int]:
+        acc = self._emoji_account(account_id)
+        return cast("list[int]", await acc.limiter.call(BACKFILL, "getStickers", partial(acc.client.emoji_set, one)))
 
     async def _deliver_history(self, account_id: int, events: list[RawEvent]) -> None:
         """Events of a history page go the way of the live updates, oldest first (source backfill, D-SS-11)."""

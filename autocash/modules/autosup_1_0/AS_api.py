@@ -140,9 +140,14 @@ async def debug_as(pool: Any, tg_id: int, account_id: int, as_tg: int | None, as
 
 
 async def drive(conn: Any, account_id: int, chat_id: int, text: str, *, action: str = "send",
-                target: int | None = None, priority: int | None = None) -> int:
-    """A message the running Autosup 1.0 sends from a pool account (the drive of the tests, D-AS-34)."""
+                target: int | None = None, priority: int | None = None,
+                entities: list[dict[str, Any]] | None = None, pic_id: int | None = None,
+                bot_task: int | None = None) -> int:
+    """A message the running Autosup 1.0 sends from a pool account (the drive of the tests, D-AS-34). In the group
+    cbc (D-AS-53): `entities` - the formatting of `text`, `pic_id` - a picture of CBC (`text` is its caption),
+    `bot_task` - click: the Outbox task of the bot whose message has the button."""
     return int(await conn.fetchval(
-        "INSERT INTO as1_drive (account_id, chat_id, text, action, target_msg_id, priority) "
-        "VALUES ($1, $2, $3, $4, $5, coalesce($6::int, 5)) RETURNING id", account_id, chat_id, text, action, target,
-        priority))
+        "INSERT INTO as1_drive (account_id, chat_id, text, action, target_msg_id, priority, entities, pic_id, "
+        "bot_task) VALUES ($1, $2, $3, $4, $5, coalesce($6::int, 5), $7::jsonb, $8, $9) RETURNING id",
+        account_id, chat_id, text, action, target, priority,
+        json.dumps(entities, ensure_ascii=False) if entities is not None else None, pic_id, bot_task))

@@ -83,6 +83,25 @@ def _url_of(text: str) -> str | None:
     return f"https://{text}" if _DOMAIN.match(text) else None
 
 
+# What an emoji is made of: the pictures, the joiner, the variation, the tones, the flags; a keycap («1️⃣») goes first
+_KEYCAP = re.compile("[0-9#*]\ufe0f?\u20e3")
+_EMOJI = re.compile("[\u00a9\u00ae\u200d\u203c\u2049\u2122\u2139\u2190-\u2bff\u3030\u303d\u3297\u3299\ufe0f"
+                    "\U0001f000-\U0001faff\U000e0020-\U000e007f]")
+
+
+def emoji_of(text: str, entities: list[dict[str, Any]]) -> list[int] | None:
+    """The custom emoji of a message that is made of emoji only ([] - they are all usual ones); None - it has something
+    else (D-CBC-24). The offsets are UTF-16."""
+    raw, ids = bytearray(text.encode("utf-16-le")), []
+    for e in entities:
+        if e.get("_") == "MessageEntityCustomEmoji":
+            ids.append(int(e["document_id"]))
+            at, end = int(e["offset"]) * 2, (int(e["offset"]) + int(e["length"])) * 2
+            raw[at:end] = " ".encode("utf-16-le") * int(e["length"])
+    rest = _EMOJI.sub("", _KEYCAP.sub("", raw.decode("utf-16-le", "replace")))
+    return list(dict.fromkeys(ids)) if text.strip() and not rest.strip() else None
+
+
 def source_of(text: str, media_type: str | None) -> tuple[str, str | None]:
     """What the user sent to «Добавить источник» (customer 2026-12-16): a file - a picture; digits and spaces or @name -
     an address (a TGID, a bot); a link - a link; else a text. Returns (kind, the address or the link)."""

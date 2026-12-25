@@ -4,8 +4,9 @@ botsup) imports.
 Appeals of the bot (D-BOT-2, D-BOT-5): `open_bot`, `active_bot`, `take_bot`, `close_bot`, `AppealOpen`; the engine
 for botsup: `bound`, `bind`, `Channel`, `CHANNELS`, `channel`, `fields_of`; the stack of «Назад»: `push_stack`,
 `set_stack`; the debug mode: `debug_on`, `debug_off`, `debug_as`, `DebugState`, `DEBUG_MARK`; the drive of the tests:
-`drive`; the variants of texts: `pick`; a template to a player in a DM of a pool account (orders, D-ORDERS-28):
-`send_template`, `template_state`, `cancel_template`.
+`drive` (in the group cbc with `entities`, `pic_id`, `bot_task`, D-AS-53); the variants of texts:
+`pick`; a template to a player in a DM of a pool account (orders, D-ORDERS-28): `send_template`,
+`template_state`, `cancel_template`.
 Read: the views as1_v_appeals, as1_v_messages, as1_v_categories, as1_v_case_types, as1_v_stages, as1_v_drive.
 """
 

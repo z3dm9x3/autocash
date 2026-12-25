@@ -51,6 +51,7 @@ from autocash.core.outbox.OBX_tasks import OutboundDraft, chain_step
 from autocash.core.telegram.api import FloodWait, RawEvent, TelegramError
 from autocash.core.trace.codes import Reason, Status
 from autocash.modules.api import Context, Event, Module, Services
+from autocash.modules.combinator.CBC import CBC_bank as bank
 from autocash.modules.combinator.CBC import CBC_design as design
 from autocash.modules.combinator.CBC import CBC_edit as edit
 from autocash.modules.combinator.CBC import CBC_mailings as mailings
@@ -69,6 +70,7 @@ from autocash.modules.combinator.CBC.CBC_text import (
     DELPIC,
     DELTEXT,
     EDIT,
+    EMOJI,
     FLOW,
     HELP,
     HELP_TEXT,
@@ -196,6 +198,7 @@ class CBContentModule(Module):
         self._design_read: set[int] = set()  # the groups cbc_design whose last days are read since the start
         self._design_next = 0.0  # a read that failed is tried again after this moment
         self._design_task: asyncio.Task[None] | None = None
+        self._bank: bank.Bank | None = None  # CBC Bank (D-CBC-23)
 
     @property
     def svc(self) -> Services:
@@ -208,6 +211,13 @@ class CBContentModule(Module):
                                          default=False, module=PREFIX)
         await self.svc.switches.register(edit.SWITCH, title="Правка рассылок в листе", command="/cbc edit",
                                          default=False, module=PREFIX)
+        await self.svc.switches.register(bank.SWITCH, title="Выгрузка наборов эмодзи", command="/cbc emoji",
+                                         default=False, module=PREFIX)
+        self._bank = bank.Bank(self.svc)
+
+    async def stop(self) -> None:
+        if self._bank is not None:
+            await self._bank.stop()
 
     def cfg(self) -> CBCConfig:
         rt = self.svc.runtime()
@@ -483,6 +493,10 @@ class CBContentModule(Module):
             changed = await self.svc.switches.set(edit.SWITCH, order.topic == "on", author)
             state = "включена" if order.topic == "on" else "выключена"
             return f"{PREFIX} ✅ правка рассылок в листе {'' if changed else 'уже '}{state}", []
+        if order.kind == EMOJI:
+            changed = await self.svc.switches.set(bank.SWITCH, order.topic == "on", author)
+            state = "включена" if order.topic == "on" else "выключена"
+            return f"{PREFIX} ✅ выгрузка наборов эмодзи {'' if changed else 'уже '}{state}", []
         if order.kind == HELP:
             return HELP_TEXT, []
         if order.kind == INFO:
@@ -702,6 +716,8 @@ class CBContentModule(Module):
         return channel
 
     async def periodic(self) -> None:
+        if self._bank is not None:
+            self._bank.tick()
         pool = self.svc.db.pool
         cfg = self.cfg()
         if self._channel_id(cfg) is None and (self._resolving is None or self._resolving.done()):
@@ -907,7 +923,13 @@ class CBContentModule(Module):
         elif kind == "link":
             card = OutboundDraft(chat_id=chat, text=row["url"], rule="cbc.card", via_account=account, dedup_key=key)
         else:
-            assert media is not None
+            if media is None:  # uploaded on the site (D-CBC-25)
+                file = bank.upload_file(bank.pic_name(int(row["id"]), row["created_at"]))
+                card = OutboundDraft(chat_id=chat, text="", rule="cbc.card", via_account=account, dedup_key=key,
+                                     file_path=str(file), media_as_photo=True)
+                card.chain = [chain_step(info, reply_prev=True)]
+                await self._outbox(card)
+                return
             card = OutboundDraft(chat_id=chat, text="", rule="cbc.card", via_account=account, dedup_key=key,
                                  media_chat_id=media[0], media_msg_id=media[1],
                                  media_as_photo=row["how"] == design.HOW)
@@ -947,12 +969,17 @@ class CBContentModule(Module):
         for kind, table in (("text", "cbc.texts"), ("link", "cbc.links"), ("pic", "cbc.pics")):
             rows = await pool.fetch(
                 f"SELECT * FROM {table} WHERE card_chat IS DISTINCT FROM $1 AND (card_msg IS NOT NULL OR $2"
-                + (" OR src_account IS NOT NULL" if kind == "pic" else "") + ") ORDER BY id", chat, kind != "pic")
+                + (" OR src_account IS NOT NULL OR upload" if kind == "pic" else "") + ") ORDER BY id",
+                chat, kind != "pic")
             for row in map(dict, rows):
                 state = await self._card_state(kind, row, chat)
                 if state is not None:
                     if state is False and kind == "pic":
                         await self._lost_pic(row, chat)
+                        if row["upload"] and row["card_msg"] is None:  # not in the bank: the site says so
+                            await pool.execute("DELETE FROM cbc.pics WHERE id = $1 AND created_at = $2",
+                                               row["id"], row["created_at"])
+                            continue
                         if row["how"] == design.HOW:  # still needed: tried again (D-CBC-22)
                             await design.retry(pool, row["id"], _now().astimezone(ZoneInfo(self.cfg().timezone)).date(),
                                                _now() - DESIGN_AGAIN)
@@ -962,6 +989,8 @@ class CBContentModule(Module):
                     continue  # on its way
                 if kind in ("text", "link"):
                     await self._send_card(kind, row, members[0], chat)
+                elif row["card_msg"] is None and row["upload"]:
+                    await self._send_card("pic", row, members[0], chat)
                 elif row["card_msg"] is None:  # a picture of Content: read in the dialog of the bot (D-BOT-10)
                     if row["src_account"] in members:
                         await self._send_card("pic", row, row["src_account"], chat, (row["chat_id"], row["src_msg"]))
@@ -1049,6 +1078,8 @@ class CBContentModule(Module):
                design.HOW: f"файл из «{title}», Актуал матч",
                "forward": "переслано в CBC DB", "sent": "отправлено в CBC DB",
                "earlier": "добавлен до карточек"}.get(row["how"], row["how"])
+        if row.get("upload"):
+            how = "сайт, Content"
         names = {"text": "текст", "link": "ссылка"}
         what = f"{names.get(kind, 'изображение')} №{row['id']}"
         if row.get("title"):
@@ -1801,8 +1832,9 @@ class CBContentModule(Module):
                 raise Refused(f"{need} не состоит в «{tgt['title']}»" + (" и в cbc db" if media[0] else ""))
             account = ready[0][1]
             await self._set(run, account_id=account, target=chat)
-            markup = ({"inline": [[{"text": BUTTON, "url": run["button_url"], "style": "success"}]]}  # green
-                      if run["button_url"] else None)
+            button = {"text": run["button_text"] or BUTTON, "url": run["button_url"],
+                      "style": run["button_color"] or "success"}  # green, unless chosen on the site (D-CBC-25)
+            markup = {"inline": [[button]]} if run["button_url"] else None
             if accounts.get(account) == "bot":
                 entities = publish.for_bot(entities)  # an admin edits the custom emoji in right after (D-BOT-12)
             await self._outbox(OutboundDraft(
@@ -1882,7 +1914,7 @@ class CBContentModule(Module):
                     return  # the command or the edit of this post is still to come
         asked = edit.loads(run["edit_req"])
         values = {c: json.dumps(asked[c], ensure_ascii=False) if c in edit.JSON_COLUMNS else asked[c]
-                  for c in edit.COLUMNS}
+                  for c in edit.COLUMNS if c in asked}  # one asked for before an update has not all of them
         await self._set(run, **values, gen=run["gen"] + 1)
         # an edit asked for meanwhile is not lost: only the one that was read is cleared
         await self.svc.db.pool.execute("UPDATE cbc.runs SET edit_req = NULL WHERE id = $1 AND edit_req = $2::jsonb",

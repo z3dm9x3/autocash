@@ -25,6 +25,7 @@
     }
     return out;
   })();
+  const ACCESS = "access";  // the page «Доступы» in the place of an account
   const TYPE_PAUSE_MS = 700;  // a text is saved this long after the last key
   const acc = {data: null, current: null, param: ORDER[0].key, pending: null};
 
@@ -38,14 +39,10 @@
     return data;
   }
 
-  let toastTimer = null;
+  let last = null;  // one notice at a time here
   function toast(text, bad) {
-    const t = $("toast");
-    t.textContent = text;
-    t.className = "toast" + (bad ? " bad" : "");
-    t.hidden = false;
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { t.hidden = true; }, 2200);
+    last?.close();
+    last = window.toast(text, {bad: Boolean(bad)});
   }
 
   // A change goes at once. `keepView`: the view on the right stays as it is (a text being typed keeps its caret).
@@ -97,6 +94,33 @@
       b.onclick = () => window.App.go({page: "accounts", account: a.id});
       return b;
     }));
+    if (!window.App.boss) return;
+    const b = el("button", {type: "button", className: "nav2-item" + (acc.current === ACCESS ? " active" : "")},
+      el("span", {className: "nav2-title", textContent: "Доступы"}), el("span", {className: "nav2-sub", textContent: "роли и разделы"}));
+    b.onclick = () => window.App.go({page: "accounts", account: ACCESS});
+    $("acc-list").append(b);
+  }
+
+  // ---- «Доступы»: which role sees which section (D-WEB-11) ----------------------------------------------------
+  function drawAccess(data) {
+    const head = el("tr", {}, el("th", {textContent: "Роль"}), ...data.sections.map((s) => el("th", {textContent: s.title})));
+    const body = data.rows.map((r) => el("tr", {}, el("td", {textContent: r.title}), ...data.sections.map((s) => {
+      const box = toggle(r.open.includes(s.code), r.fixed, async (on, input) => {
+        input.disabled = true;
+        try {
+          drawAccess(await call("/api/access", {row: r.row, section: s.code, on}));
+          toast(`${r.title}: ${s.title} — ${on ? "включено" : "выключено"}`);
+        } catch (e) { toast(e.message, true); input.checked = !on; input.disabled = false; }
+      });
+      box.firstChild.setAttribute("aria-label", `${r.title}: ${s.title}`);
+      return el("td", {}, box);
+    })));
+    $("acc-panel").replaceChildren(
+      el("header", {className: "acc-head localbar"}, el("div", {className: "acc-title"}, el("h2", {textContent: "Доступы"}))),
+      el("section", {className: "switches access"}, el("table", {}, el("thead", {}, head), el("tbody", {}, ...body)),
+        el("p", {className: "hint", textContent: data.on
+          ? "Изменение действует сразу и пишется в logs. Строки admin и dev не меняются."
+          : "Сейчас вход по общему паролю, он открывает всё. Таблица начнёт действовать после /web tg on."})));
   }
 
   // ---- the pieces --------------------------------------------------------------------------------------------
@@ -341,7 +365,7 @@
       : "Сменить роль";
     if (a.kind === "bot") { b.disabled = true; return b; }
     b.disabled = false;
-    b.onclick = (e) => { e.stopPropagation(); roleMenu(a, b); };
+    b.onclick = (e) => { e.stopPropagation(); if (window.App.boss) roleMenu(a, b); else toast("Роли меняют только admin и dev", true); };
     return b;
   }
 
@@ -379,6 +403,13 @@
       acc.data = await call("/api/accounts");
     } catch (e) {
       $("acc-panel").replaceChildren(el("p", {className: "error pad", textContent: e.message}));
+      return;
+    }
+    if (acc.current === ACCESS && window.App.boss) {
+      list();
+      try { drawAccess(await call("/api/access")); } catch (e) {
+        $("acc-panel").replaceChildren(el("p", {className: "error pad", textContent: e.message}));
+      }
       return;
     }
     if (!current()) acc.current = acc.data.accounts.length ? acc.data.accounts[0].id : null;

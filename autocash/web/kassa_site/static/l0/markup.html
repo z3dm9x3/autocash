@@ -1,0 +1,484 @@
+<div id="tabsBar" class="tabs-bar">
+    <div class="tab active brand-title" data-tab="main">
+      <span class="brand-name">Web L0</span>
+      <span class="section-name" id="sectionTitle">База данных</span>
+      <button id="converterModeSwitch" class="converter-mode-switch retention-enabled" data-mode="retention" type="button" role="switch" aria-checked="true" title="Режим преобразователя" aria-label="Режим: Retention" hidden="">
+        <span class="converter-mode-thumb" aria-hidden="true"></span>
+        <span class="converter-mode-label" data-mode="tickets">Тикеты</span>
+        <span class="converter-mode-label" data-mode="reserves">Резервы</span>
+        <span class="converter-mode-label" data-mode="retention">Retention</span>
+      </button>
+      <button id="templateModeSwitch" class="converter-mode-switch template-mode-switch" data-mode="loading" type="button" role="switch" aria-checked="false" title="Режим шаблонов" aria-label="Шаблоны: Загрузка" hidden="">
+        <span class="converter-mode-thumb" aria-hidden="true"></span>
+        <span class="converter-mode-label" data-mode="standard">Стандартные</span>
+        <span class="converter-mode-label" data-mode="loading">Загрузка</span>
+      </button>
+      <button id="templateDownloadBtn" class="btn template-download-btn" type="button" title="Скачать текущие шаблоны по папкам" aria-label="Скачать текущие шаблоны по папкам" hidden="">↓</button>
+      <div id="templateFolderBar" class="template-folder-bar" hidden=""></div>
+      <button id="kassaModeSwitch" class="converter-mode-switch kassa-mode-switch" data-mode="all" type="button" role="switch" aria-checked="false" aria-label="Список касс: Все" hidden="">
+        <span class="converter-mode-thumb" aria-hidden="true"></span>
+        <span class="converter-mode-label" data-mode="all">Все</span>
+        <span class="converter-mode-label" data-mode="rucash">Rucash</span>
+        <span class="converter-mode-label" data-mode="account">Аккаунт</span>
+      </button>
+    </div>
+    <button id="commandListBtn" class="btn command-list-headbar-btn" type="button" hidden="">Список команд</button>
+    <div class="theme-headbar"><span class="theme-headbar-label">Тема:</span> <select id="themeSelect" class="btn theme-native-select" aria-hidden="true" tabindex="-1">
+        <option value="main" style="color:#ffcc00;background:#0b1220;">Main</option>
+        <option value="blue" style="color:#4f7cff;background:#0b1220;">Standart</option>
+        <option value="amoled" style="color:#2f7bff;background:#0b1220;">Standart Dark</option>
+        <option value="reddy" style="color:#d71920;background:#0b1220;">Reddy Style</option>
+        <option value="green" style="color:#3fbf5f;background:#0b1220;">Emerald</option>
+        <option value="blackred" style="color:#ff4048;background:#0b1220;">Ruby</option>
+        <option value="red" style="color:#ff5a5a;background:#0b1220;">Rage mode</option>
+        <option value="white" style="color:#ffffff;background:#0b1220;">Imperial</option>
+        <option value="lightneutral" style="color:#3b82f6;background:#0b1220;">Imperial Blue</option>
+        <option value="pink" style="color:#e96fa3;background:#0b1220;">Sakura</option>
+        <option value="nord" style="color:#88c0d0;background:#0b1220;">Nordic</option>
+        <option value="cyan" style="color:#12d6df;background:#0b1220;">Sea Dark</option>
+        <option value="teal" style="color:#2ee6b8;background:#0b1220;">Sea Light</option>
+        <option value="lightblue" style="color:#83b4ff;background:#0b1220;">Lightsky</option>
+        <option value="lightgreen" style="color:#8df0aa;background:#0b1220;">Hazy Fresh</option>
+        <option value="black" style="color:#d6d6d6;background:#0b1220;">Sunless Hole</option>
+        <option value="amber" style="color:#ffbf3d;background:#0b1220;">Amber</option>
+        <option value="yellow" style="color:#e6b84f;background:#0b1220;">Creepy</option>
+        <option value="purple" style="color:#a66cff;background:#0b1220;">Indigo</option>
+      
+      
+      </select>
+      <button id="themeSelectButton" class="btn theme-select-button" type="button" aria-haspopup="listbox" aria-expanded="false" style="--theme-option-color: #ffcc00;"><span class="theme-option-label" style="--theme-option-color:#ffcc00">Main</span></button>
+      <button id="settingsModeBtn" class="btn settings-mode-btn active" type="button" aria-pressed="true" title="Режим настройки" aria-label="Режим настройки" aria-disabled="false">⚙️</button>
+      <span id="kassaUnsyncBadge" class="kassa-unsync-badge synced" role="button" tabindex="0" title="Синхронизировано: 01.12.2026 14:29">синхронизировано</span>
+      <div id="themeSelectMenu" class="theme-select-menu" role="listbox" style="width: 122px; left: 1590.12px; top: 50px;" hidden=""><button type="button" class="theme-select-option active" data-theme-value="main" style="--theme-option-color: #ffcc00;"><span class="theme-option-label" style="--theme-option-color:#ffcc00">Main</span></button><button type="button" class="theme-select-option" data-theme-value="blue" style="--theme-option-color: #4f7cff;"><span class="theme-option-label" style="--theme-option-color:#4f7cff">Standart</span></button><button type="button" class="theme-select-option" data-theme-value="amoled" style="--theme-option-color: #2f7bff;"><span class="theme-option-label"><span style="color:#2f7bff">Standart</span> <span class="theme-word-dark">Dark</span></span></button><button type="button" class="theme-select-option" data-theme-value="reddy" style="--theme-option-color: #d71920;"><span class="theme-option-label" style="--theme-option-color:#d71920">Reddy <span style="color:#fff">Style</span></span></button><button type="button" class="theme-select-option" data-theme-value="green" style="--theme-option-color: #3fbf5f;"><span class="theme-option-label" style="--theme-option-color:#3fbf5f">Emerald</span></button><button type="button" class="theme-select-option" data-theme-value="blackred" style="--theme-option-color: #ff4048;"><span class="theme-option-label" style="--theme-option-color:#ff4048">Ruby</span></button><button type="button" class="theme-select-option" data-theme-value="red" style="--theme-option-color: #ff5a5a;"><span class="theme-option-label" style="--theme-option-color:#ff5a5a">Rage mode</span></button><button type="button" class="theme-select-option" data-theme-value="white" style="--theme-option-color: #ffffff;"><span class="theme-option-label" style="--theme-option-color:#ffffff">Imperial</span></button><button type="button" class="theme-select-option" data-theme-value="lightneutral" style="--theme-option-color: #3b82f6;"><span class="theme-option-label"><span style="color:#fff">Imperial</span> <span style="color:#3b82f6">Blue</span></span></button><button type="button" class="theme-select-option" data-theme-value="pink" style="--theme-option-color: #e96fa3;"><span class="theme-option-label" style="--theme-option-color:#e96fa3">Sakura</span></button><button type="button" class="theme-select-option" data-theme-value="nord" style="--theme-option-color: #88c0d0;"><span class="theme-option-label" style="--theme-option-color:#88c0d0">Nordic</span></button><button type="button" class="theme-select-option" data-theme-value="cyan" style="--theme-option-color: #12d6df;"><span class="theme-option-label" style="--theme-option-color:#12d6df">Sea Dark</span></button><button type="button" class="theme-select-option" data-theme-value="teal" style="--theme-option-color: #2ee6b8;"><span class="theme-option-label" style="--theme-option-color:#2ee6b8">Sea Light</span></button><button type="button" class="theme-select-option" data-theme-value="lightblue" style="--theme-option-color: #83b4ff;"><span class="theme-option-label" style="--theme-option-color:#83b4ff">Lightsky</span></button><button type="button" class="theme-select-option" data-theme-value="lightgreen" style="--theme-option-color: #8df0aa;"><span class="theme-option-label" style="--theme-option-color:#8df0aa">Hazy Fresh</span></button><button type="button" class="theme-select-option" data-theme-value="black" style="--theme-option-color: #d6d6d6;"><span class="theme-option-label" style="--theme-option-color:#d6d6d6">Sunless Hole</span></button><button type="button" class="theme-select-option" data-theme-value="amber" style="--theme-option-color: #ffbf3d;"><span class="theme-option-label" style="--theme-option-color:#ffbf3d">Amber</span></button><button type="button" class="theme-select-option" data-theme-value="yellow" style="--theme-option-color: #e6b84f;"><span class="theme-option-label" style="--theme-option-color:#e6b84f">Creepy</span></button><button type="button" class="theme-select-option" data-theme-value="purple" style="--theme-option-color: #a66cff;"><span class="theme-option-label" style="--theme-option-color:#a66cff">Indigo</span></button></div>
+    </div>
+  </div>
+
+  <div id="tabContent_main" class="tab-content active">
+    <div class="app">
+      <section class="layout">
+        <div id="converterView" class="view-panel hidden">
+          <div id="ticketWorkbench" class="workbench converter-workbench" hidden="">
+          <section class="tool-card">
+            <div class="section-head">
+              <h2>Исходный текст</h2>
+              <span class="copy-action" id="copyInputAction" role="button" tabindex="0">копировать</span>
+            </div>
+            <textarea id="inputText" class="input-area" spellcheck="false" placeholder="09.12 18:21 ID 1274382379, сумма 1000 рублей, Премьер, деньги не поступили на счет компании, код y7sq, транзакция 3474923627, реферал 8"></textarea>
+            <div class="input-warning"><button id="ticketLogBtn" class="ticket-log-open" type="button">логи</button><span>может содержать ошибки</span></div>
+          </section>
+
+          <section class="tool-card">
+            <div class="section-head center">
+              <h2>Тикет</h2>
+            </div>
+            <div class="ticket-stack">
+              <div class="ticket-title-wrap">
+                <pre id="ticketTitleOutput" class="result-box ticket-mini" aria-live="polite" title="Кликните, чтобы скопировать заголовок">RC П1 8326428091</pre>
+              </div>
+              <pre id="ticketOutput" class="result-box ticket-body" aria-live="polite" title="Кликните, чтобы скопировать готовый тикет">8326428091
+30.11.26 11:21:13
+3001
+Депозит
+1349261 Pulpy ФГ 225867</pre>
+              <div>
+                <p class="ticket-label">Строка</p>
+                <pre id="ticketLineOutput" class="result-box ticket-mini" aria-live="polite" title="Кликните, чтобы скопировать строку">8326428091 30.11.26 11:21:13 3001 Депозит 1349261 Pulpy ФГ 225867</pre>
+              </div>
+              <button id="youTrackParserBtn" class="btn primary yt-parser-btn" type="button"><span class="yt-label">Парсер YT</span></button>
+            </div>
+          </section>
+
+          <section class="tool-card fields-card">
+            <div class="section-head">
+              <h2>Поля</h2>
+              <div class="field-controls">
+                <label class="executor-select">Исполнитель:
+                  <select id="executorSelect" class="btn"><option value="Mr. Nobody">Mr. Nobody</option><option value="Alex">Alex</option><option value="Artem">Artem</option><option value="Denis">Denis</option><option value="Admin">Admin</option><option value="Oleg">Oleg</option></select>
+                </label>
+                <label class="executor-select direction-select">Направление:
+                  <select id="directionSelect" class="btn"><option value="Rucash">Rucash</option><option value="Самопоиск">Самопоиск</option><option value="СБ">СБ</option></select>
+                </label>
+                <span class="hint" id="fieldSummary"></span>
+              </div>
+            </div>
+            <div class="fields" id="fieldsView"><div class="field found copyable" role="button" tabindex="0" title="Кликните, чтобы скопировать поле"><div class="field-head"><b>ID / номер счета</b><button class="edit-field" type="button">Редактировать</button></div><span>8326428091</span></div><div class="field found copyable" role="button" tabindex="0" title="Кликните, чтобы скопировать поле"><div class="field-head"><b>Дата время</b><button class="edit-field" type="button">Редактировать</button></div><span>30.11.26 11:21:13</span></div><div class="field found copyable" role="button" tabindex="0" title="Кликните, чтобы скопировать поле"><div class="field-head"><b>Сумма</b><button class="edit-field" type="button">Редактировать</button></div><span>3001</span></div><div class="field found copyable" role="button" tabindex="0" title="Кликните, чтобы скопировать поле"><div class="field-head"><b>Тип кейса</b><button class="edit-field" type="button">Редактировать</button></div><span>Депозит</span></div><div class="field found copyable" role="button" tabindex="0" title="Кликните, чтобы скопировать поле"><div class="field-head"><b>Касса</b><button class="edit-field" type="button">Редактировать</button></div><span>1349261 Pulpy ФГ 225867</span></div></div>
+          </section>
+          </div>
+          <div id="reserveWorkbench" class="workbench converter-workbench" hidden="">
+          <section class="tool-card">
+            <div class="section-head">
+              <h2>Исходный текст</h2>
+              <span class="copy-action" id="copyReserveInputAction" role="button" tabindex="0">копировать</span>
+            </div>
+            <textarea id="reserveInputText" class="input-area" spellcheck="false" placeholder="Строка резерва или заявка депозита. Можно добавить ID/причину отдельной строкой."></textarea>
+              <div class="field" style="flex:0 0 auto;margin-top:8px;min-height:54px;"><div class="field-head"><b>ID игрока</b></div><input id="reservePlayerIdExtra" class="kc-field-input" placeholder="ID игрока" /></div>
+            <div class="input-warning">строка или заявка резерва</div>
+          </section>
+
+          <section class="tool-card">
+            <div class="section-head reserve-output-head">
+              <h2>Резерв</h2>
+              <button id="reserveOutputModeSwitch" class="converter-mode-switch reserve-output-mode-switch" data-mode="sb" type="button" role="switch" aria-checked="false" title="Формат вывода резерва" aria-label="Формат: Хищения">
+                <span class="converter-mode-thumb" aria-hidden="true"></span>
+                <span class="converter-mode-label" data-mode="sb">Хищения</span>
+                <span class="converter-mode-label" data-mode="ticket">Тикет</span>
+                <span class="converter-mode-label" data-mode="useradmin">Useradmin</span>
+              </button>
+            </div>
+            <div class="ticket-stack">
+              <div class="ticket-title-wrap">
+                <pre id="reserveTitleOutput" class="result-box ticket-mini" aria-live="polite" title="Кликните, чтобы скопировать заголовок резерва">15.12 [Резерв] Pulpy 3001 руб</pre>
+              </div>
+              <pre id="reserveOutput" class="result-box ticket-body" aria-live="polite" title="Кликните, чтобы скопировать резерв">Здравствуйте! Можем ли поставить резерв на сумму 3001 рубль у игрока 1679125207 по транзакции 8326428091 от 30.11.26 11:21:13 в пользу кассы 1349261 Москва - Pulpy
+ФГ 225867?
+Причина — игрок прислал фейковый чек</pre>
+              <div>
+                <p class="ticket-label">Строка</p>
+                <pre id="reserveLineOutput" class="result-box ticket-mini" aria-live="polite" title="Кликните, чтобы скопировать строку резерва">1679125207 30.11.26 11:21:13 3001 [Резерв] 1349261 Pulpy ФГ 225867</pre>
+              </div>
+              <button id="reserveYouTrackParserBtn" class="btn primary yt-parser-btn" type="button"><span class="yt-label">Парсер YT</span></button>
+            </div>
+          </section>
+
+          <section class="tool-card fields-card">
+            <div class="section-head">
+              <h2>Поля</h2>
+              <div class="field-controls">
+                <label class="executor-select">Исполнитель:
+                  <select id="reserveExecutorSelect" class="btn"><option value="Mr. Nobody">Mr. Nobody</option><option value="Alex">Alex</option><option value="Artem">Artem</option><option value="Denis">Denis</option><option value="Admin">Admin</option><option value="Oleg">Oleg</option></select>
+                </label>
+                <label class="executor-select direction-select">Направление:
+                  <select id="reserveDirectionSelect" class="btn" disabled=""><option value="СБ">СБ</option></select>
+                </label>
+                <span class="hint" id="reserveFieldSummary"></span>
+              </div>
+            </div>
+            <div class="fields" id="reserveFieldsView"><div class="field found copyable" role="button" tabindex="0" title="Кликните, чтобы скопировать поле"><div class="field-head"><b>ID игрока</b><button class="edit-field" type="button">Редактировать</button></div><span>1679125207</span></div><div class="field found copyable" role="button" tabindex="0" title="Кликните, чтобы скопировать поле"><div class="field-head"><b>Сумма</b><button class="edit-field" type="button">Редактировать</button></div><span>3 001,40</span></div><div class="field found copyable" role="button" tabindex="0" title="Кликните, чтобы скопировать поле"><div class="field-head"><b>Код валюты</b><button class="edit-field" type="button">Редактировать</button></div><span>RUB</span></div><div class="field found copyable" role="button" tabindex="0" title="Кликните, чтобы скопировать поле"><div class="field-head"><b>Транзакция</b><button class="edit-field" type="button">Редактировать</button></div><span>8326428091</span></div><div class="field found copyable" role="button" tabindex="0" title="Кликните, чтобы скопировать поле"><div class="field-head"><b>Дата время</b><button class="edit-field" type="button">Редактировать</button></div><span>30.11.26 11:21:13</span></div><div class="field found copyable" role="button" tabindex="0" title="Кликните, чтобы скопировать поле"><div class="field-head"><b>Комбо кассы</b><button class="edit-field" type="button">Редактировать</button></div><span>1349261 Pulpy ФГ 225867</span></div><div class="field found copyable" role="button" tabindex="0" title="Кликните, чтобы скопировать поле"><div class="field-head"><b>Номер кассы</b><button class="edit-field" type="button">Редактировать</button></div><span>1349261</span></div><div class="field found copyable" role="button" tabindex="0" title="Кликните, чтобы скопировать поле"><div class="field-head"><b>Название кассы</b><button class="edit-field" type="button">Редактировать</button></div><span>Pulpy</span></div><div class="field found copyable" role="button" tabindex="0" title="Кликните, чтобы скопировать поле"><div class="field-head"><b>ФГ</b><button class="edit-field" type="button">Редактировать</button></div><span>225867</span></div><div class="field found copyable" role="button" tabindex="0" title="Кликните, чтобы скопировать поле"><div class="field-head"><b>Причина</b><button class="edit-field" type="button">Редактировать</button></div><span>Игрок прислал фейковый чек</span></div></div>
+          </section>
+          </div>
+          <div id="retentionWorkbench" class="workbench converter-workbench">
+            <section class="tool-card">
+              <div class="section-head">
+                <h2>Исходный текст</h2>
+                <span class="copy-action" id="copyRetentionInputAction" role="button" tabindex="0">копировать</span>
+              </div>
+              <textarea id="retentionInputText" class="input-area" spellcheck="false" placeholder="Вставьте заявку на выдачу реферальной награды"></textarea>
+              <div class="input-warning">Retention · реферальная награда</div>
+            </section>
+
+            <section class="tool-card">
+              <div class="section-head center" style="flex-direction:column;gap:8px;">
+                <h2>Retention</h2>
+                <button id="retentionKindSwitch" class="converter-mode-switch retention-kind-switch" data-mode="freebet" type="button" role="switch" aria-checked="false" title="Тип начисления">
+                  <span class="converter-mode-thumb" aria-hidden="true"></span>
+                  <span class="converter-mode-label" data-mode="freebet">Фрибет</span>
+                  <span class="converter-mode-label" data-mode="freespin">Фриспин</span>
+                </button>
+              </div>
+              <div class="ticket-stack">
+                <div class="ticket-title-wrap">
+                  <pre id="retentionTitleOutput" class="result-box ticket-mini" aria-live="polite" title="Кликните, чтобы скопировать заголовок">Запрос для:  Mobcash</pre>
+                </div>
+                <pre id="retentionOutput" class="result-box ticket-body" aria-live="polite" title="Кликните, чтобы скопировать тикет" data-copy-text="1369245901
+**2. Гео: РФ**
+**3. Валюта:** *RUB*
+**4. Сумма: 480**
+**5.** **FS:** 15 с вейджером 15
+**6. Слот: Sweeet Bonanza 1000**
+**7. Срок действия:** с 01.12 по 08.12
+**8. Причина выдачи**: Прохождение нового уровня в реф программе Rucash"><strong>1. id: 1369245901</strong>
+<strong>2. Гео: РФ</strong>
+<strong>3. Валюта:</strong> <em>RUB</em>
+<strong>4. Сумма: 480</strong>
+<strong>5.</strong> <strong>FS:</strong> 15 с вейджером 15
+<strong>6. Слот: Sweeet Bonanza 1000</strong>
+<strong>7. Срок действия:</strong> с 01.12 по 08.12
+<strong>8. Причина выдачи</strong>: Прохождение нового уровня в реф программе Rucash</pre>
+                <div>
+                  <p class="ticket-label">Строка</p>
+                  <pre id="retentionLineOutput" class="result-box ticket-mini" aria-live="polite" title="Кликните, чтобы скопировать строку">165 1369245901 FS 480 01.12 по 08.12</pre>
+                </div>
+                <button id="retentionYouTrackParserBtn" class="btn primary yt-parser-btn" type="button"><span class="yt-label">Парсер YT</span></button>
+              </div>
+            </section>
+
+            <section class="tool-card fields-card">
+              <div class="section-head"><h2>Поля</h2><span class="hint" id="retentionFieldSummary"></span></div>
+              <div class="fields" id="retentionFieldsView"><div class="field found copyable"><div class="field-head"><b>Номер заявки</b></div><span>165</span></div><div class="field found copyable"><div class="field-head"><b>Melbet ID</b></div><span>1369245901</span></div><div class="field found copyable"><div class="field-head"><b>Тип награды</b></div><span>Фриспин</span></div><div class="field found copyable"><div class="field-head"><b>Бонус из заявки</b></div><span>375</span></div><div class="field found copyable"><div class="field-head"><b>Сумма начисления</b></div><span>480</span></div><div class="field found copyable"><div class="field-head"><b>Количество FS</b></div><span>15</span></div></div>
+            </section>
+          </div>
+        </div>
+
+        <div id="templatesView" class="view-panel hidden">
+          <div class="templates-layout">
+            <div class="tpl-toolbar">
+              <input id="templateSearch" class="tpl-search" placeholder="Поиск по шаблонам...">
+              <div id="templateEditWrap" class="template-edit-wrap">
+                <button id="chooseDirBtn" class="btn" type="button" aria-haspopup="menu" aria-expanded="false">Загрузить файлы</button>
+                <div id="templateEditMenu" class="template-edit-menu" role="menu" hidden="">
+                  <button id="restoreStandardTemplatesBtn" class="btn" type="button" role="menuitem">Очистить</button>
+                  <button id="setStandardTemplatesBtn" class="btn" type="button" role="menuitem">Задать стандартные</button>
+                </div>
+              </div>
+              <input id="dirInput" type="file" webkitdirectory="" directory="" multiple="" style="display:none">
+            </div>
+            <div class="tpl-menu" id="templateMenu"></div>
+            <div class="template-load-track"><div id="templateLoadBar" class="template-load-bar"></div></div>
+            <div id="fallbackMsg" class="fallback" style="display:none">Не удалось загрузить директорию</div>
+            <div class="tpl-board-wrap" id="templateBoardWrap">
+              <div id="templateBoard" class="tpl-board"></div>
+            </div>
+          </div>
+        </div>
+
+        <div id="kassaCheckerView" class="view-panel hidden">
+          <div class="kc-layout">
+            <div class="kc-toolbar">
+              <input id="kassaSearch" class="kc-search" placeholder="Введите название, номер или ФГ">
+              <button id="kassaAddBtn" class="btn" type="button">Добавить кассу</button>
+              <button id="kassaHelpBtn" class="btn kc-help-btn" type="button" title="Правила базы данных">?</button>
+              <button id="kassaLoadBtn" class="btn" type="button">Загрузить базу данных</button>
+              <input type="file" id="kassaFileInput" accept=".txt,.csv,.xlsx,.xls" hidden="">
+            </div>
+            <div class="thin-load-track"><div id="kassaLoadBar" class="thin-load-bar" style="width: 0px;"></div></div>
+            <div class="kc-container">
+              <div class="kc-results" id="kassaResults"></div>
+              <div class="kc-details" id="kassaDetails"></div>
+            </div>
+          </div>
+        </div>
+
+        <div id="knowledgeBaseView" class="view-panel">
+          <div class="database-layout">
+            <div class="database-toolbar">
+              <button id="createDatabaseCardBtn" class="btn primary" type="button">Создать карточку</button>
+              <button id="editDatabaseCardBtn" class="btn database-edit-btn" type="button" title="Редактировать карточку">✎</button>
+            </div>
+            <div class="thin-load-track"><div id="databaseLoadBar" class="thin-load-bar" style="transition: opacity 0.2s; width: 0px;"></div></div>
+            <div id="databaseCardsGrid" class="database-grid"><div class="database-card" data-card-type="link" role="button" tabindex="0"><b>Таблица RUCASH</b><p>https://docs.google.com/spreadsheets/d/16sdeZgFlQjtllEocr9lVX6giwCst9RoIwQuSfN3hC1A/edit?resourcekey=&amp;pli=1&amp;gid=2033610307#gid=2033610307</p><span>🔗</span></div><div class="database-card" data-card-type="link" role="button" tabindex="0"><b>Ежедневный отчет</b><p>https://docs.google.com/forms/d/e/1FAIpQLSdUxBHS81o9Mg2afLWGjP81ygJ3AUJxrbu6HMxTwMITLUkvKA/viewform?usp=header</p><span>🔗</span></div><div class="database-card" data-card-type="link" role="button" tabindex="0"><b>YouTrack</b><p>https://youtrack.office.lan/agiles/94-6767/</p><span>🔗</span></div><div class="database-card" data-card-type="link" role="button" tabindex="0"><b>Таблица Аккаунтеров</b><p>https://nc.office.lan/f/18028308</p><span>🔗</span></div><div class="database-card" data-card-type="link" role="button" tabindex="0"><b>Таблица Polygon</b><p>https://docs.google.com/spreadsheets/d/1gWqB6P2uAhjEos0QTDZ6pyH52KfyZgFOknwDWWcEZqg/edit?usp=sharing</p><span>🔗</span></div><div class="database-card" data-card-type="link" role="button" tabindex="0"><b>Зеркала Mel</b><p>https://lnk.reddy.team/chat/1183492</p><span>🔗</span></div><div class="database-card" data-card-type="link" role="button" tabindex="0"><b>Список касс</b><p>https://docs.google.com/spreadsheets/d/1igGviRoajbrlQugh1mf8vMS7z1Tyyzan4NYowZlqnj8/edit?pli=1&amp;gid=0#gid=0</p><span>🔗</span></div></div>
+          </div>
+        </div>
+
+        <div id="afterburnerView" class="view-panel hidden">
+          <div class="ab-layout">
+            <div class="ab-settings-panel">
+              <div class="ab-header">Kassa Afterburner</div>
+              <button id="toggleDepositWithdraw" data-click-call="toggleDepositWithdraw" type="button">Депозит</button>
+              <input type="text" placeholder="Строка состояния" id="statusRow" readonly="">
+              <input type="text" placeholder="ID Тикета" id="ticketId" readonly="">
+              <textarea id="ticketTextInput" rows="8" placeholder="Вставьте текст тикета...
+
+ID игрока
+Дата и время
+Сумма
+Тип тикета
+Касса"></textarea>
+              <button data-click-call="generateFromText" type="button">Сгенерировать из текста</button>
+              <div id="depositFields" class="ab-field-group" style="display: block;">
+                <input type="text" placeholder="ID игрока" id="playerId">
+                <input type="number" placeholder="Сумма" id="amount">
+                <input type="text" placeholder="Касса" id="cashbox">
+                <input type="text" placeholder="Дата и время" id="datetime">
+              </div>
+              <div id="withdrawFields" class="ab-field-group" style="display:none;">
+                <input type="text" placeholder="ID игрока" id="playerIdWithdraw">
+                <input type="text" placeholder="Код вывод" id="withdrawCode">
+                <input type="number" placeholder="Сумма" id="amountWithdraw">
+                <input type="text" placeholder="Касса" id="cashboxWithdraw">
+                <input type="text" placeholder="Дата и время" id="datetimeWithdraw">
+              </div>
+              <select id="priority">
+                <option>Низкий</option>
+                <option>Средний</option>
+                <option>Высокий</option>
+                <option>Критический</option>
+                <option>Максимальный</option>
+              </select>
+              <select id="status">
+                <option>Новый</option>
+                <option>В работе</option>
+                <option>Ускорено</option>
+                <option>Одобрено</option>
+                <option>Решено</option>
+                <option>Финализация</option>
+                <option>Отказано</option>
+                <option>В апелляции</option>
+                <option>Ожидание ответа от клиента</option>
+                <option>Ожидание ответа от платёжной системы</option>
+                <option>Ожидание ответа от контрагента</option>
+                <option>Ожидание ответа от администратора</option>
+                <option>Ожидание ответа от службы безопасности Melbet</option>
+                <option>Ожидание ответа</option>
+              </select>
+              <div class="ab-progress-row">
+                <input type="range" id="progress" min="0" max="100" value="0" data-input-call="updateProgressValue">
+                <input type="text" id="progressValue" class="progress-value" value="0" data-input-call="updateProgressFromInput" data-blur-call="addPercentageSymbol">
+              </div>
+              <label for="progressColor">Цвет шкалы прогресса:</label>
+              <input type="color" id="progressColor" value="#00b300" data-change-call="updateProgressBarColor">
+              <button data-click-call="generateRandomData" type="button">Рандомные данные</button>
+              <button data-click-call="generateRequest" type="button">Сгенерировать</button>
+              <div class="thin-load-track"><div id="afterburnerLoadBar" class="thin-load-bar" style="transition: opacity 0.2s; width: 0px;"></div></div>
+              <button data-click-call="clearAllFields" type="button">Очистить все поля</button>
+              <button data-click-call="clearRequestCard" type="button">Очистить карточку заявки</button>
+              <button id="openConsoleBtn" class="console-btn" type="button">Console</button>
+            </div>
+            <div class="ab-output" id="contentArea">
+              <div class="ticket-checks">
+                <div class="ticket-check">
+                  <input type="text" id="ticketKeyStatusRow" placeholder="Введите ключ">
+                  <button data-click-call="checkKeyTicket" type="button">Получить строку</button>
+                </div>
+                <div class="ticket-check">
+                  <input type="text" id="ticketStatusRow" placeholder="Введите строку состояния">
+                  <button data-click-call="checkTicket" type="button">Проверить по строке</button>
+                </div>
+              </div>
+              <div class="frame" id="requestFrame">
+                <div class="data-field"><span>ID Тикета:</span><span id="displayTicketId">3Tyrdx</span></div>
+                <div class="data-field"><span>Тип заявки:</span><span id="displayRequestType">Депозит</span></div>
+                <div class="data-field"><span>ID Игрока:</span><span id="displayPlayerId">1212419405</span></div>
+                <div class="data-field" id="withdrawCodeField" style="display: none;"><span>Код вывода:</span><span id="displayWithdrawCode">-</span></div>
+                <div class="data-field"><span>Сумма:</span><span id="displayAmount">450</span></div>
+                <div class="data-field"><span>Касса:</span><span id="displayCashbox">Matrix Pay</span></div>
+                <div class="data-field"><span>Дата и время:</span><span id="displayDatetime">15.05.26 22:09</span></div>
+                <div class="data-field"><span>Приоритет:</span><span id="displayPriority" class="high-priority">Высокий</span></div>
+                <div class="data-field"><span>Статус:</span><span id="displayStatus">Решено</span></div>
+                <div class="progress" id="progressBarContainer"><div class="progress-bar" id="progressBar" style="width: 87.5207%; background-color: rgb(247, 215, 2);"></div></div>
+              </div>
+              <div class="buttons-container">
+                <div class="button-group">
+                  <button data-click-call="sendMoney" type="button">Отправить деньги игроку</button>
+                  <button data-click-call="blockPlayer" type="button">Заблокировать игрока</button>
+                  <button data-click-call="closeRequest" type="button">Закрыть обращение</button>
+                </div>
+                <div class="color-buttons" aria-label="Цвет прогресса">
+                  <button data-click-call="changeProgressBarColor" data-arg="#00b300" class="color-circle green" type="button" title="Зелёный"></button>
+                  <button data-click-call="changeProgressBarColor" data-arg="#ffcc00" class="color-circle yellow" type="button" title="Жёлтый"></button>
+                  <button data-click-call="changeProgressBarColor" data-arg="#0099ff" class="color-circle blue" type="button" title="Синий"></button>
+                  <button data-click-call="changeProgressBarColor" data-arg="#ff0000" class="color-circle red" type="button" title="Красный"></button>
+                  <button data-click-call="changeProgressBarColor" data-arg="#800080" class="color-circle purple" type="button" title="Фиолетовый"></button>
+                </div>
+              </div>
+              <div class="comments-container"><div class="header">Console</div><div class="console-panel"><div id="consoleOutput"><div class="console-line">Rucash Support System [Ver. WEB 3.2]</div><div class="console-line">RUCASH WEB Afterburner&gt; boot --local</div><div class="console-line">app version: 2.02.3 | date: 2026.10.23</div><div class="console-line">cash-desk database: Версия базы 26.12.07</div><div class="console-line">support core: loaded</div><div class="console-line">manual automation channel: ready</div><div class="console-line">active theme: Main</div><div class="console-line">type help for local commands.</div><div class="console-line">RUCASH&gt; retention</div><div class="console-line">retention mode unlocked</div></div><div class="console-input-row"><span class="console-prompt">RUCASH&gt;</span><input id="consoleInput" class="console-input" autocomplete="off" spellcheck="false"></div></div></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <aside class="panel" id="typeDock">
+        <div>
+          
+          <h3 id="sidebarBrand"><span>Web L0 3.1</span><span id="sidebarVersion" class="app-version" title="2026.10.23">2.02.3</span></h3>
+          <div class="side-nav">
+            <button class="btn" id="navTemplatesBtn" type="button" data-view="templates" data-settings-hidden="0">Шаблоны</button>
+            <button class="btn" id="navConverterBtn" type="button" data-view="converter" data-settings-hidden="0">Создать Тикет</button>
+            <div class="kassa-nav-wrap">
+              <button class="btn" id="navKassaCheckerBtn" type="button" data-view="kassa" data-settings-hidden="0">Список касс</button>
+              <span id="kassaDbVersionBadge" class="kassa-db-version-badge" hidden="">26.12.01</span>
+            </div>
+          <button class="btn active primary" id="navKnowledgeBtn" type="button" data-view="knowledge" data-settings-hidden="0">База данных</button>
+            <button class="btn" id="navAfterburnerBtn" type="button" data-view="afterburner" data-settings-hidden="0">Afterburner</button>
+          </div>
+        </div>
+        <details class="settings" id="settingsPanel" open="">
+          <summary>Настройки</summary>
+          <button id="toggleTemplateTagsBtn" class="btn" type="button">Показать теги <span class="indicator on"></span></button>
+          <button id="toggleTemplateSearchModeBtn" class="btn" type="button">Поиск: <span id="templateSearchModeLabel">Расширенный</span></button>
+        </details>
+        <div id="templateExpandSlot" class="template-expand-slot" aria-hidden="true">
+          <button id="toggleTemplateExpandBtn" class="btn" type="button">Развернуть шаблоны <span class="indicator off"></span></button>
+        </div>
+        <details class="notes" id="notesSection" open="">
+          <summary>Блокнот</summary>
+          <textarea id="notesArea" placeholder="Ваши заметки..." spellcheck="false" data-command-mode="0"></textarea>
+        </details>
+      </aside>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="databaseModal" hidden="">
+    <div class="database-modal" role="dialog" aria-modal="true" aria-labelledby="databaseModalTitle">
+      <div class="section-head">
+        <h2 id="databaseModalTitle">Редактирование: 🔗</h2>
+        <button id="closeDatabaseModalBtn" class="btn" type="button">Закрыть</button>
+      </div>
+      <div class="database-type-grid" id="databaseTypeGrid" hidden="">
+        <button class="btn" type="button" data-card-type="link">🔗</button>
+        <button class="btn" type="button" data-card-type="text">📝</button>
+        <button class="btn" type="button" data-card-type="file">📎</button>
+      </div>
+      <form class="database-form" id="databaseCardForm">
+        <input id="databaseCardTitle" type="text" autocomplete="off" placeholder="Название">
+        <textarea id="databaseCardContent" hidden="" placeholder="Содержание"></textarea>
+        <input id="databaseCardAddress" type="text" autocomplete="off" placeholder="Адрес">
+        <input id="databaseCardFile" type="file" hidden="">
+        <label id="databaseCardFileLabel" class="btn" for="databaseCardFile" hidden="">Загрузить</label>
+        <span id="databaseCardFileName" class="database-file-name"></span>
+        <div class="database-actions">
+          <button class="btn primary" type="submit">Сохранить</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="kassaHelpModal" hidden="">
+    <div class="database-modal wide" role="dialog" aria-modal="true" aria-labelledby="kassaHelpTitle">
+      <div class="section-head">
+        <h2 id="kassaHelpTitle">Правила базы данных касс</h2>
+        <button id="closeKassaHelpBtn" class="btn" type="button">Закрыть</button>
+      </div>
+      <h3>TXT с разделителем</h3>
+      <p>Одна касса - одна строка. Первое слово это номер, затем название кассы до символа <b>|</b>. После <b>|</b> каждое следующее слово идет по порядку: номер ФГ, тип, менеджер, гео, валюта, контакты.</p>
+      <pre>19422 Zen Cash | 637312 AC Юрий UZ UZS @uzs_cash
+20031 Diamond Pay | FG2 RC Vlad_G RU RUB @diamond_bot</pre>
+      <h3>XLSX / CSV</h3>
+      <p>Для обычной таблицы поддерживается порядок: номер, название, метка, менеджер, ФГ, гео, контакты. Для таблицы аккаунтеров включена <span class="kassa-help-special-word">особая</span> логика чтения.</p>
+      <pre>1335429 Hover Cash AC Юрий 637312 UZ @uzs_cash</pre>
+      <p>Поиск смотрит по номеру, названию, метке, менеджеру, ФГ, гео, валюте и контактам. Team Cash из таблицы аккаунтеров не переносится в карточку кассы.</p>
+      <button id="kassaMelbetMoreBtn" class="kassa-help-more" type="button">Показать больше</button>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="kassaMelbetHelpModal" hidden="">
+    <div class="database-modal wide" role="dialog" aria-modal="true" aria-labelledby="kassaMelbetHelpTitle">
+      <div class="section-head">
+        <h2 id="kassaMelbetHelpTitle">Логика чтения таблицы Account</h2>
+        <button id="closeKassaMelbetHelpBtn" class="btn" type="button">Закрыть</button>
+      </div>
+      <p>Рабочими считаются листы аккаунтеров. Имя листа становится менеджером для всех активных касс внутри этого листа.</p>
+      <ul class="kassa-help-list">
+        <li>Берутся поля: номер кассы, название кассы, номер ФГ, структура, дата начала работы и контакты.</li>
+        <li>Структура разбирается на гео и валюту. Например, <b>Узбекистан UZS</b> даст гео <b>UZ</b> и валюту <b>UZS</b>.</li>
+        <li>Контакты собираются из колонок <b>Контактные данные</b>, <b>ТГ бот</b>, <b>Канал в тг</b>. Каждый @username, t.me-ссылка, телефон или ID сохраняется отдельным контактом.</li>
+        <li>Лист <b>Удаленные кассы</b> сразу переносится в архив.</li>
+        <li>Разделы внутри листа распознаются по строкам <b>НЕАКТИВНЫЕ - УДАЛЕНЫ</b> и <b>АКТИВНЫЕ</b>. Неактивные строки уходят в архив, активные остаются в основной базе.</li>
+      </ul>
+      <pre>Итоговая строка в карточке:
+Номер Название Метка Менеджер ФГ Гео Контакты</pre>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="commandListModal" hidden="">
+    <div class="database-modal wide" role="dialog" aria-modal="true" aria-labelledby="commandListTitle">
+      <div class="section-head">
+        <h2 id="commandListTitle">Список команд</h2>
+        <button id="closeCommandListBtn" class="btn" type="button">Закрыть</button>
+      </div>
+      <pre id="commandListBody" class="command-list-body"></pre>
+    </div>
+  </div>
+
+  <div class="ticket-log-backdrop" id="ticketLogBackdrop" hidden="">
+    <aside class="ticket-log-panel" role="dialog" aria-modal="true" aria-labelledby="ticketLogTitle">
+      <div class="ticket-log-head">
+        <h2 id="ticketLogTitle">Логи поиска</h2>
+        <button id="ticketLogCloseBtn" class="ticket-log-close" type="button">×</button>
+      </div>
+      <div id="ticketLogBody" class="ticket-log-body"></div>
+      <div id="ticketLogInfo" class="ticket-log-info">Кликните по числу или названию, чтобы увидеть объяснение.</div>
+    </aside>
+  </div>
+
+  <div class="toast" id="copyStatus" aria-live="polite">обновление данных</div>
+  <div class="toast settings-mode-toast" hidden id="settingsModeToast" aria-live="polite">Режим настройки</div>

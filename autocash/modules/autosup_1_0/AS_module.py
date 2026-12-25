@@ -24,10 +24,13 @@ from pydantic import BaseModel
 
 from autocash import platform
 from autocash.core import logcard
+from autocash.core.commands.rights import deny
 from autocash.core.outbox.OBX_internal import FAILED_PROTOCOL
 from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.core.pool import hours as AS_accounts
 from autocash.core.pool import switches as pool_switches
+from autocash.core.telegram.api import RawEvent
+from autocash.core.trace.codes import Reason, Status
 from autocash.modules.api import Context, Event, Module, Services
 from autocash.modules.autosup_1_0 import AS_api, AS_debug, AS_directory, AS_drive, AS_locks, AS_receipt
 from autocash.modules.autosup_1_0.AS_engine import Engine, fields_of
@@ -90,10 +93,16 @@ class Autosup10Module(Module):
     timeout_s: ClassVar[float] = 15.0  # handle(): a dialog waits for its own lock only (TZ-06)
     # A message to the player that the Outbox could not send at all (TZ-09): the appeal goes to the operator.
     protocols: ClassVar[list[str]] = [FAILED_PROTOCOL]
-    commands: ClassVar[list[str]] = list(AS_debug.COMMANDS)  # /asd - the debug mode, in private dialogs (D-AS-30)
+    # /asd - the debug mode, in private dialogs (D-AS-30); /drive on|off - the test drive in the group cbc (D-AS-53).
+    commands: ClassVar[list[str]] = [*AS_debug.COMMANDS, AS_drive.COMMAND]
+    subscriptions: ClassVar[list[str]] = [f"command.{AS_drive.COMMAND}"]
+    commands_any_chat: ClassVar[list[str]] = [AS_drive.COMMAND]
+    commands_logs_chat: ClassVar[list[str]] = [AS_drive.COMMAND]
+    express_path: ClassVar[bool] = True  # the messages of the bots in cbc as each account has them (AS_drive.Seen)
 
     def __init__(self) -> None:
         self._switches: pool_switches.Switches | None = None
+        self.seen = AS_drive.Seen()
         self.directory = AS_directory.Directory()
         self.engine = Engine(self)
         self.debug = AS_debug.Debug(self)
@@ -121,6 +130,9 @@ class Autosup10Module(Module):
         return self._switches.get(account_id, "autosup", account_id in self.cfg().accounts)
 
     async def start(self) -> None:
+        # The test drive in the group cbc: off by default, turned on by hand only (D-AS-53).
+        await self.svc.switches.register(AS_drive.SWITCH, title="Тестовый привод в cbc", default=False, site=False,
+                                         module="AS1")
         await self.reload()
         await self.debug.load()
         AS_api.bind(self)  # the bot (BS) leads its appeals through this engine
@@ -297,9 +309,29 @@ class Autosup10Module(Module):
     def _card(self, text: str) -> None:
         self.svc.notify(logcard.card("AS1", text, logcard.NOTICE))
 
+    # ---- the test drive -------------------------------------------------------------------------------------------
+    def express(self, event: RawEvent, origin: str, received: float) -> None:
+        AS_drive.note(self, event, received)
+
+    async def _drive_command(self, event: Event, ctx: Context) -> None:
+        """/drive on | off, /drive - the state (the rights and the places of /web)."""
+        rec = event.record
+        if rec.origin == "system" or rec.source != "live":
+            return
+        rt = self.svc.runtime()
+        if rt.directory.user_role(rec.sender_id) not in AS_drive.COMMAND_ROLES:
+            deny(self.svc.notify, rt, rec.sender_id, rec.chat_id, AS_drive.COMMAND)  # the chat gets nothing (D-RM-8)
+            ctx.finish(Status.CANCELLED, Reason.ACCESS_DENIED)
+            return
+        ctx.reply(await AS_drive.command(self, rec.text or "", rec.sender_id or 0),
+                  rule=f"command.{AS_drive.COMMAND}", kind="command_reply")
+
     # ---- intake -------------------------------------------------------------------------------------------------
     async def handle(self, event: Event, ctx: Context) -> None:
         rec = event.record
+        if event.msg_type == f"command.{AS_drive.COMMAND}":
+            await self._drive_command(event, ctx)
+            return
         if rec.chat_id <= 0 or rec.event != "new" or rec.source == "backfill":
             return
         if self.svc.accounts().get(rec.account_id) == "bot":

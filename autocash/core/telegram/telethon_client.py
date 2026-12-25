@@ -30,9 +30,11 @@ from telethon.sessions import StringSession
 from autocash.core.telegram.api import (
     CLEAR_REACTION,
     ChatKind,
+    CustomEmoji,
     DialogInfo,
     Difference,
     DifferenceTooLong,
+    EmojiSet,
     EventHandler,
     EventKind,
     FloodWait,
@@ -543,7 +545,7 @@ class TelethonClient:
                 raise TelegramError("FILE_GONE", f"no file {path}")
             name = os.path.basename(path)
             uploaded = await client.upload_file(path, file_name=name)
-            media = types.InputMediaUploadedDocument(
+            media = types.InputMediaUploadedPhoto(file=uploaded) if as_photo else types.InputMediaUploadedDocument(
                 file=uploaded, mime_type=mimetypes.guess_type(name)[0] or "application/octet-stream",
                 attributes=[types.DocumentAttributeFilename(file_name=name)], force_file=True)
             reply = types.InputReplyToMessage(reply_to_msg_id=reply_to) if reply_to else None
@@ -638,6 +640,57 @@ class TelethonClient:
         saved = await self._client.download_media(message, file=path)
         return str(saved) if saved else None
 
+    async def custom_emoji(self, ids: list[int]) -> list[CustomEmoji]:
+        return await self._call("messages.getCustomEmojiDocuments", self._custom_emoji(ids))
+
+    async def _custom_emoji(self, ids: list[int]) -> list[CustomEmoji]:
+        out = []
+        for doc in await self._client(functions.messages.GetCustomEmojiDocumentsRequest(document_id=ids)):
+            if not isinstance(doc, types.Document):
+                continue
+            about = next((a for a in doc.attributes if isinstance(a, types.DocumentAttributeCustomEmoji)), None)
+            still = doc.mime_type == "image/webp"  # the others move (TGS, WEBM): the frame Telegram keeps with them
+            drawn = [t for t in doc.thumbs or [] if not isinstance(t, types.PhotoPathSize)]  # an outline is no frame
+            if not still and not drawn:
+                continue
+            data = await self._client.download_media(doc, file=bytes, thumb=None if still else -1)
+            if about is not None and isinstance(data, bytes) and data:
+                out.append(CustomEmoji(int(doc.id), about.alt, bool(about.text_color), data))
+        return out
+
+    async def emoji_sets(self) -> list[EmojiSet]:
+        found = await self._call("messages.getEmojiStickers",
+                                 self._client(functions.messages.GetEmojiStickersRequest(hash=0)))
+        return [EmojiSet(int(s.id), int(s.access_hash), int(s.hash), str(s.title))
+                for s in getattr(found, "sets", [])]
+
+    async def emoji_sets_of(self, ids: list[int]) -> dict[int, EmojiSet]:
+        return await self._call("messages.getCustomEmojiDocuments", self._emoji_sets_of(ids))
+
+    async def _emoji_sets_of(self, ids: list[int]) -> dict[int, EmojiSet]:
+        sets: dict[int, EmojiSet | None] = {}
+        out = {}
+        for doc in await self._client(functions.messages.GetCustomEmojiDocumentsRequest(document_id=ids)):
+            about = next((a for a in getattr(doc, "attributes", [])
+                          if isinstance(a, types.DocumentAttributeCustomEmoji)), None)
+            ref = getattr(about, "stickerset", None)
+            if not isinstance(ref, types.InputStickerSetID):
+                continue
+            if ref.id not in sets:
+                found = getattr(await self._client(functions.messages.GetStickerSetRequest(stickerset=ref, hash=0)),
+                                "set", None)
+                sets[ref.id] = None if found is None else EmojiSet(int(found.id), int(found.access_hash),
+                                                                   int(found.hash), str(found.title))
+            one = sets[ref.id]
+            if one is not None:
+                out[int(doc.id)] = one
+        return out
+
+    async def emoji_set(self, one: EmojiSet) -> list[int]:
+        found = await self._call("messages.getStickerSet", self._client(functions.messages.GetStickerSetRequest(
+            stickerset=types.InputStickerSetID(id=one.id, access_hash=one.access_hash), hash=0)))
+        return [int(d.id) for d in getattr(found, "documents", [])]
+
     async def read_history(self, chat_id: int, max_id: int) -> None:
         await self._call("messages.readHistory", self._read(chat_id, max_id))
 
@@ -673,6 +726,25 @@ class TelethonClient:
 
     async def resolve_username(self, username: str) -> int:
         return await self._call("contacts.resolveUsername", self._resolve(username))
+
+    async def user_names(self, ids: list[int]) -> dict[int, str]:
+        return await self._call("users.getUsers", self._user_names(ids))
+
+    async def _user_names(self, ids: list[int]) -> dict[int, str]:
+        known = []
+        for one in ids:
+            try:  # the access hash of the session; nothing is asked from Telegram for one that is not there
+                known.append(utils.get_input_user(await self._client.get_input_entity(one)))
+            except (ValueError, TypeError):
+                continue
+        out = {}
+        for at in range(0, len(known), 200):
+            for user in await self._client(functions.users.GetUsersRequest(id=known[at:at + 200])):
+                name = getattr(user, "username", None) or next(
+                    (u.username for u in getattr(user, "usernames", None) or [] if u.active), None)
+                if name:
+                    out[int(user.id)] = str(name)
+        return out
 
     async def get_rights(self, chat_id: int) -> dict[str, bool]:
         return await self._call("channels.getParticipant", self._rights(chat_id))

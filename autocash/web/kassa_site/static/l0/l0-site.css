@@ -1,0 +1,54 @@
+/* The tabs of Dmitry inside the site (D-WEB-5): his page keeps its look (l0.css); the site has the menu, the themes and
+   the name of the page, so his copies of them are hidden. The controls are a little round as on the whole site. */
+@font-face { font-family: "Montserrat"; src: url("/fonts/m-cyrillic-400.woff2") format("woff2"); font-weight: 400; font-display: swap; unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116; }
+@font-face { font-family: "Montserrat"; src: url("/fonts/m-cyrillic-600.woff2") format("woff2"); font-weight: 600; font-display: swap; unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116; }
+@font-face { font-family: "Montserrat"; src: url("/fonts/m-cyrillic-700.woff2") format("woff2"); font-weight: 700; font-display: swap; unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116; }
+@font-face { font-family: "Montserrat"; src: url("/fonts/m-latin-400.woff2") format("woff2"); font-weight: 400; font-display: swap; unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215; }
+@font-face { font-family: "Montserrat"; src: url("/fonts/m-latin-600.woff2") format("woff2"); font-weight: 600; font-display: swap; unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215; }
+@font-face { font-family: "Montserrat"; src: url("/fonts/m-latin-700.woff2") format("woff2"); font-weight: 700; font-display: swap; unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215; }
+.theme-main { --on:#111; }
+.theme-reddy { --on:#fff; }
+.theme-blue { --on:#111; }
+.theme-red { --on:#111; }
+.theme-green { --on:#111; }
+.theme-yellow { --on:#111; }
+.theme-black { --on:#111; }
+.theme-pink { --on:#111; }
+.theme-purple { --on:#111; }
+.theme-white { --on:#fff; }
+.theme-blackred { --on:#111; }
+.theme-lightgreen { --on:#111; }
+.theme-cyan { --on:#111; }
+.theme-teal { --on:#111; }
+.theme-lightneutral { --on:#111; }
+.theme-lightblue { --on:#111; }
+.theme-amoled { --on:#111; }
+.theme-amber { --on:#111; }
+.theme-nord { --on:#111; }
+.theme-classic { --bg:#0f1419; --panel:#121820; --card:#1a212b; --text:#e6e9ee; --muted:#9aa7b8; --accent:#3b82f6; --border:#263040; --on:#fff; }
+body { --r:8px; }
+body.theme-classic, body.theme-classic button, body.theme-classic input, body.theme-classic select, body.theme-classic textarea { font-family:system-ui, sans-serif; }
+body.theme-classic { --r:2px; }
+#kassaUnsyncBadge, .brand-name, .theme-headbar-label, #themeSelectButton, #themeSelect, #settingsModeBtn, #typeDock .side-nav { display:none !important; }
+.btn, .field-editor input, .input-area, .tpl-search, .kc-search, .kc-field-input, .kc-field-textarea, .command-copy-btn, .template-folder-btn,
+.database-form input, .database-form textarea, .ab-settings-panel input, .ab-settings-panel select, .ab-settings-panel textarea,
+.ab-settings-panel button, .ticket-check input, .ticket-check button, .button-group button, #comments, #notesArea { border-radius:var(--r); }
+.btn.primary, .btn.active { color:var(--on); }
+.converter-mode-switch .converter-mode-thumb { background:var(--accent); }
+/* the red themes: red on black; on a red ground the text is black (the site: style.css) */
+.theme-reddy, .theme-red, .theme-blackred { --on:#000; }
+body.theme-reddy { --accent:#e5262d; --danger:#e5262d; }
+body:is(.theme-reddy, .theme-red, .theme-blackred) :is(.btn.primary, .btn.active, .tab.active, .template-folder-btn.active, .kc-delete-btn.active,
+  .kc-edit-btn.active, .database-edit-btn.active, .kassa-overwrite-cancel) { color:#000; }
+body:is(.theme-reddy, .theme-red, .theme-blackred) .converter-mode-switch[data-mode="tickets"] .converter-mode-label[data-mode="tickets"],
+body:is(.theme-reddy, .theme-red, .theme-blackred) .converter-mode-switch[data-mode="reserves"] .converter-mode-label[data-mode="reserves"],
+body:is(.theme-reddy, .theme-red, .theme-blackred) .converter-mode-switch[data-mode="retention"] .converter-mode-label[data-mode="retention"],
+body:is(.theme-reddy, .theme-red, .theme-blackred) .converter-mode-switch[data-mode="standard"] .converter-mode-label[data-mode="standard"],
+body:is(.theme-reddy, .theme-red, .theme-blackred) .converter-mode-switch[data-mode="loading"] .converter-mode-label[data-mode="loading"],
+body:is(.theme-reddy, .theme-red, .theme-blackred) .converter-mode-switch[data-mode="all"] .converter-mode-label[data-mode="all"],
+body:is(.theme-reddy, .theme-red, .theme-blackred) .converter-mode-switch[data-mode="rucash"] .converter-mode-label[data-mode="rucash"],
+body:is(.theme-reddy, .theme-red, .theme-blackred) .converter-mode-switch[data-mode="account"] .converter-mode-label[data-mode="account"],
+body:is(.theme-reddy, .theme-red, .theme-blackred) .converter-mode-switch[data-mode="freebet"] .converter-mode-label[data-mode="freebet"],
+body:is(.theme-reddy, .theme-red, .theme-blackred) .converter-mode-switch[data-mode="freespin"] .converter-mode-label[data-mode="freespin"],
+body:is(.theme-reddy, .theme-red, .theme-blackred) .converter-mode-switch[data-mode="sb"] .converter-mode-label[data-mode="sb"],
+body:is(.theme-reddy, .theme-red, .theme-blackred) .converter-mode-switch[data-mode="ticket"] .converter-mode-label[data-mode="ticket"] { color:#000 !important; }

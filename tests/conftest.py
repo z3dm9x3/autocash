@@ -161,9 +161,11 @@ AppFactory = Callable[..., App]
 
 @pytest.fixture
 async def app_factory(
-    tmp_path: Path, pg_dsn: str, fake: FakeTelegram, config: dict[str, Any]
+    tmp_path: Path, pg_dsn: str, fake: FakeTelegram, config: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> AsyncIterator[AppFactory]:
     apps: list[App] = []
+    # The base of a test is empty: the copy of it would empty the CBC Bank of the live folder (D-CBC-23).
+    monkeypatch.setattr("autocash.modules.combinator.CBC.CBC_bank.FOLDER", tmp_path / "CBC Bank")
 
     def factory(*, modules: list[Module] | None = None, cfg: dict[str, Any] | None = None,
                 accounts: tuple[int, ...] = (ACCOUNT,), server: FakeTelegram | None = None,

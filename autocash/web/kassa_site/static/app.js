@@ -14,7 +14,8 @@ const MONTHS = ["Январь", "Февраль", "Март", "Апрель", "�
   "Ноябрь", "Декабрь"];
 
 const state = {
-  page: "rucash",  // the sidebar: rucash | accounts (accounts.js) | support | switches
+  page: "rucash",  // the sidebar: rucash | content (content.js) | the tabs of Dmitry (L0_VIEWS) | accounts
+  // (accounts.js) | support | switches
   tab: "deposits",
   level: Number(localStorage.getItem("ks-level") ?? DEFAULT_LEVEL),
   from: null, to: null,  // Date (local midnight)
@@ -167,28 +168,42 @@ function sorted(rows) {
 
 // ---- the address: real paths /autocash/web/<page>/<…> (customer, 2026-12-21) -------------------------------
 // /autocash/web/rucash/deposits | /autocash/web/rucash/withdrawals | /autocash/web/accounts[/<TGID>]
-// | /autocash/web/support | /autocash/web/switches
+// | /autocash/web/support | /autocash/web/switches | /autocash/web/content
+// | /autocash/web/tickets, templates, kassas, database, afterburner: the tabs of Dmitry
 const BASE = ["autocash", "web"];
 const SHOWN = {autocash: "Autocash"};  // the word in the head bar
 const TABS = ["deposits", "withdrawals"];
+const L0_VIEWS = {tickets: "converter", templates: "templates", kassas: "kassa", database: "knowledge",
+  afterburner: "afterburner"};  // the page -> the view of his program (l0/l0.js)
+const PLAIN = ["support", "switches", "content", "changelog", ...Object.keys(L0_VIEWS)];  // the address is the name of the page
+
+// The sections open for the one signed in (D-WEB-11); the server checks every request by itself.
+const OPEN = (document.body.dataset.open ?? "rucash accounts commands").split(" ").filter(Boolean);
+if (document.body.dataset.open === undefined) OPEN.push(...PLAIN);  // a page of the server of before
+const BOSS = (document.body.dataset.boss ?? "1") === "1";
 
 function parsePath() {
+  const route = askedPath();
+  if (OPEN.includes(route.page)) return route;
+  const page = OPEN.find((p) => p !== "commands");  // the first section he has
+  return page === "rucash" || !page ? {page: "rucash", tab: "deposits"} : page === "accounts" ? {page, account: null} : {page};
+}
+
+function askedPath() {
   const old = location.hash.match(/^#accounts(?:\/(\d+))?/);  // the links of before (#accounts/<TGID>)
   if (old) return {page: "accounts", account: old[1] || null};
   const parts = location.pathname.split("/").filter(Boolean);
   if (parts[0] === BASE[0] && parts[1] === BASE[1]) {
-    if (parts[2] === "accounts") return {page: "accounts", account: /^\d+$/.test(parts[3] || "") ? parts[3] : null};
+    if (parts[2] === "accounts") return {page: "accounts", account: /^(\d+|access)$/.test(parts[3] || "") ? parts[3] : null};
     if (parts[2] === "rucash") return {page: "rucash", tab: TABS.includes(parts[3]) ? parts[3] : "deposits"};
-    if (parts[2] === "support") return {page: "support"};
-    if (parts[2] === "switches") return {page: "switches"};
+    if (PLAIN.includes(parts[2])) return {page: parts[2]};
   }
   return {page: "rucash", tab: "deposits"};
 }
 
 function pathOf(route) {
   if (route.page === "accounts") return `/${BASE.join("/")}/accounts` + (route.account ? `/${route.account}` : "");
-  if (route.page === "support") return `/${BASE.join("/")}/support`;
-  if (route.page === "switches") return `/${BASE.join("/")}/switches`;
+  if (PLAIN.includes(route.page)) return `/${BASE.join("/")}/${route.page}`;
   return `/${BASE.join("/")}/rucash/${route.tab || state.tab}`;
 }
 
@@ -225,6 +240,12 @@ function show(route) {
   $("page-accounts").hidden = route.page !== "accounts";
   $("page-support").hidden = route.page !== "support";
   $("page-switches").hidden = route.page !== "switches";
+  $("page-content").hidden = route.page !== "content";
+  $("page-changelog").hidden = route.page !== "changelog";
+  $("page-l0").hidden = !(route.page in L0_VIEWS);
+  const wide = route.page === "content" || route.page === "changelog" || route.page in L0_VIEWS;  // one column of the menu, the rest is the page
+  document.body.classList.toggle("wide", wide);
+  $("nav2").hidden = wide;
   $("nav2-switches").hidden = route.page !== "switches";
   $("nav2-support").hidden = route.page !== "support";
   $("nav2-rucash").hidden = route.page !== "rucash";  // the second level of the sidebar: the tabs of the page
@@ -237,6 +258,12 @@ function show(route) {
     if (changed) { document.querySelectorAll("#page-rucash .card").forEach((c) => c.remove()); state.rows = []; }
     drawSort();
     refresh();
+  } else if (route.page in L0_VIEWS) {
+    l0Show(L0_VIEWS[route.page]);
+  } else if (route.page === "content") {
+    window.Content?.show();
+  } else if (route.page === "changelog") {
+    window.Changelog?.show();
   } else if (route.page === "support") {
     loadSupport();
   } else if (route.page === "switches") {
@@ -252,16 +279,45 @@ for (const b of document.querySelectorAll(".nav1-item")) {
     : b.dataset.page === "rucash" ? {page: "rucash", tab: state.tab} : {page: b.dataset.page});
 }
 window.addEventListener("popstate", () => show(parsePath()));
-window.App = {go, crumbs};
+window.App = {go, crumbs, boss: BOSS};
+
+// ---- the tabs of Dmitry (l0.py, D-WEB-5): one frame for all of them, made at the first visit and kept -------------
+const l0 = {api: null, view: null};
+
+function l0Show(view) {
+  l0.view = view;
+  if (l0.api) { l0.api.show(view); return; }
+  if ($("page-l0").firstChild) return;  // it is loading: l0Ready shows the view
+  $("page-l0").append(Object.assign(document.createElement("iframe"), {src: "/l0/", title: "Web L0"}));
+}
+window.App.l0Ready = (api) => {
+  l0.api = api;
+  api.theme(document.documentElement.dataset.theme);
+  api.show(l0.view);
+};
+window.App.l0View = (view) => {  // his program opened another view by itself
+  const page = Object.keys(L0_VIEWS).find((p) => L0_VIEWS[p] === view);
+  if (!(state.page in L0_VIEWS) || !page || page === state.page) return;
+  if (OPEN.includes(page)) { l0.view = view; go({page}); } else l0.api?.show(L0_VIEWS[state.page]);  // closed for him
+};
 
 // ---- the themes ------------------------------------------------------------------------------------------
-const THEMES = [["dark", "Тёмная"], ["light", "Светлая"], ["night", "Ночная"]];
+// Those of Dmitry (WEB 3.2) and the last - the look of the site before 2026-12-24; the colours: style.css.
+const THEMES = [
+  ["main", "Main"], ["blue", "Standart"], ["amoled", "Standart Dark"], ["reddy", "Reddy Style"], ["green", "Emerald"],
+  ["blackred", "Ruby"], ["red", "Rage mode"], ["white", "Imperial"], ["lightneutral", "Imperial Blue"], ["pink", "Sakura"],
+  ["nord", "Nordic"], ["cyan", "Sea Dark"], ["teal", "Sea Light"], ["lightblue", "Lightsky"], ["lightgreen", "Hazy Fresh"],
+  ["black", "Sunless Hole"], ["amber", "Amber"], ["yellow", "Creepy"], ["purple", "Indigo"],
+  ["classic", "Classic"]];
 
 function setTheme(name) {
+  if (!THEMES.some(([t]) => t === name)) name = "main";  // the themes of before are gone
   document.documentElement.dataset.theme = name;
   localStorage.setItem("ks-theme", name);
   for (const b of document.querySelectorAll("#themes-menu button")) b.classList.toggle("on", b.dataset.theme === name);
+  l0.api?.theme(name);
 }
+window.App.theme = setTheme;
 
 (() => {
   const menu = $("themes-menu");
@@ -274,7 +330,7 @@ function setTheme(name) {
   $("themes").onclick = (e) => { e.stopPropagation(); menu.hidden = !menu.hidden; };
   menu.onclick = (e) => e.stopPropagation();
   document.addEventListener("click", () => { menu.hidden = true; });
-  setTheme(localStorage.getItem("ks-theme") || "dark");
+  setTheme(localStorage.getItem("ks-theme"));
 })();
 
 // ---- the tab of the switches: the registry of Autocash (D-WEB-4, D-CORE-1) ---------------------------------
@@ -454,7 +510,7 @@ function render(rows) {
 }
 
 async function refresh() {
-  if (state.busy || state.page !== "rucash") return;
+  if (state.busy || state.page !== "rucash" || !OPEN.includes("rucash")) return;
   state.busy = true;
   try {
     const q = new URLSearchParams({tab: state.tab});
@@ -538,6 +594,7 @@ function drawSync() {
     cls += " bad"; text = "Не синхронизировано";
     title = `Ждут перезапуска Autocash: ${d.pending}. Клик — перезапустить`;
   }
+  if (!BOSS) title = "Состояние Autocash";  // only admin and dev restart it
   b.className = cls;
   b.textContent = text;
   b.title = title;
@@ -573,6 +630,28 @@ async function restartAutocash() {
   drawSync();
 }
 
+// A notice in the corner: {bad, ms (0 - until it is closed), action: {label, run}}; -> {close, set(text)}
+function toast(text, {bad = false, ms = 2200, action = null} = {}) {
+  const box = document.createElement("div"), body = document.createElement("span");
+  box.className = `toast${bad ? " bad" : ""}`;
+  box.setAttribute("role", bad ? "alert" : "status");
+  body.className = "toast-text";
+  body.textContent = text;
+  box.append(body);
+  const close = () => box.remove();
+  const button = (label, name, run) => {
+    const b = Object.assign(document.createElement("button"), {type: "button", textContent: label, onclick: () => { close(); run?.(); }});
+    if (name) b.setAttribute("aria-label", name);
+    box.append(b);
+  };
+  if (action) button(action.label, "", action.run);
+  if (!ms) button("×", "Закрыть", null);
+  $("toasts").append(box);
+  while ($("toasts").childElementCount > 3) $("toasts").firstElementChild.remove();
+  if (ms) setTimeout(close, ms);
+  return {close, set: (t) => { body.textContent = t; }};
+}
+
 function ask(text, yes) {
   const back = $("dialog");
   $("dialog-text").textContent = text;
@@ -587,10 +666,10 @@ function ask(text, yes) {
 }
 
 $("sync").onclick = () => {
-  if (sync.data && !sync.data.synced && !sync.restarting && !sync.data.restarting) restartAutocash();
+  if (BOSS && sync.data && !sync.data.synced && !sync.restarting && !sync.data.restarting) restartAutocash();
 };
 $("sync").ondblclick = () => {
-  if (sync.data && sync.data.synced && !sync.restarting && !sync.data.restarting) {
+  if (BOSS && sync.data && sync.data.synced && !sync.restarting && !sync.data.restarting) {
     ask("Перезагрузить Autocash?", restartAutocash);
   }
 };

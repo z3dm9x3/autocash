@@ -302,3 +302,38 @@ async def test_a_source_added_in_the_group_keeps_its_formatting(app_factory: App
     row = await pool.fetchrow("SELECT plain, entities, chat_id FROM cbc.texts WHERE how = 'content'")
     assert row["plain"] == "Бонус и Участвовать" and row["chat_id"] == GROUP
     assert {"_": "MessageEntityBold", "offset": 0, "length": 5} in json.loads(row["entities"])
+
+
+def test_a_message_of_emoji_only() -> None:
+    def custom(at: int, number: int, length: int = 2) -> dict[str, Any]:
+        return {"_": "MessageEntityCustomEmoji", "offset": at, "length": length, "document_id": number}
+    assert content.emoji_of("🔥 🎁\n🔥", [custom(0, 5), custom(3, 6), custom(6, 5)]) == [5, 6]
+    assert content.emoji_of("🔥👍🏽", [custom(0, 5)]) == [5]  # a usual one next to it does not matter
+    for usual in ("🔥", "1️⃣❤️", "👨‍👩‍👧 🇷🇺"):
+        assert content.emoji_of(usual, []) == []
+    for other in ("🔥 Бонус", "", "5", "привет"):
+        assert content.emoji_of(other, [custom(0, 5)] if other.startswith("🔥") else []) is None
+
+
+async def test_the_custom_emoji_of_a_source(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any],
+                                            tmp_path: Any) -> None:
+    publish.forget()
+    app = await content_app(app_factory, fake, config, tmp_path)
+    pool = app.db.pool
+
+    async def add(text: str, entities: list[dict[str, Any]], expect: str) -> None:
+        n = len(group_sent(fake))
+        fake.post(GROUP, WRITER, "/start")
+        menu = await group_answer(fake, TEXTS.menu, n)
+        press(fake, menu, "s")
+        await wait_for(lambda: pool.fetchval("SELECT step = 'source' FROM bot_content_drafts WHERE tg_id = $1", WRITER),
+                       what="the source step")
+        n = len(group_sent(fake))
+        fake.post(GROUP, WRITER, text, entities=entities)
+        await group_answer(fake, expect, n)
+
+    await add("🔥", EMOJI[:1], TEXTS.added_emoji)
+    row = await pool.fetchrow("SELECT document_id, author FROM cbc.emoji_asked")
+    assert (row["document_id"], row["author"]) == (EMOJI[0]["document_id"], WRITER)
+    await add("🔥", [], TEXTS.usual_emoji)
+    assert await pool.fetchval("SELECT count(*) FROM cbc.texts") == 0  # neither is a text of the bank

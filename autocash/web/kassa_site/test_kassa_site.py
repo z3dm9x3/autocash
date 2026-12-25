@@ -19,6 +19,8 @@ from autocash.modules.autosup_1_0.AW import AW_templates
 from autocash.modules.orders.orders_contract import ORS_board
 from autocash.web.kassa_site import auth, data, server
 from autocash.web.kassa_site.accounts import AccountsData
+from autocash.web.kassa_site.content import ContentError
+from autocash.web.kassa_site.l0 import L0Data
 
 PASSWORD = "correct-horse-battery"
 
@@ -96,7 +98,8 @@ async def test_the_counter_of_the_day_and_the_switches(client: Any) -> None:
     assert 'data-page="switches"' in page and 'id="page-switches"' in page and 'id="switches-rows"' in page
     assert page.index('id="balance-num"') < page.index('id="counter"') < page.index('id="on-title"')  # under the number
     assert 'id="crumbs"' in await (await client.get("/autocash/web/switches")).text()  # a page address of its own
-    assert page_nesting(page) == {"page-rucash": 0, "page-accounts": 0, "page-support": 0, "page-switches": 0}
+    assert page_nesting(page) == {"page-rucash": 0, "page-accounts": 0, "page-support": 0, "page-switches": 0,
+                                  "page-content": 0, "page-changelog": 0}
     body = await (await client.get("/api/board")).json()
     assert body["counter"] == {"deposits": 5, "success": 1, "rejected": 2, "in_work": 2, "withdrawals": 3}
     rows = (await (await client.get("/api/switches")).json())["rows"]
@@ -364,3 +367,126 @@ def test_the_index_of_small_deposits() -> None:
     many = data.small_checks(ORS_board.Part(ok=6, amts=[1000.0] * 6))
     big = data.small_checks(ORS_board.Part(ok=1, amts=[300.0]))
     assert small == 3.2 and many == 6.0 and big == 3.33  # more small deposits win over one smaller
+
+
+class FakeContent:
+    def __init__(self) -> None:
+        self.on = False
+        self.sent: list[dict[str, Any]] = []
+
+    async def view(self) -> dict[str, Any]:
+        return {"targets": [], "sending": self.on}
+
+    async def send(self, body: dict[str, Any]) -> dict[str, Any]:
+        if not self.on:
+            raise ContentError("Отправка с сайта выключена")
+        self.sent.append(body)
+        return {"runs": [{"id": 1, "at": "x"}]}
+
+    def set_sending(self, on: bool) -> None:
+        self.on = on
+
+
+@pytest.fixture
+async def new_client(tmp_path: Path) -> Any:
+    salt = secrets.token_bytes(16)
+    guard = auth.Guard("dmitry", salt, auth.hash_password(PASSWORD, salt), clock=Clock())
+    app = server.make_app(guard, FakeData(), None, None, L0Data(tmp_path), FakeContent())
+    async with TestClient(TestServer(app)) as c:
+        c.dir = tmp_path  # type: ignore[attr-defined]
+        yield c
+
+
+async def sign_in(c: Any) -> None:
+    await c.post("/login", data={"login": "dmitry", "password": PASSWORD}, allow_redirects=False)
+
+
+async def test_the_new_tabs_are_behind_the_login(new_client: Any) -> None:
+    c = new_client
+    for path in ("/l0/", "/l0/data.js", "/l0/l0.js", "/l0/l0-site.js", "/l0/xlsx.full.min.js", "/content.js",
+                 "/api/content", "/api/content/text/1", "/api/content/texts", "/api/content/emoji",
+                 "/api/content/pic/1-1.jpg", "/api/content/emoji/1.webp", "/api/content/mailings", "/changelog.js",
+                 "/api/changelog", "/command.js", "/api/command/token-0001", "/api/content/emoji/state",
+                 "/api/content/archive/1.jpg"):
+        assert (await c.get(path)).status == 401, path
+    for path in ("/api/l0", "/api/content/send", "/api/content/cancel", "/api/content/sending",
+                 "/api/content/now", "/api/content/text", "/api/content/edit"):
+        assert (await c.post(path, json={})).status == 401, path
+    assert (await c.get("/night.webp")).status == 200
+    assert (await c.get("/fonts/m-latin-400.woff2")).status == 200  # public, like the CSS
+    await sign_in(c)
+    assert (await c.get("/l0/kassas.json")).status == 404  # only the listed files
+    assert (await c.get("/l0/..%2Fboard.html")).status == 404
+
+
+async def test_the_frame_of_dmitry(new_client: Any) -> None:
+    c = new_client
+    await sign_in(c)
+    res = await c.get("/l0/")
+    text, csp = await res.text(), res.headers["Content-Security-Policy"]
+    assert "frame-ancestors 'self'" in csp and "script-src 'self';" in csp and "https://clck.ru" in csp
+    assert "{markup}" not in text and "<!--" not in text and not re.search(r"\son\w+=", text)
+    assert "frame-ancestors 'none'" in (await c.get("/")).headers["Content-Security-Policy"]
+    data_js = await (await c.get("/l0/data.js")).text()
+    assert data_js.startswith("const EMBEDDED_KASSA_DATABASE = {") and "SITE_TEMPLATES = null" in data_js
+
+
+async def test_the_data_of_dmitry_are_saved(new_client: Any) -> None:
+    c = new_client
+    await sign_in(c)
+    body = {"kassas": {"version": "Версия", "rows": [{"n": "x" * 100_000}], "archive": []}, "cards": [{"id": "1"}],
+            "templates": [{"label": "a", "text": "b"}]}  # bigger than the common limit of a request
+    assert (await c.post("/api/l0", json=body)).status == 200
+    assert '"label": "a"' in await (await c.get("/l0/data.js")).text()
+    assert (await c.post("/api/l0", json={**body, "cards": [{"id": "2"}]})).status == 200
+    assert '"1"' in (c.dir / "site_l0.bak").read_text("utf-8")  # the one before is kept
+    bads: list[Any] = [{}, {**body, "cards": "x"}, {**body, "kassas": {"rows": [1], "archive": []}}, []]
+    for bad in bads:
+        assert (await c.post("/api/l0", json=bad)).status == 400
+    assert (await c.post("/api/l0", data="{", headers={"Content-Type": "application/json"})).status == 400
+    assert (await c.post("/api/l0", data=b"{}")).status == 415
+    assert '"id": "2"' in await (await c.get("/l0/data.js")).text()
+
+
+async def test_the_files_of_the_bank(new_client: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    c = new_client
+    monkeypatch.setattr("autocash.modules.combinator.CBC.CBC_bank.FOLDER", c.dir)
+    for folder, name in (("pics", "1-17.jpg"), ("emoji", "5368324170671202286.webp")):
+        (c.dir / folder).mkdir()
+        (c.dir / folder / name).write_bytes(b"picture")
+    await sign_in(c)
+    pic = await c.get("/api/content/pic/1-17.jpg")
+    assert await pic.read() == b"picture" and pic.content_type == "image/jpeg"
+    assert "private" in pic.headers["Cache-Control"]
+    assert (await c.get("/api/content/emoji/5368324170671202286.webp")).content_type == "image/webp"
+    for path in ("pic/2-17.jpg", "pic/..%2F..%2Fpg.env", "pic/1-17.jpg.part", "emoji/index.json", "emoji/1.webp"):
+        assert (await c.get(f"/api/content/{path}")).status == 404, path
+
+
+async def test_content_is_off_until_turned_on(new_client: Any) -> None:
+    c = new_client
+    await sign_in(c)
+    res = await c.post("/api/content/send", json={"token": "x"})
+    assert res.status == 400 and "выключена" in (await res.json())["error"]
+    assert (await c.post("/api/content/sending", json={"on": "yes"})).status == 400
+    assert (await c.post("/api/content/sending", json={"on": True})).status == 200
+    assert (await c.post("/api/content/send", json={"token": "x"})).status == 200
+    assert (await c.post("/api/content/send", data="x=1")).status == 415
+    assert (await c.post("/api/content/send", json=[1])).status == 400
+
+
+async def test_the_changelog(new_client: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    c = new_client
+    await sign_in(c)
+    assert 'data-page="changelog"' in await (await c.get("/autocash/web/changelog")).text()
+    days = (await (await c.get("/api/changelog")).json())["days"]
+    dates = [d["date"] for d in days]
+    assert dates == sorted(set(dates), reverse=True) and all(re.fullmatch(r"\d{4}-\d\d-\d\d", d) for d in dates)
+    assert all(i["title"].strip() and i["text"].strip() for d in days for i in d["items"])
+    file = c.dir / "changelog.json"
+    monkeypatch.setattr(server, "STATIC", c.dir)
+    assert (await c.get("/api/changelog")).status == 503  # there is no file
+    file.write_text('[{"date": "2026-01-01", "items": []}, {"date": "2026-01-02", "items": []}]', "utf-8")
+    assert [d["date"] for d in (await (await c.get("/api/changelog")).json())["days"]] == ["2026-01-02", "2026-01-01"]
+    file.write_text("[{", "utf-8")
+    assert (await c.get("/api/changelog")).status == 503

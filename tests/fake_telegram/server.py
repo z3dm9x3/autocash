@@ -9,6 +9,8 @@ import asyncio
 import os
 import time
 from collections import defaultdict, deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,9 +18,11 @@ from typing import Any
 
 from autocash.core.telegram.api import (
     ChatKind,
+    CustomEmoji,
     DialogInfo,
     Difference,
     DifferenceTooLong,
+    EmojiSet,
     EventHandler,
     FloodWait,
     RandomIdDuplicate,
@@ -103,6 +107,14 @@ class FakeTelegram:
         self._acct_seq: dict[int, int] = defaultdict(int)
         self._tasks: set[asyncio.Future[None]] = set()
         self._difference_limit = difference_limit
+        # Telethon gives an account no update about what it did itself through the API. False: as in life (a send, a
+        # forward, an edit of the account come to the others only); True: the echo most tests were written with.
+        self.echo = True
+        self.emoji: dict[int, CustomEmoji] = {}  # custom emoji by document_id
+        self.emoji_sets: dict[int, tuple[EmojiSet, list[int]]] = {}  # the sets added to the accounts
+        self.emoji_other_sets: dict[int, tuple[EmojiSet, list[int]]] = {}  # the sets no account has added
+        self.emoji_reads: list[list[int]] = []  # the numbers of every request for custom emoji
+        self._acting: int | None = None  # the account whose API call makes the update now
 
     # ---- setup -----------------------------------------------------------------------------
     def add_chat(
@@ -177,7 +189,18 @@ class FakeTelegram:
             client = self.clients.get(account_id)
             if client is None or client.handler is None or not client.online or client.deaf:
                 continue
+            if not self.echo and account_id == self._acting:
+                continue
             self._track(client.handler(self._event(kind, msg, chat, account_id, chat.pts)))
+
+    @contextmanager
+    def _by(self, account_id: int) -> Iterator[None]:
+        """The changes made inside are of an API call of this account (see `echo`)."""
+        self._acting = account_id
+        try:
+            yield
+        finally:
+            self._acting = None
 
     def set_draft(self, account_id: int, chat_id: int, text: str, reply_to: int | None = None) -> None:
         """The account's client saved a cloud draft in a private dialog: the update reaches the account."""
@@ -194,13 +217,29 @@ class FakeTelegram:
         client = self.clients.get(bot_id)
         if client is None or client.handler is None or not client.online:
             return
+        chat = self.chats.get(chat_id) if chat_id < 0 else None
         self._track(client.handler(RawEvent(kind="callback", account_id=bot_id, msg_id=msg_id, chat_id=chat_id,
-                                            chat_kind="private", sender_id=user_id, date=datetime.now(UTC),
-                                            text=data)))
+                                            chat_kind=chat.kind if chat is not None else "private", sender_id=user_id,
+                                            date=datetime.now(UTC), text=data)))
 
     def press_as(self, account_id: int, bot_id: int, msg_id: int, data: str) -> None:
-        """An account of the pool pressed a button of the bot `bot_id` in their dialog (Outbox "click", D-BOT-6)."""
+        """An account of the pool pressed a button of the bot `bot_id` in their dialog (Outbox "click", D-BOT-6); a
+        negative `bot_id` is a group: `msg_id` is the number the account has, the bot gets its own (D-AS-53)."""
         self._api_call(account_id, "click")
+        if bot_id < 0:
+            chat = self.chats.get(bot_id)
+            if chat is None or account_id not in chat.members:
+                raise TelegramError("CHANNEL_PRIVATE")
+            msg = self._message(account_id, chat, msg_id)
+            if msg is None or msg.sender_id is None:
+                raise TelegramError("MESSAGE_ID_INVALID")
+            bot, number = msg.sender_id, msg.id_for(msg.sender_id)
+            rows = self.markups.get((bot, bot_id, number), {}).get("inline", [])
+            if not any(b.get("data") == data for row in rows for b in row):
+                raise TelegramError("DATA_INVALID")
+            self.clicks.append((account_id, bot_id, msg_id, data))
+            self.press(bot, bot_id, number, account_id, data)
+            return
         self.clicks.append((account_id, bot_id, msg_id, data))
         self.press(bot_id, account_id, msg_id, account_id, data)
 
@@ -268,8 +307,9 @@ class FakeTelegram:
             raise TelegramError("CHAT_WRITE_FORBIDDEN")
         media_type = None
         if file is not None:
-            msg = self.post(chat_id, account_id, text, reply_to=reply_to, media_type="document", file_name=file[0],
-                            file_text=file[1])
+            with self._by(account_id):
+                msg = self.post(chat_id, account_id, text, reply_to=reply_to,
+                                media_type="photo" if as_photo else "document", file_name=file[0], file_text=file[1])
             msg_id = msg.id_for(account_id)
             self.random_ids[(account_id, random_id)] = msg_id
             self.sent.append((account_id, chat_id, text, msg_id))
@@ -281,8 +321,9 @@ class FakeTelegram:
             if original is None or original.media_type is None:
                 raise TelegramError("MEDIA_EMPTY")
             media_type = "photo" if as_photo else original.media_type
-        msg = self.post(chat_id, account_id, text, reply_to=reply_to, entities=entities, media_type=media_type,
-                        media_from=media_from)
+        with self._by(account_id):
+            msg = self.post(chat_id, account_id, text, reply_to=reply_to, entities=entities, media_type=media_type,
+                            media_from=media_from)
         msg_id = msg.id_for(account_id)
         self.random_ids[(account_id, random_id)] = msg_id
         self.sent.append((account_id, chat_id, text, msg_id))
@@ -344,8 +385,9 @@ class FakeTelegram:
             raise TelegramError("CHANNEL_PRIVATE")
         if account_id in chat.readonly:
             raise TelegramError("CHAT_WRITE_FORBIDDEN")
-        msg = self.post(chat_id, account_id, original.text, forwarded=True, media_type=original.media_type,
-                        reply_to=reply_to, entities=original.entities)  # a forward keeps the formatting as is
+        with self._by(account_id):
+            msg = self.post(chat_id, account_id, original.text, forwarded=True, media_type=original.media_type,
+                            reply_to=reply_to, entities=original.entities)  # a forward keeps the formatting as is
         new_id = msg.id_for(account_id)
         self.random_ids[(account_id, random_id)] = new_id
         self.forwards.append((account_id, chat_id, from_chat_id, msg_id, new_id))
@@ -394,7 +436,8 @@ class FakeTelegram:
         elif self.clients[account_id].kind == "bot":
             self.markups.pop(key, None)  # a user can not set buttons: his edit keeps those of the bot (D-BOT-12)
         msg.entities = entities
-        self.edit(msg, text)
+        with self._by(account_id):
+            self.edit(msg, text)
         self.edits.append((account_id, chat_id, msg_id, text))
 
     def resolve(self, account_id: int, username: str) -> int:
@@ -563,6 +606,24 @@ class FakeClient:
                 return path
         return None  # no contents of that file in `server.files`
 
+    async def custom_emoji(self, ids: list[int]) -> list[CustomEmoji]:
+        await asyncio.sleep(0)
+        self.server.emoji_reads.append(list(ids))
+        return [self.server.emoji[i] for i in ids if i in self.server.emoji]
+
+    async def emoji_sets(self) -> list[EmojiSet]:
+        await asyncio.sleep(0)
+        return [one for one, _ in self.server.emoji_sets.values()]
+
+    async def emoji_sets_of(self, ids: list[int]) -> dict[int, EmojiSet]:
+        await asyncio.sleep(0)
+        known = [*self.server.emoji_sets.values(), *self.server.emoji_other_sets.values()]
+        return {i: one for i in ids for one, own in known if i in own}
+
+    async def emoji_set(self, one: EmojiSet) -> list[int]:
+        await asyncio.sleep(0)
+        return list({**self.server.emoji_sets, **self.server.emoji_other_sets}[one.id][1])
+
     async def read_history(self, chat_id: int, max_id: int) -> None:
         await asyncio.sleep(0)
         self.server.read_history(self.account_id, chat_id, max_id)
@@ -582,6 +643,10 @@ class FakeClient:
     async def resolve_username(self, username: str) -> int:
         await asyncio.sleep(0)
         return self.server.resolve(self.account_id, username)
+
+    async def user_names(self, ids: list[int]) -> dict[int, str]:
+        await asyncio.sleep(0)
+        return {i: name for name, i in self.server.usernames.items() if i in ids}
 
     async def get_rights(self, chat_id: int) -> dict[str, bool]:
         await asyncio.sleep(0)

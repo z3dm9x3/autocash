@@ -39,6 +39,11 @@ class OwnMessages:
             self._sent = {k: t for k, t in self._sent.items() if now - t < self._ttl}
         self._sent[(chat_id, text_hash(clean_markup(text)[0]))] = now
 
+    def typed(self, chat_id: int, text: str) -> None:
+        """Called right before a send «as a person» (D-OBX-23): the same text sent by Autocash itself a moment ago
+        must not make this one `system`."""
+        self._sent.pop((chat_id, text_hash(clean_markup(text)[0])), None)
+
     def delivered(self, chat_id: int, msg_id: int) -> None:
         """Called with the id of a delivered message. Exact only where ids are shared by all
         accounts (supergroups, channels): there it also marks later edits of our message."""

@@ -40,8 +40,8 @@ import logging
 import os
 import secrets
 import time
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any
 
@@ -67,7 +67,7 @@ from autocash.core.pool.switches import Switches
 from autocash.core.protocols import emit
 from autocash.core.storage.pg import Database, is_connection_error
 from autocash.core.storage.writer import BatchWriter
-from autocash.core.telegram.api import CLEAR_REACTION, FloodWait, RandomIdDuplicate, TelegramError
+from autocash.core.telegram.api import CLEAR_REACTION, FloodWait, RandomIdDuplicate, RawEvent, TelegramError
 from autocash.core.trace.codes import Reason, Status
 
 log = logging.getLogger(__name__)
@@ -214,6 +214,8 @@ class Outbox:
         # The error journal (TZ-00) and the wake of the protocol dispatcher (outbox.failed, TZ-09); set by the App.
         self.on_error: Callable[..., str] | None = None
         self.wake_protocols: Callable[[], None] = lambda: None
+        # The entry of the Gateway for the echo of a send «as a person» (D-OBX-23); set by the App.
+        self.on_echo: Callable[[RawEvent], Awaitable[None]] | None = None
         # The reaction book (D-OBX-17), set by a module (orders): `of(chat, msg)` -> {account: own emoji} of the
         # accounts of the pool on the message, None - unknown; `done(chat, msg, account, own, counts)` - a reaction
         # task checked by a read. The core knows no orders: only this hook.
@@ -859,7 +861,7 @@ class Outbox:
             "SELECT text, random_id, reply_to, finished_at, pin_msg_id, pin_after_send, target_msg_id, "
             "delete_after_s, fwd_chat_id, fwd_msg_id, chain, entities, media_chat_id, media_msg_id, "
             "media_as_photo, file_name, file_text, file_path, markup, relay_chat, relay_msg, relay_reacted, "
-            "read_after, simplified, "
+            "read_after, simplified, as_human, "
             "(expires_at IS NOT NULL AND expires_at < now()) AS expired FROM outbound_tasks "
             "WHERE id = $1", task.id,
         )
@@ -924,7 +926,10 @@ class Outbox:
                                               random_id=row["random_id"], reply_to=row["reply_to"])
         else:
             method = "send"
-            self._own.register(chat_id, row["text"])
+            if row["as_human"]:
+                self._own.typed(chat_id, row["text"])  # as typed by a person: origin human (D-OBX-23)
+            else:
+                self._own.register(chat_id, row["text"])
             extra: dict[str, Any] = {}
             if row["entities"] is not None:  # the formatting as is (D-CBC-3)
                 raw = row["entities"]
@@ -938,6 +943,8 @@ class Outbox:
                 extra["file"] = (str(row["file_name"]), str(row["file_text"]))
             if row["file_path"] is not None:  # a file from the disk (D-SVS-1): the upload takes longer
                 extra["path"] = str(row["file_path"])
+                if row["media_as_photo"]:  # a picture: it goes as a photo (D-CBC-25)
+                    extra["as_photo"] = True
                 timeout_s = cfg.confirm_timeout_s + _upload_s(str(row["file_path"]))
             if row["markup"] is not None:  # buttons of a bot (D-BOT-2)
                 raw_markup = row["markup"]
@@ -970,7 +977,7 @@ class Outbox:
             return
         crashpoints.hit("output_after_send")
         self._paced(acc, task)
-        if msg_id is not None:
+        if msg_id is not None and not row["as_human"]:
             self._own.delivered(chat_id, msg_id)
         follow = []
         if row["pin_after_send"] and msg_id is not None:
@@ -993,6 +1000,28 @@ class Outbox:
         await self._finish(task, "delivered", Status.DELIVERED, None, msg_id,
                            attempt=(task.id, account, result, None), follow=follow)
         self.delivered += 1
+        if row["as_human"]:
+            echo = asyncio.create_task(self._echo(acc, task.id, chat_id, msg_id))
+            self._checks.add(echo)
+            echo.add_done_callback(self._checks.discard)
+
+    async def _echo(self, acc: Account, task_id: int, chat_id: int, msg_id: int | None) -> None:
+        """Telegram gives an account no update about its own message: a send «as a person» (D-OBX-23) is read once by
+        its sender and goes to the Gateway as a live new message. The task is final already: a failure here is an
+        entry of the journal `errors`, the send is never repeated."""
+        try:
+            if msg_id is None:
+                raise LookupError("номер сообщения неизвестен (доставлено прежней попыткой)")
+            events = await acc.limiter.call(READ, "getMessages", partial(acc.client.get_messages, chat_id, [msg_id]))
+            if not events:
+                raise LookupError(NO_MESSAGE)
+            if self.on_echo is not None:
+                await self.on_echo(replace(events[0], kind="new", source="live", edit_date=None))
+        except Exception as exc:
+            log.warning("outbox: the echo of task %s (%s/%s) failed: %r", task_id, chat_id, msg_id, exc)
+            if self.on_error is not None:
+                self.on_error("outbox_echo", "outbox", account_id=acc.account_id, chat_id=chat_id, msg_id=msg_id,
+                              task_id=task_id, details="сообщение «как человек» не попало в обработку", exc=exc)
 
     async def _take_copy(self, acc: Account, task: _Task, buffer: int, copy: int, cfg: Any) -> None:
         """The reaction "taken" of the account on the copy in bufferbox (D-OBX-10), once. A failure does not stop

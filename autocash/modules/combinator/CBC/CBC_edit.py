@@ -16,8 +16,10 @@ from autocash.modules.combinator.CBC.CBC_text import Entities
 
 SWITCH = "cbcedit"  # the switch of the registry: the buttons of «Лист рассылок»
 LIVE = "how = 'content' AND kind = 'post' AND state IN ('queued', 'paused') AND cancel_req IS NULL"
-COLUMNS = ("plain", "entities", "src_entities", "elinks", "link", "button_url", "pic_id", "pic_src")
+COLUMNS = ("plain", "entities", "src_entities", "elinks", "link", "button_url", "pic_id", "pic_src",
+           "button_text", "button_color")
 JSON_COLUMNS = ("entities", "src_entities", "elinks")
+KEPT = ("button_text", "button_color")  # set on the site only: an edit that says nothing (None) keeps them (D-CBC-25)
 APPENDED = "\n\nУчаствовать"  # what `compose` added to a text for a bot before D-CBC-20
 
 
@@ -61,6 +63,10 @@ async def source(pool: Any, run_id: int) -> Source | None:
 
 async def ask(conn: Any, run_id: int, author: int, values: dict[str, Any]) -> bool:
     """False - the mailing is over meanwhile."""
+    if any(values[c] is None for c in KEPT):
+        row = await conn.fetchrow(f"SELECT {', '.join(KEPT)}, edit_req FROM cbc.runs WHERE id = $1", run_id)
+        now = {} if row is None else {**{c: row[c] for c in KEPT}, **(loads(row["edit_req"]) or {})}
+        values = {**values, **{c: now.get(c) for c in KEPT if values[c] is None}}
     body = json.dumps({**{c: values[c] for c in COLUMNS}, "author": author}, ensure_ascii=False)
     return await conn.fetchval(f"UPDATE cbc.runs SET edit_req = $2::jsonb WHERE id = $1 AND {LIVE} RETURNING id",
                                run_id, body) is not None

@@ -9,10 +9,10 @@ SQL: rm_register_user, rm_auto_role. The roles of the site (RM_site, D-RM-33): `
 from autocash.modules.role_manager.RM_ids import bare
 from autocash.modules.role_manager.RM_managers import manager_code, manager_codes
 from autocash.modules.role_manager.RM_module import SERVICE_USERS
-from autocash.modules.role_manager.RM_site import BASIC, CONTENT, PendingError, level
+from autocash.modules.role_manager.RM_site import BASIC, CONTENT, MANAGER, PendingError, level
 from autocash.modules.role_manager.RM_site import FILE as SITE_ROLES_FILE
 from autocash.modules.role_manager.RM_site import load as load_site_roles
 from autocash.modules.role_manager.RM_site import save as save_site_roles
 
-__all__ = ["BASIC", "CONTENT", "SERVICE_USERS", "SITE_ROLES_FILE", "PendingError", "bare", "level", "load_site_roles",
-           "manager_code", "manager_codes", "save_site_roles"]
+__all__ = ["BASIC", "CONTENT", "MANAGER", "SERVICE_USERS", "SITE_ROLES_FILE", "PendingError", "bare", "level",
+           "load_site_roles", "manager_code", "manager_codes", "save_site_roles"]

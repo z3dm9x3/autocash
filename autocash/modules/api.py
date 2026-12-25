@@ -22,7 +22,7 @@ from autocash.core.outbox.OBX_tasks import OutboundDraft
 from autocash.core.record import MessageRecord
 from autocash.core.storage.pg import Database
 from autocash.core.switches import Switches
-from autocash.core.telegram.api import RawEvent
+from autocash.core.telegram.api import CustomEmoji, EmojiSet, RawEvent
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,11 +177,23 @@ class Services:
     # account at the background priority (SS get, D-SS-12).
     # (account, chat, message, path, *, urgent=False) -> the saved path (D-SS-12; urgent - a read, D-AS-26)
     download: Callable[..., Awaitable[str | None]] | None = None
+    # Custom emoji (CBC Bank, D-CBC-23), reads at the background priority: (account, numbers) -> their pictures;
+    # (account) -> the sets added to it; (account, set) -> the numbers of its emoji.
+    custom_emoji: Callable[[int, list[int]], Awaitable[list[CustomEmoji]]] | None = None
+    emoji_sets: Callable[[int], Awaitable[list[EmojiSet]]] | None = None
+    emoji_set: Callable[[int, EmojiSet], Awaitable[list[int]]] | None = None
+    # (account, numbers of custom emoji) -> the set of each, added to the account or not (D-CBC-24)
+    emoji_sets_of: Callable[[int, list[int]], Awaitable[dict[int, EmojiSet]]] | None = None
+    # The names of all commands of all modules (D-WEB-10: a command typed on the site).
+    commands: Callable[[], set[str]] = set
     # chat -> (accounts of the pool in it, its title from the dialog lists or None): the membership map in memory.
     chats: Callable[[], dict[int, tuple[list[int], str | None]]] = lambda: {}
     # (account, @username) -> the marked id; one read through the limiter of that account, which keeps the
     # access hash and so may write there afterwards. Raises FloodWait / TelegramError as is (D-CB-3).
     resolve: Callable[[int, str], Awaitable[int]] | None = None
+    # (account, ids) -> the @username (no @) of each of these people now; one the account has never met or without a
+    # username is not there. One getUsers through its limiter as a read; raises as is (D-WEB-11).
+    user_names: Callable[[int, list[int]], Awaitable[dict[int, str]]] | None = None
     # (account, chat) -> the rights of the account there: admin / post / edit / delete; one read through its limiter.
     # Raises FloodWait / TelegramError as is (Content 3.0, D-BOT-12).
     rights: Callable[[int, int], Awaitable[dict[str, bool]]] | None = None

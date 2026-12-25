@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Вход</title><link rel="stylesheet" href="/style.css"></head>
+<body class="login"><form id="ask" autocomplete="off">
+<h1>Введите логин</h1>
+<label>Username в Telegram или одноразовый логин<input id="login" name="login" maxlength="64" autocapitalize="none" spellcheck="false" autofocus required></label>
+<button type="submit" id="ask-go">Запросить доступ</button>
+<p class="error" id="ask-error" role="alert" hidden></p>
+<p class="login-note" id="ask-note" role="status" hidden></p>
+</form>
+<form id="enter" autocomplete="off" hidden>
+<h1>Введите код</h1>
+<label>Код из лички Дмитрия<input id="code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" required></label>
+<button type="submit" id="enter-go">Войти</button>
+<p class="error" id="enter-error" role="alert" hidden></p>
+<p class="login-note" id="enter-note" role="status"></p>
+<button type="button" class="gbtn" id="again">Другой логин или новый код</button>
+</form>
+<script src="/login.js"></script></body></html>
