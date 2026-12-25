@@ -98,9 +98,11 @@ window.Content = (() => {
   const short = (key) => key.slice(5).split("-").reverse().join(".");  // 2026-12-25 -> 25.12
   function picNow() {  // the picture as it is seen; of «Актуал матч» - the one of the day of the nearest send
     if (!s.pic?.series) return s.pic;
-    const days = (s.data.matches || []).find((x) => x.series === s.pic.series.toUpperCase())?.days || [], near = next();
-    const own = near ? days.find((d) => d.date === iso(near)) : days[0];
-    const note = own ? `пикча на ${short(own.date)}` : near ? `на ${short(iso(near))} пикчи пока нет` : "пикча дня отправки";
+    const days = (s.data.matches || []).find((x) => x.series === s.pic.series.toUpperCase())?.days || [];
+    // a regularity of the bot («every day») has no days in the form: its nearest send is known from the list
+    const at = keptWhen() && !s.edit.form ? (s.edit.at || "").slice(0, 10).split(".").reverse().join("-") : "", near = next(), key = near ? iso(near) : at;
+    const own = key ? days.find((d) => d.date === key) : days[0];
+    const note = !key ? "пикча дня отправки" : own ? `пикча на ${short(key)}` : `на ${short(key)} пикчи пока нет`;
     return {...s.pic, url: own?.url || null, note};
   }
   const numbers = () => [...new Set(s.dates.map((k) => day(k).getDate()))].sort((a, b) => a - b);
