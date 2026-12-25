@@ -3,7 +3,8 @@ botsup) imports.
 
 Appeals of the bot (D-BOT-2, D-BOT-5): `open_bot`, `active_bot`, `take_bot`, `close_bot`, `AppealOpen`; the engine
 for botsup: `bound`, `bind`, `Channel`, `CHANNELS`, `channel`, `fields_of`; the stack of «Назад»: `push_stack`,
-`set_stack`; the debug mode: `debug_on`, `debug_off`, `debug_as`, `DebugState`, `DEBUG_MARK`; the drive of the tests:
+`set_stack`; the debug mode: `debug_on`, `debug_off`, `debug_as`, `debug_is_on`, `DebugState`,
+`DEBUG_MARK`; the drive of the tests:
 `drive` (in the group cbc with `entities`, `pic_id`, `bot_task`, D-AS-53); the variants of texts:
 `pick`; a template to a player in a DM of a pool account (orders, D-ORDERS-28): `send_template`,
 `template_state`, `cancel_template`.
@@ -81,6 +82,15 @@ async def cancel_template(pool: Any, dedup_key: str) -> bool:
     return row is None or (row["finished_at"] is not None and row["status"] != "delivered")
 
 
+async def debug_is_on(pool: Any, tg_id: int, account_id: int) -> bool:
+    """The debug mode /asd is on in the dialog (Autosup 1.5 keeps silent there, D-AS-54); False when the tables of 1.0
+    are not there."""
+    if await pool.fetchval("SELECT to_regclass('as1_debug') IS NULL"):
+        return False
+    return bool(await pool.fetchval("SELECT EXISTS (SELECT 1 FROM as1_debug WHERE tg_id = $1 AND account_id = $2)",
+                                    tg_id, account_id))
+
+
 __all__ = ["CHANNELS", "DEBUG_MARK", "AppealOpen", "Channel", "DebugState", "active_bot", "bind", "bound",
-           "cancel_template", "channel", "close_bot", "debug_as", "debug_off", "debug_on", "drive", "fields_of",
-           "open_bot", "pick", "push_stack", "send_template", "set_stack", "take_bot", "template_state"]
+           "cancel_template", "channel", "close_bot", "debug_as", "debug_is_on", "debug_off", "debug_on", "drive",
+           "fields_of", "open_bot", "pick", "push_stack", "send_template", "set_stack", "take_bot", "template_state"]

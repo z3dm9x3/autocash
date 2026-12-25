@@ -13,7 +13,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2] / "autocash"
 # owner module -> the prefixes of its tables
 OWNERS = {"orders": ("orders_",), "players": ("players",), "role_manager": ("rm_",), "ticket_system": ("ts_",),
-          "cashcard": ("ck_",), "autosup_1_0": ("as1_",), "focus": ("fc_",), "silent_seeker": ("ss_",),
+          "cashcard": ("ck_",), "autosup_1_0": ("as1_",), "autosup_1_5": ("as15_",),
+          "focus": ("fc_",), "silent_seeker": ("ss_",),
           "quickcast2": ("qk2_",), "quickkast": ("qk_",)}
 # consumer module -> its folder (its own submodules are part of it): every folder of autocash/modules and the bot, found
 # by itself - a new module is watched from its first file (2026-12-15: check_reader, drop were outside a fixed list).

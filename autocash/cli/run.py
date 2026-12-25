@@ -38,6 +38,7 @@ from autocash.modules.api import Module
 from autocash.modules.autosup_1_0.AS_module import Autosup10Module
 from autocash.modules.autosup_1_0.AW.AW_module import AwayModule
 from autocash.modules.autosup_1_0.EW.EW_module import EndworkModule
+from autocash.modules.autosup_1_5.AS_module import Autosup15Module
 from autocash.modules.cashcard.CK_module import CashcardModule
 from autocash.modules.check_reader.CR_module import CheckReaderModule
 from autocash.modules.combinator.CB_module import CombinatorModule
@@ -72,6 +73,7 @@ AVAILABLE: dict[str, type[Module]] = {"role_manager": RoleManagerModule,
                                       "cbc": CBContentModule, "focus": FocusModule,
                                       "index": IndexModule, "cashcard": CashcardModule, "away": AwayModule,
                                       "endwork": EndworkModule, "autosup_1_0": Autosup10Module,
+                                      "autosup_1_5": Autosup15Module,
                                       "bot": BotModule, "drop": DropModule,
                                       "check_reader": CheckReaderModule, "informator": InformatorModule,
                                       "temp": TempModule, "web_site": WebSiteModule}  # TEMP: delete with the module

@@ -46,7 +46,7 @@ NAME = "endwork"
 COMMAND = "endwork"
 MSK = ZoneInfo("Europe/Moscow")
 ROLES = ("manager", "admin", "dev")  # who may run /endwork (customer 2026-12-03)
-OPERATOR_MODULES = ("autosup", "autosup_1_0", "quickkast", "quickcast2")  # writes that answer the player
+OPERATOR_MODULES = ("autosup", "autosup_1_0", "autosup_1_5", "quickkast", "quickcast2")  # writes that answer the player
 
 
 class Slot(BaseModel):

@@ -13,6 +13,7 @@ from autocash.core.pool import hours
 from autocash.modules.autosup_1_0.AS_module import Autosup10Module
 from autocash.modules.autosup_1_0.AW import AW_templates
 from autocash.modules.autosup_1_0.AW.AW_module import AwayModule, AWConfig
+from autocash.modules.autosup_1_5.AS_module import Autosup15Module
 from autocash.modules.orders.orders_module import OrdersModule
 from autocash.modules.players.players_module import PlayersModule
 from autocash.modules.role_manager.RM_module import RoleManagerModule
@@ -87,6 +88,25 @@ async def test_no_away_reply_in_the_debug_mode_of_autosup_1_0(app_factory: AppFa
     await app.idle()
     assert "Сейчас нерабочее время" not in sent_to(fake, NEW)
     assert await app.db.pool.fetchval("SELECT count(*) FROM as1_away") == 0
+
+
+async def test_no_away_reply_in_the_debug_mode_of_autosup_1_5(app_factory: AppFactory, fake: FakeTelegram,
+                                                             cfg: dict[str, Any]) -> None:
+    """/asd15 (D-AS-54): the same; Autosup 1.0 is not even loaded. After /asd15 off the away reply is back."""
+    cfg["modules"] |= {"orders": {}, "autosup_1_5": {"config": {"open_wait_s": 0.3, "reply_wait_s": 0.3}}}
+    fake.add_chat(NEW, "private", f"user {NEW}", members=(ACCOUNT,))
+    app = await started(app_factory(cfg=cfg, modules=[
+        RoleManagerModule({}), PlayersModule(), OrdersModule(), AwayModule(), Autosup15Module()]))
+    fake.post(NEW, ACCOUNT, "/asd15")
+    await wait_for(lambda: any("Отладка AS 1.5 включена" in t for t in sent_to(fake, NEW)), what="debug on")
+    fake.post(NEW, NEW, "Здравствуйте, вопрос по бонусу")
+    await wait_for(lambda: any("передано оператору" in t for t in sent_to(fake, NEW)), what="the answer of the debug")
+    await app.idle()
+    assert "Сейчас нерабочее время" not in sent_to(fake, NEW)
+    fake.post(NEW, ACCOUNT, "/asd15 off")
+    await wait_for(lambda: any("Отладка выключена" in t for t in sent_to(fake, NEW)), what="debug off")
+    fake.post(NEW, NEW, "ау")
+    await wait_for(lambda: "Сейчас нерабочее время" in sent_to(fake, NEW), what="the away reply")
 
 
 async def test_the_own_template_of_the_account_and_off(app_factory: AppFactory, fake: FakeTelegram,

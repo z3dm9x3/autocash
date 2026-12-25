@@ -30,7 +30,10 @@ log = logging.getLogger(__name__)
 
 PREFIX = "AW"
 NAME = "away"
-DEBUG_COMMANDS = ("command.asd", "command.ads")  # /asd of Autosup 1.0 (D-AS-30): never an away reply
+# /asd of Autosup 1.0 (D-AS-30), /asd15 of Autosup 1.5 (D-AS-54): never an away reply
+DEBUG_COMMANDS = ("command.asd", "command.ads", "command.asd15")
+# The dialogs in the debug mode: of 1.0 (its own table) and of 1.5 (its contract).
+DEBUG_TABLES = ("as1_debug", "as15_v_debug")
 PLAYER_ROLES = ("guest", "user", "user_vip")  # the same people Autosup talks to (D-AS-12)
 BOT_ROLES = ("bot", "kassa_bot")
 
@@ -56,7 +59,7 @@ class AwayModule(Module):
 
     def __init__(self) -> None:
         self.schedules: dict[int, Schedule] = {}
-        self._debug_table = False  # as1_debug of Autosup 1.0 exists
+        self._debug_tables: set[str] = set()  # those of DEBUG_TABLES that exist
         self._reader: AW_templates.Reader | None = None
         self._broken = ""  # the last error of the file of the templates, told once
 
@@ -125,12 +128,14 @@ class AwayModule(Module):
 
     async def _in_debug(self, tg_id: int, account_id: int) -> bool:
         pool = self.svc.db.pool
-        if not self._debug_table:
-            self._debug_table = bool(await pool.fetchval("SELECT to_regclass('as1_debug') IS NOT NULL"))
-            if not self._debug_table:
-                return False
-        return bool(await pool.fetchval("SELECT 1 FROM as1_debug WHERE tg_id = $1 AND account_id = $2",
-                                        tg_id, account_id))
+        for table in DEBUG_TABLES:
+            if table not in self._debug_tables:
+                if not await pool.fetchval("SELECT to_regclass($1) IS NOT NULL", table):
+                    continue
+                self._debug_tables.add(table)
+            if await pool.fetchval(f"SELECT 1 FROM {table} WHERE tg_id = $1 AND account_id = $2", tg_id, account_id):
+                return True
+        return False
 
     async def handle(self, event: Event, ctx: Context) -> None:
         rec = event.record
@@ -149,7 +154,7 @@ class AwayModule(Module):
         if schedule.is_open(at):
             return
         if await self._in_debug(tg_id, rec.account_id):
-            return  # the dialog is in the debug mode of Autosup 1.0 (/asd): no away reply
+            return  # the dialog is in the debug mode of Autosup (/asd, /asd15): no away reply
         since = schedule.closed_since(at)
         first = await self.svc.db.pool.fetchval(
             "INSERT INTO as1_away (tg_id, account_id, sent_at) VALUES ($1, $2, $3) ON CONFLICT (tg_id, account_id) "

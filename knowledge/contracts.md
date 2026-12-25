@@ -15,6 +15,7 @@
 | bot | `bot_v_content_drafts` — черновики Content (`BOT/012_bot_v_content_drafts.sql`, D-AS-53): читает AS 1.0 | — |
 | ticket_system | `ts_v_tickets`, `ts_v_appeals`, `ts_v_appeal_channels`, `ts_v_appeal_messages` (`TS/018_ts_store.sql`) | `ts_open`, `ts_find_open`, `ts_take`, `ts_update`, `ts_merge` (`TS_store`); `TS_flags.mark`, `TS_codes` (Python) |
 | autosup_1_0 | `as1_v_appeals`, `as1_v_messages`, `as1_v_categories`, `as1_v_case_types`, `as1_v_stages`, `as1_v_drive` (`AS1/018_as1_contracts.sql`) | `AS_api`: обращения бота (`open_bot`, `take_bot`, `close_bot`), `push_stack` / `set_stack`, `debug_on` / `debug_off` / `debug_as`, `drive`; `AS_contract`: шаблон игроку в ЛС аккаунта пула — `send_template`, `template_state`, `cancel_template` (D-ORDERS-28) |
+| autosup_1_5 | `as15_v_appeals`, `as15_v_messages`, `as15_v_categories`, `as15_v_case_types`, `as15_v_stages`, `as15_v_debug` (`AS15/001_as15_core.sql`; `as15_v_debug` читает away) | как у 1.0, без `drive`; пока никто не вызывает (D-AS-54) |
 
 Представления — `SELECT *` на момент миграции: PostgreSQL фиксирует список колонок, новые колонки таблицы в
 представление сами не попадают; изменение колонки, которую видит представление, требует правки представления в той
@@ -28,6 +29,7 @@
 | index | orders: deposits, withdrawals, kassas, requisites, kassa_cashiers; players: players, links, names, nodes; rm: users, groups; ts: tickets | **переведён** |
 | orders/ORS | cashcard: `ck_cards` (`/stat sup`) | **переведён** на `ck_v_cards` (обращения sup — карточки Cashcard, в TS их нет; поведение не меняется) |
 | autosup_1_0 | orders: deposits, deposit_messages, withdrawals, kassas, paid; players: links, nodes, players; rm_users; ts: через свои представления над `ts_v_*` и функции TS | **переведён** (выпуск 3, 2026-12-15) |
+| autosup_1_5 | то же, что у 1.0; as1: `AS_contract` | **на контрактах** с создания (D-AS-54) |
 | bot | as1: `as1_v_*` + `AS_api`; orders, players, rm: `*_v_*` | **переведён** (выпуск 3) |
 | ticket_system | orders: `TS_codes` (поиск вывода по коду) — `orders_v_*`; запись в rm была у кода 0.5 (удалён) | **переведён** (выпуск 3) |
 | role_manager | orders (чтение), players_nodes | **переведён** (выпуск 2) |
@@ -51,7 +53,8 @@ Definition of Done (AGENTS.md, правило 7); сторож сам наход
 | Владелец | Файл | Состав | Кто вызывает |
 |---|---|---|---|
 | ticket_system | `TS_contract.py` | `find_open`, `open`, `take`, `said`, `update`, `close`, `merge`; `mark`, `AUTO`, `MANUAL`, `deposit_key`, `withdrawal_key`; `find`, `Withdrawal`, `code_candidates` | AS 1.0 (`AS_engine`), Cashcard (`CK_eyes`) |
-| autosup_1_0 | `AS_contract.py` | обращения бота, движок для botsup (`bound`, `CHANNELS`, `fields_of`), стек «Назад», debug, `drive`, `pick`; шаблон в ЛС: `send_template` (под замком диалога D-AS-47), `template_state`, `cancel_template` | бот, botsup; orders (реквесты, D-ORDERS-28) |
+| autosup_1_0 | `AS_contract.py` | обращения бота, движок для botsup (`bound`, `CHANNELS`, `fields_of`), стек «Назад», debug, `debug_is_on` (включён ли `/asd`), `drive`, `pick`; шаблон в ЛС: `send_template` (под замком диалога D-AS-47), `template_state`, `cancel_template` | бот, botsup; orders (реквесты, D-ORDERS-28); autosup_1_5 (`bound`, `debug_is_on`, `drive`) |
+| autosup_1_5 | `AS_contract.py` | как у 1.0, без `drive` | — |
 | orders | `orders_contract.py` | `cashiers`, `find_kassa`, `media_name`, `settle_cards`; поиск заявки: `find_orders`, `distinct_orders`, `Order` (D-ORDERS-30) | AS 1.0, RM, SS |
 | players | `players_contract.py` | `add_link`, `note_name`, `idents`, `resolve`, `heal` | orders, AS 1.0 |
 | role_manager | `RM_contract.py` | `bare`, `SERVICE_USERS` | AS 1.0, AW, бот |
