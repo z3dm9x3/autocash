@@ -320,7 +320,7 @@ async def test_add_source(app_factory: AppFactory, fake: FakeTelegram, config: d
 
     # addresses: one that is there already, a bot, a channel of the pool, one the pool does not know
     menu = await add(menu, T.source_exists.format(title="RUCASH Bot"), "@mbkassa_rucash_bot")
-    menu = await add(menu, T.source_exists.format(title="RUCASH Promo #4"), "5881300389")  # the number without -100
+    menu = await add(menu, T.source_exists.format(title="RUCASH Promo #4"), "2435298802")  # the number without -100
     menu = await add(menu, T.added_bot, "@promo_bot_x")
     bot_row = await pool.fetchrow("SELECT * FROM cbc.content_targets WHERE raw = '@promo_bot_x'")
     assert (bot_row["status"], bot_row["kind"], bot_row["tg_id"], bot_row["title"]) == (
