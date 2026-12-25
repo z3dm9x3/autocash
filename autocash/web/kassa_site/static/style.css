@@ -538,6 +538,8 @@ button.primary.ct-list:hover { filter: brightness(1.1); }
 /* a part of the settings: its name and a long line */
 .set-title { display: flex; align-items: center; gap: 14px; margin: 4px 0 0; font-size: 14px; letter-spacing: .06em; color: var(--muted); }
 .set-title::after { content: ""; flex: 1; height: 1px; background: color-mix(in srgb, var(--muted) 55%, transparent); }
+#site-restart-box { display: grid; gap: 12px; }
+#site-restart-box p { margin: 0; }
 button.ghost.no { border: 1px solid var(--bad); color: var(--bad); }
 button.ghost.no:hover:not(:disabled), button.ghost.no:focus-visible { background: var(--bad); color: var(--on-bad); }
 .ct-side { min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 16px; padding: 18px; background: var(--panel);

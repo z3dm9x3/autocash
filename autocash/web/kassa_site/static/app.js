@@ -639,6 +639,50 @@ $("sync").ondblclick = () => {
   }
 };
 window.App.sync = loadSync;
+
+// ---- ⚙ -> «Перезапустить сайт» (D-WEB-15): only admin and dev have the button --------------------------------
+const SITE_WAIT_MS = 120000;  // web_site starts the site at most once a minute
+
+async function siteRun(method) {
+  const res = await fetch("/api/site/restart", {method, credentials: "same-origin", cache: "no-store",
+    ...(method === "POST" ? {headers: {"Content-Type": "application/json"}, body: "{}"} : {})});
+  if (res.status === 401) { location.reload(); return null; }
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || "Ошибка");
+  return data.run;
+}
+
+async function restartSite() {
+  const b = $("site-restart"), error = $("site-restart-error");
+  const show = (text) => { error.textContent = text; error.hidden = !text; };
+  const free = () => { b.disabled = false; b.textContent = "Перезапустить сайт"; };
+  show("");
+  b.disabled = true;
+  b.textContent = "Перезапускаю…";
+  let old;
+  try {
+    old = await siteRun("POST");
+  } catch (e) {
+    show(`Не перезапустился: ${e.message}`);
+    free();
+    return;
+  }
+  if (!old) return;
+  for (const end = Date.now() + SITE_WAIT_MS; Date.now() < end;) {
+    await new Promise((done) => setTimeout(done, 1500));
+    try {
+      const now = await siteRun("GET");
+      if (!now) return;
+      if (now !== old) { location.reload(); return; }
+    } catch (e) { /* the site is down for now */ }
+  }
+  show("Сайт не ответил за 2 минуты. Обновите страницу позже");
+  free();
+}
+
+if ($("site-restart")) {
+  $("site-restart").onclick = () => ask("Перезапустить сайт? Страница обновится, несохранённое пропадёт", restartSite);
+}
 loadSync();
 
 $("period").textContent = "…";

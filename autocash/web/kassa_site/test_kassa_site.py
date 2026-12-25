@@ -3,6 +3,7 @@ the day and the tab «Переключатели» (D-WEB-4; the SQL of both - W
 
 from __future__ import annotations
 
+import asyncio
 import re
 import secrets
 import shutil
@@ -620,6 +621,42 @@ def test_the_addresses_need_the_right_of_content() -> None:
     for path in ("/api/content/target", "/api/content/target/src1", "/api/content/target/src1/invite",
                  "/api/content/target/src1/retry", "/api/content/texts"):
         assert next(n for prefix, n in server.NEEDS if path.startswith(prefix)) == ("content",), path
+
+
+async def test_the_site_is_restarted_by_its_button(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server, "ANSWER_S", 0.0)
+    salt = secrets.token_bytes(16)
+    guard = auth.Guard("dmitry", salt, auth.hash_password(PASSWORD, salt), clock=Clock())
+    again = asyncio.Event()
+    async with TestClient(TestServer(server.make_app(guard, FakeData(), again=again))) as c:
+        assert (await c.post("/api/site/restart", json={})).status == 401
+        await sign_in(c)
+        assert 'id="site-restart"' in await (await c.get("/")).text()
+        assert (await c.post("/api/site/restart", data="{}")).status == 415
+        run = await (await c.get("/api/site/restart")).json()
+        assert not again.is_set()  # a look restarts nothing
+        res = await c.post("/api/site/restart", json={})
+        assert res.status == 200 and await res.json() == run == {"run": server.RUN}
+        await asyncio.wait_for(again.wait(), 5)
+    flag = tmp_path / "web.on"
+    flag.write_text("on", "utf-8")
+    assert await server.until_removed(flag, again) is True and flag.exists()
+    flag.unlink()
+    assert await server.until_removed(flag, asyncio.Event()) is False
+
+
+async def test_a_site_started_by_hand_is_not_ended(new_client: Any) -> None:
+    await sign_in(new_client)
+    assert (await new_client.post("/api/site/restart", json={})).status == 409
+
+
+def test_only_admin_and_dev_restart_the_site() -> None:
+    for role in ("admin", "dev", "support", "manager"):
+        one = access.Person(1, "x", role, access.ALL)  # every section is open: the role decides
+        boss = role in ("admin", "dev")
+        assert server.may(one, "/api/site/restart") is boss, role
+        page = server.board_page(one)
+        assert ("site-restart" in page) is boss and 'id="settings-close"' in page, role
 
 
 async def test_the_changelog(new_client: Any, monkeypatch: pytest.MonkeyPatch) -> None:

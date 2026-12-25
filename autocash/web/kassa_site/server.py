@@ -7,6 +7,7 @@
   * the tab Accounts (accounts.py): the accounts of the pool and their parameters (files under the data folder,
     not the database; D-AW-3, D-POOL-SW-1, D-RM-33, customer 2026-12-21); the request of a restart of Autocash
     (`rac.request`, taken by the module web_site like /rac, D-WEB-3);
+  * the button of the settings that restarts the site itself: admin and dev only (D-WEB-15);
   * the tab Support (support.py): the numbers of /endwork for a period, the card and the charts (D-WEB-13);
   * the tab «Переключатели»: the switches of the registry of the core (D-WEB-4, D-CORE-1);
   * the tabs of Dmitry (l0.py, D-WEB-5): his program in a frame, its data in a file of the data folder;
@@ -61,6 +62,9 @@ LOGINS: web.AppKey[Any] = web.AppKey("logins", object)
 SUPPORT: web.AppKey[Any] = web.AppKey("support", object)
 L0: web.AppKey[Any] = web.AppKey("l0", object)
 CONTENT: web.AppKey[Any] = web.AppKey("content", object)
+AGAIN: web.AppKey[Any] = web.AppKey("again", object)  # asyncio.Event: the site ends, web_site starts it again
+RUN = secrets.token_hex(8)  # this process of the site: another value - it was restarted
+ANSWER_S = 0.5  # the answer goes out before the site ends
 
 SECURITY_HEADERS = {
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; "
@@ -170,6 +174,8 @@ def board_page(who_is: access.Person) -> str:
         text = re.sub(r'[ \t]*<input[^>]*id="search"[^>]*>\n', '  <span class="search"></span>\n', text)
     if "content" not in who_is.open:  # the settings are those of Content
         text = re.sub(r'[ \t]*<button[^>]*id="settings"[^>]*>[^<]*</button>\n', "", text)
+    if not who_is.boss:
+        text = re.sub(r'<div id="site-restart-box">.*?</div>\n', "", text, flags=re.DOTALL)
     names = " ".join(s for s in access.SECTIONS if s in who_is.open)
     return text.replace('<body class="shell">',
                         f'<body class="shell" data-open="{names}" data-boss="{int(who_is.boss)}">', 1)
@@ -673,6 +679,20 @@ async def restart(request: web.Request) -> web.Response:
     return web.json_response(await asyncio.to_thread(request.app[ACCOUNTS].sync))
 
 
+async def site_restart(request: web.Request) -> web.Response:
+    """⚙ -> «Перезапустить сайт» (D-WEB-15): the process ends, the module web_site starts it again. GET - which process
+    answers. Not in NEEDS, so `door` lets only admin and dev in."""
+    if request.method == "POST":
+        if request.content_type != "application/json":
+            return web.json_response({"error": "JSON"}, status=415)
+        again = request.app[AGAIN]
+        if again is None:  # started by hand: nobody would start it again
+            return web.json_response({"error": "Сайт запущен вручную, перезапустите его там же"}, status=409)
+        log.warning("restart of the site asked (%s, %s)", person(request).name, who(request))
+        asyncio.get_running_loop().call_later(ANSWER_S, again.set)
+    return web.json_response({"run": RUN})
+
+
 async def support(request: web.Request) -> web.Response:
     """The numbers of /endwork for a period and the one before it, by the day and the half-hour (D-WEB-13)."""
     if not signed_in(request):
@@ -780,7 +800,7 @@ async def command_state(request: web.Request) -> web.Response:
 
 def make_app(guard: Guard, data: Any, accounts_data: Any = None, support_data: Any = None,
              l0_data: Any = None, content_data: Any = None, command_data: Any = None,
-             login_data: Any = None) -> web.Application:
+             login_data: Any = None, again: asyncio.Event | None = None) -> web.Application:
     app = web.Application(middlewares=[headers, door], client_max_size=MAX_BODY)
     app[GUARD] = guard
     app[DATA] = data
@@ -790,6 +810,7 @@ def make_app(guard: Guard, data: Any, accounts_data: Any = None, support_data: A
     app[CONTENT] = content_data
     app[COMMANDS] = command_data
     app[LOGINS] = login_data
+    app[AGAIN] = again
     app.router.add_get("/", index)
     app.router.add_get("/autocash/web", index)  # the pages have real addresses: /autocash/web/rucash/deposits, …
     app.router.add_get("/autocash/web/{tail:.*}", index)
@@ -848,6 +869,8 @@ def make_app(guard: Guard, data: Any, accounts_data: Any = None, support_data: A
     app.router.add_post("/api/account", change_account)
     app.router.add_get("/api/sync", sync)
     app.router.add_post("/api/restart", restart)
+    app.router.add_get("/api/site/restart", site_restart)
+    app.router.add_post("/api/site/restart", site_restart)
     app.router.add_get("/api/support", support)
     app.router.add_get("/api/switches", switches)
     app.router.add_post("/api/switch", switch)
@@ -869,10 +892,15 @@ async def read_only(con: asyncpg.Connection) -> None:
     await con.execute("SET default_transaction_read_only = on")
 
 
-async def until_removed(flag: Path, every_s: float = 1.0) -> None:
-    """Returns when the file `flag` is gone (/web off removes it)."""
+async def until_removed(flag: Path, again: asyncio.Event, every_s: float = 1.0) -> bool:
+    """Returns when the file `flag` is gone (/web off removes it) - False, or a restart is asked - True."""
     while await asyncio.to_thread(flag.exists):
-        await asyncio.sleep(every_s)
+        try:
+            await asyncio.wait_for(again.wait(), every_s)
+            return True
+        except TimeoutError:
+            continue
+    return False
 
 
 async def main(port: int, flag: Path | None = None) -> None:
@@ -880,17 +908,18 @@ async def main(port: int, flag: Path | None = None) -> None:
     data_dir = flag.parent if flag is not None else ROOT / "data"  # the folder --data of Autocash
     accounts_data = AccountsData(pool, data_dir, ROOT)
     guard = load_guard(sessions_file=data_dir / SESSIONS_FILE)  # the logins survive a restart (15 days)
+    again = asyncio.Event() if flag is not None else None
     runner = web.AppRunner(make_app(guard, BoardData(pool), accounts_data, SupportData(pool, accounts_data),
                                     L0Data(data_dir), ContentData(pool, data_dir), CommandData(pool),
-                                    LoginData(pool, data_dir)), access_log=log)
+                                    LoginData(pool, data_dir), again), access_log=log)
     await runner.setup()
     await web.TCPSite(runner, "127.0.0.1", port).start()
     print(f"kassa_site: http://127.0.0.1:{port}  (Ctrl+C - stop)", flush=True)
-    if flag is None:
+    if flag is None or again is None:
         await asyncio.Event().wait()
     else:
-        await until_removed(flag)
-        print("kassa_site: stopped (/web off)", flush=True)
+        asked = await until_removed(flag, again)
+        print(f"kassa_site: stopped ({'a restart from the site' if asked else '/web off'})", flush=True)
     await runner.cleanup()
     await pool.close()
 
