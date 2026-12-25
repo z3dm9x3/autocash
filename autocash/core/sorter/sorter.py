@@ -156,7 +156,9 @@ class Sorter:
             updates.append({
                 "ingest_id": rec.ingest_id, "msg_type": res.msg_type, "fields": res.fields,
                 "order_key": res.order_key, "priority": res.priority, "lane": res.lane, "rule_id": res.rule_id,
-                "ttl_days": res.text_ttl_days if res.text_ttl_days is not None else default_ttl,
+                # None - forever: the text of a private dialog has no term, whatever its rule says (D-CORE-3).
+                "ttl_days": (None if rec.chat_id > 0 else
+                             res.text_ttl_days if res.text_ttl_days is not None else default_ttl),
             })
             subs = self._subscribers(res.msg_type, rec.chat_id)
             if res.msg_type == UNKNOWN:

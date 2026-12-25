@@ -262,7 +262,7 @@ class OutboxCfg(Strict):
 
 
 class RetentionCfg(Strict):
-    default_text_ttl_days: int = 90  # OPEN-QUESTION: FT-5.3
+    default_text_ttl_days: int = 90  # groups only, private dialogs - forever (D-CORE-3); OPEN-QUESTION: FT-5.3
     trace_days: int = 30  # OPEN-QUESTION: FT-11.11
     errors_days: int = 90  # the internal error journal `errors` (TZ-00, D-ERR-1)
 

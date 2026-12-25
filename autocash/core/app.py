@@ -700,9 +700,10 @@ class App:
         await self.errors.purge(cfg.retention.errors_days)
         await self.buffer.purge(cfg.buffer.retention_hours * 3600)
         self._flush_presence()
-        # FT-5.3: the text is removed when its term expires; extracted fields stay forever.
+        # FT-5.3: the text is removed when its term expires; extracted fields stay forever. The text of private dialogs
+        # is kept forever (D-CORE-3): also the messages stored before, which still carry a term.
         await self.db.pool.execute(
-            "UPDATE messages SET text = NULL WHERE text IS NOT NULL AND text_expires_at < now()"
+            "UPDATE messages SET text = NULL WHERE text IS NOT NULL AND text_expires_at < now() AND chat_id < 0"
         )
         # set_state with a timeout (FT-8.4): passed timeouts move entities to their timeout state.
         async with self.db.pool.acquire() as conn:
