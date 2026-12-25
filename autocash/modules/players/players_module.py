@@ -11,6 +11,7 @@ links within `staff_sweep_s`; his player stays in the base, without him.
 from __future__ import annotations
 
 import logging
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, ClassVar
@@ -38,6 +39,8 @@ STAFF_AUTHOR = "role"  # changed_by of the links turned staff because their TGID
 class PlayersConfig(BaseModel):
     deposits_days: int = 30
     card_links: int = 40  # links listed in /player at most
+    main_mel_months: int = 3  # the main MelID: the successful deposits of this many months count (D-PLAYERS-6)
+    main_mel_every_s: float = 600.0  # and it is computed again this often
 
 
 class PlayersModule(Module):
@@ -52,6 +55,8 @@ class PlayersModule(Module):
     # Joins are serialized by an advisory lock anyway; one worker keeps them in arrival order.
     concurrency: ClassVar[int] = 1
     periodic_s: ClassVar[float | None] = 30.0  # staff_sweep: links of users who got a staff role
+
+    _main_at: float | None = None  # monotonic: the last computation of the main MelIDs
 
     def bind(self, services: Services) -> None:
         super().bind(services)
@@ -80,6 +85,13 @@ class PlayersModule(Module):
         back = await players_store.unstaff_links(self.services.db.pool, polygon, author=STAFF_AUTHOR)
         if back:
             log.info("%s: %d links of Polygon cashiers are active again", PREFIX, back)
+        mod = self.services.runtime().config.modules.get(NAME)
+        cfg = PlayersConfig.model_validate(mod.config if mod is not None else {})
+        if self._main_at is None or time.monotonic() - self._main_at >= cfg.main_mel_every_s:
+            self._main_at = time.monotonic()
+            changed = await players_store.refresh_main(self.services.db.pool, cfg.main_mel_months)
+            if changed:
+                log.info("%s: the main MelID of %d players is another one now", PREFIX, changed)
 
     def cfg(self, ctx: Context) -> PlayersConfig:
         return PlayersConfig.model_validate(ctx.config)
@@ -203,6 +215,12 @@ class PlayersModule(Module):
         links = await players_store.links_of(db, tgs, ids["mel"])
         lines = [f"Игрок #{player_id}: TGID {len(ids['tg'])}, MelID {len(ids['mel'])}",
                  f"TGID: {_short(ids['tg'])}", f"MelID: {_short(ids['mel'])}"]
+        main = await players_store.main_mel(db, tgs[0]) if tgs else None
+        if main is not None:
+            lines.append(f"Основной MelID: {main}")
+        chats = await players_store.chats_of(db, tgs)
+        if chats:
+            lines.append("Чаты: " + _short([f"№{c['chat_no']} ({c['tg_id']} — {c['account_id']})" for c in chats]))
         if names:
             lines.append("Имена: " + ", ".join(f"@{n['username']}" if n["username"] else n["name"] for n in names))
         other = [r for r in links if r["state"] != "active"]

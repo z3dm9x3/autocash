@@ -317,6 +317,62 @@ async def resolve(db: Any, arg: str) -> Resolution:
     return Resolution(players[0] if players else None, [], rows[0]["kind"] if rows else None, arg)
 
 
+# ---- the main MelID and the chats --------------------------------------------------------------------------
+async def refresh_main(pool: asyncpg.Pool, months: int) -> int:
+    """The main MelID of every player (D-PLAYERS-6): of his MelIDs the one with the most successful deposits (their
+    number, from any Telegram) of the last `months`; equal - the one with the latest deposit; none - the MelID of his
+    earliest link. Returns how many players got another one. The deposits are read from orders when it is there."""
+    async with pool.acquire() as conn:
+        orders = await conn.fetchval("SELECT to_regclass('orders_v_deposits') IS NOT NULL")
+        found = ("SELECT mel_id, count(*)::int AS n, max(coalesce(final_at, created_at)) AS at FROM orders_v_deposits "
+                 "WHERE status = 'success' AND mel_id IS NOT NULL "
+                 "AND coalesce(final_at, created_at) >= now() - make_interval(months => $1::int) GROUP BY mel_id"
+                 if orders else "SELECT NULL::text AS mel_id, 0 AS n, NULL::timestamptz AS at WHERE $1::int < 0")
+        async with conn.transaction():
+            changed = await conn.fetch(
+                "WITH d AS (" + found + "), "
+                "f AS (SELECT DISTINCT ON (mel_id) mel_id, first_seen, link_id FROM players_links "
+                "      WHERE state = 'active' ORDER BY mel_id, first_seen, link_id), "
+                "best AS (SELECT DISTINCT ON (k.player_id) k.player_id, k.value AS mel_id, coalesce(d.n, 0) AS n, d.at "
+                "         FROM players_nodes k JOIN f ON f.mel_id = k.value LEFT JOIN d ON d.mel_id = k.value "
+                "         WHERE k.kind = 'mel' "
+                "         ORDER BY k.player_id, coalesce(d.n, 0) DESC, d.at DESC NULLS LAST, f.first_seen, f.link_id) "
+                "INSERT INTO players_main_mels AS m (player_id, mel_id, deposits, last_deposit_at, basis) "
+                "SELECT player_id, mel_id, n, at, CASE WHEN n > 0 THEN 'deposits' ELSE 'first' END FROM best "
+                "ON CONFLICT (player_id) DO UPDATE SET mel_id = EXCLUDED.mel_id, deposits = EXCLUDED.deposits, "
+                "last_deposit_at = EXCLUDED.last_deposit_at, basis = EXCLUDED.basis, "
+                "changed_at = CASE WHEN m.mel_id = EXCLUDED.mel_id THEN m.changed_at ELSE now() END "
+                "WHERE (m.mel_id, m.deposits, m.last_deposit_at, m.basis) IS DISTINCT FROM "
+                "(EXCLUDED.mel_id, EXCLUDED.deposits, EXCLUDED.last_deposit_at, EXCLUDED.basis) "
+                "RETURNING changed_at = now() AS other", months, timeout=60)
+            # A player joined into another one or left without links has no main MelID.
+            await conn.execute("DELETE FROM players_main_mels m WHERE NOT EXISTS "
+                               "(SELECT 1 FROM players_nodes n WHERE n.player_id = m.player_id AND n.kind = 'mel')")
+    return sum(1 for r in changed if r["other"])
+
+
+async def main_mel(db: Any, tg_id: int) -> str | None:
+    """The main MelID of the player behind this Telegram account; None - no MelID is known."""
+    mel: str | None = await db.fetchval("SELECT mel_id FROM players_v_main_mels WHERE ident = $1", str(tg_id))
+    return mel
+
+
+async def add_chats(conn: Any, chats: Iterable[tuple[int, int, int]]) -> None:
+    """The chats of users (D-PLAYERS-7): (ChatID, TGID, account of the pool). A repeat changes nothing."""
+    rows = list(chats)
+    await conn.execute(
+        "INSERT INTO players_user_chats (chat_no, tg_id, account_id) "
+        "SELECT * FROM unnest($1::bigint[], $2::bigint[], $3::bigint[]) ON CONFLICT DO NOTHING",
+        [r[0] for r in rows], [r[1] for r in rows], [r[2] for r in rows])
+
+
+async def chats_of(db: Any, tg_ids: Iterable[int]) -> list[Any]:
+    """The chats of these users: chat_no, tg_id, account_id."""
+    rows: list[Any] = await db.fetch("SELECT chat_no, tg_id, account_id FROM players_user_chats "
+                                     "WHERE tg_id = ANY($1::bigint[]) ORDER BY chat_no", [int(t) for t in tg_ids])
+    return rows
+
+
 # ---- names and marks ---------------------------------------------------------------------------------------
 async def note_name(conn: Any, tg_id: int, username: str | None, name: str | None) -> None:
     """Names and usernames are kept as history (FT-И.2)."""
