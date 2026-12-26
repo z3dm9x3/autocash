@@ -6,7 +6,8 @@
 **sup кассы:** `/grole <ID> sup <КАССА> [<КАССА> …]` — заявки этих касс в их sup, остальные — в общую; табло — одно сообщение, блок на кассу (D-RM-34, D-CK-23).
 **Ответы на карточку:** причина; «+» (manager+) — закрыть.
 **Табло:** sup — 07:00, 12:00, 17:00, 22:00 МСК, правки до 24:00, закреплено одно; failcheck (D-CK-9). Отчёт sup в 00:00 в группу `ts`.
+**Кнопки сбойчека** (D-CK-24, переключатель `ckbuttons`, на сайте): 🕐 → 🕊 фрибет / фриспин → ✅, или ❌ → «Вернуть»; `CK_fail.py` (состояния), `CK_buttons.py`, сайт — `CK_contract.fail`. YouTrack в Telegram не показывать.
 **Команды:** `/ck` (персонал), `/ck on|off` (manager+, в группе), `/ck report`, `/ck refail` (D-CK-16); `/stat sup` — в ORS.
-**Таблицы:** `ck_cards`, `ck_trash`, `ck_boards`, `ck_reports`, `ck_groups`, `ck_journal`, `ck_topay`, `ck_topay_since`.
-**Контракт:** `ck_v_cards` (для ORS); `CK_contract.py`: `units`, `duration`, `link`, `slot_now`, `working` (бот). Чужое — `orders_v_*`, `rm_v_*`, `TS_contract` (флаг 👀 = manual).
+**Таблицы:** `ck_cards`, `ck_trash`, `ck_boards`, `ck_reports`, `ck_groups`, `ck_journal`, `ck_topay`, `ck_topay_since`, `ck_fail_log`, `ck_drive`.
+**Контракт:** `ck_v_cards` (для ORS); `CK_contract.py`: `units`, `duration`, `link`, `slot_now`, `working` (бот), `fail` (сайт). Чужое — `orders_v_*`, `rm_v_*`, `TS_contract` (флаг 👀 = manual).
 **Подводные камни:** `default_on`: sup — вкл., failcheck — выкл.; двойники выводов обычных групп — одна карточка (D-CK-13).

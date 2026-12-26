@@ -171,7 +171,7 @@ function sorted(rows) {
 
 // ---- the address: real paths /autocash/web/<page>/<…> (customer, 2026-12-21) -------------------------------
 // /autocash/web/rucash/deposits | /autocash/web/rucash/withdrawals | /autocash/web/accounts[/<TGID>]
-// | /autocash/web/support | /autocash/web/switches | /autocash/web/content
+// | /autocash/web/support[/failcheck[/<id>]] | /autocash/web/switches | /autocash/web/content
 // | /autocash/web/tickets, templates, kassas, database, afterburner: the tabs of Dmitry
 const BASE = ["autocash", "web"];
 const SHOWN = {autocash: "Autocash"};  // the word in the head bar
@@ -199,6 +199,9 @@ function askedPath() {
   if (parts[0] === BASE[0] && parts[1] === BASE[1]) {
     if (parts[2] === "accounts") return {page: "accounts", account: /^(\d+|access)$/.test(parts[3] || "") ? parts[3] : null};
     if (parts[2] === "rucash") return {page: "rucash", tab: TABS.includes(parts[3]) ? parts[3] : "deposits"};
+    if (parts[2] === "support" && parts[3] === "failcheck") {
+      return {page: "support", sub: "failcheck", id: /^\d{1,12}$/.test(parts[4] || "") ? parts[4] : null};
+    }
     if (PLAIN.includes(parts[2])) return {page: parts[2]};
   }
   return {page: "rucash", tab: "deposits"};
@@ -206,6 +209,7 @@ function askedPath() {
 
 function pathOf(route) {
   if (route.page === "accounts") return `/${BASE.join("/")}/accounts` + (route.account ? `/${route.account}` : "");
+  if (route.sub) return `/${BASE.join("/")}/${route.page}/${route.sub}` + (route.id ? `/${route.id}` : "");
   if (PLAIN.includes(route.page)) return `/${BASE.join("/")}/${route.page}`;
   return `/${BASE.join("/")}/rucash/${route.tab || state.tab}`;
 }
@@ -216,8 +220,10 @@ function crumbs(route) {
   const words = [...BASE, route.page];
   if (route.page === "rucash") words.push(route.tab || state.tab);
   if (route.page === "accounts" && route.account) words.push(route.account);
+  if (route.sub) words.push(route.sub);
+  if (route.id) words.push(route.id);
   const targets = [null, null, route.page === "rucash" ? {page: "rucash", tab: "deposits"} : {page: route.page},
-    route];
+    route.sub ? {page: route.page, sub: route.sub} : route, route];
   box.replaceChildren();
   words.forEach((word, i) => {
     box.append(Object.assign(document.createElement("span"), {className: "crumb-sep", textContent: "/"}));
@@ -238,10 +244,13 @@ function go(route, replace = false) {
 
 function show(route) {
   state.page = route.page;
+  state.sub = route.sub || null;  // support: null («Итоги дня») | failcheck (failcheck.js)
   for (const b of document.querySelectorAll(".nav1-item")) b.classList.toggle("active", b.dataset.page === route.page);
   $("page-rucash").hidden = route.page !== "rucash";
   $("page-accounts").hidden = route.page !== "accounts";
-  $("page-support").hidden = route.page !== "support";
+  $("page-support").hidden = route.page !== "support" || Boolean(route.sub);
+  $("page-failcheck").hidden = route.sub !== "failcheck";
+  for (const b of document.querySelectorAll("#nav2-support .nav2-item")) b.classList.toggle("active", b.dataset.sub === (route.sub || ""));
   $("page-switches").hidden = route.page !== "switches";
   $("page-content").hidden = route.page !== "content";
   $("page-changelog").hidden = route.page !== "changelog";
@@ -268,7 +277,7 @@ function show(route) {
   } else if (route.page === "changelog") {
     window.Changelog?.show();
   } else if (route.page === "support") {
-    window.Support?.show();
+    if (route.sub) window.Failcheck?.show(route.id || null); else window.Support?.show();
   } else if (route.page === "switches") {
     loadSwitches();
   } else if (window.Accounts) {
@@ -277,6 +286,9 @@ function show(route) {
 }
 
 for (const tab of document.querySelectorAll(".tab")) tab.onclick = () => go({page: "rucash", tab: tab.dataset.tab});
+for (const b of document.querySelectorAll("#nav2-support .nav2-item")) {
+  b.onclick = () => go(b.dataset.sub ? {page: "support", sub: b.dataset.sub} : {page: "support"});
+}
 for (const b of document.querySelectorAll(".nav1-item")) {
   b.onclick = () => go(b.dataset.page === "accounts" ? {page: "accounts", account: window.Accounts?.current() || null}
     : b.dataset.page === "rucash" ? {page: "rucash", tab: state.tab} : {page: b.dataset.page});

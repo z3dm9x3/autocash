@@ -62,7 +62,7 @@ Definition of Done (AGENTS.md, правило 7); сторож сам наход
 | informator | `IF_contract.py` | `store` (черновик, группы, `create`), `players` (разбор списка игроков), `text`, `Group`; разовая отправка одному игроку: `send_to_user`, `cancel_send`, `PENDING`, `DELIVERED` | бот (`BOT_informator.py`); orders (реквесты, D-ORDERS-28) |
 | quickkast | `QK_contract.py` | `Catalog`, `Resolved`, `shared` | QK2 |
 | pdf_reader | `PDFR_contract.py` | `to_text`, `to_document`, `PdfDocument`, `PdfError` | AS 1.0, Check Reader |
-| cashcard | `CK_contract.py` | `units`, `duration`, `link`, `slot_now`, `working` | бот (табло задач) |
+| cashcard | `CK_contract.py` | `units`, `duration`, `link`, `slot_now`, `working`; `fail` — сбойчеки: чтения и `act` (D-CK-24) | бот (табло задач); сайт (`fail`, D-WEB-16) |
 
 Импорт классов чужих модулей вне тестов — нет (шаг 4 ТЗ-15: при инвентаризации не найдено).
 

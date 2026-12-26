@@ -453,7 +453,7 @@ window.Support = (() => {
 
   async function load(quiet = false) {
     clearTimeout(s.timer);
-    if (state.page !== "support" || (quiet && document.hidden)) return;
+    if (state.page !== "support" || state.sub || (quiet && document.hidden)) return;
     const seq = ++s.seq;  // the answer to an older question is thrown away
     s.abort?.abort();
     s.abort = new AbortController();
@@ -479,7 +479,7 @@ window.Support = (() => {
     s.busy = s.wait = false;
     $("support-error").textContent = failed;
     $("support-error").hidden = !failed;
-    if (state.page !== "support") return;
+    if (state.page !== "support" || state.sub) return;
     draw();
     if (live()) s.timer = setTimeout(() => load(true), EVERY_MS);
   }

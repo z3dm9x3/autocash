@@ -146,6 +146,9 @@ async def _heart(mod: CashcardModule, ev: RawEvent, key: str) -> None:
                     "SELECT 1 FROM ck_cards WHERE chat_id = $1 AND deposit_id = $2 AND removed_at IS NULL",
                     chat, deposit):
                 card_id = None  # already there (a forwarded request): no second card, 💔 off deletes nothing
+            elif row is not None and row["card_id"] is not None and await pool.fetchval(
+                    "SELECT 1 FROM ck_cards WHERE id = $1 AND removed_at IS NULL", row["card_id"]):
+                card_id = row["card_id"]  # it stayed with its outcome when the 💔 went (D-CK-24)
             else:
                 card_id = await _deposit_card(mod, chat, deposit, ev, row, FAILCHECK)
             await pool.execute(
@@ -157,9 +160,9 @@ async def _heart(mod: CashcardModule, ev: RawEvent, key: str) -> None:
             await mod._journal(card_id, None, "heart_on", f"{key} by {ev.account_id}")
         elif not marks and alive and row is not None:
             await pool.execute("UPDATE ck_eyes SET removed_at = now() WHERE order_key = $1", key)
-            if row["card_id"] is not None:
+            if row["card_id"] is not None:  # one with a choice or an outcome stays (D-CK-24)
                 await pool.execute("UPDATE ck_cards SET removed_at = now(), closed_at = coalesce(closed_at, now()) "
-                                   "WHERE id = $1", row["card_id"])
+                                   "WHERE id = $1 AND NOT ($2 AND fc_state <> 'new')", row["card_id"], mod.buttons_on())
             await mod._journal(row["card_id"], None, "heart_off", f"{key} by {ev.account_id}")
         else:
             return
@@ -175,20 +178,35 @@ async def _dove(mod: CashcardModule, ev: RawEvent) -> bool:
                                "AND role = 'failcheck'", ev.chat_id, ev.msg_id)
     if card is None:
         return False
+    if mod.buttons_on():
+        return True  # the outcome is set by the buttons and on the site: 🕊 means nothing (D-CK-24)
     dove = any(T.is_dove(e) and n > 0 for e, n in ev.emoji)
     async with mod._lock:
         if dove and card["dove_at"] is None:
             await pool.execute("UPDATE ck_cards SET dove_at = now(), closed_at = coalesce(closed_at, now()) "
                                "WHERE id = $1", card["id"])
+            await credited(pool, int(card["id"]), True)
             await mod._journal(int(card["id"]), None, "dove", f"seen by {ev.account_id}")
         elif not dove and card["dove_at"] is not None:
             await pool.execute("UPDATE ck_cards SET dove_at = NULL, closed_at = CASE WHEN closed_by IS NULL THEN NULL "
                                "ELSE closed_at END WHERE id = $1", card["id"])
+            if card["closed_by"] is None:
+                await credited(pool, int(card["id"]), False)
             await mod._journal(int(card["id"]), None, "dove_off", f"seen by {ev.account_id}")
         else:
             return True
         await mod._sync()
     return True
+
+
+async def credited(pool: Any, card_id: int, on: bool, who: int | None = None) -> None:
+    """The way of before the buttons (🕊, «+»): the state of the failcheck goes with it, for the site (D-CK-24)."""
+    if on:
+        await pool.execute("UPDATE ck_cards SET fc_prev = NULL, fc_state = 'done', final_at = now(), final_by = $2 "
+                           "WHERE id = $1 AND fc_state <> 'done'", card_id, who)
+    else:
+        await pool.execute("UPDATE ck_cards SET fc_state = CASE WHEN fc_kind IS NULL THEN 'new' ELSE 'chosen' END, "
+                           "final_at = NULL, final_by = NULL WHERE id = $1", card_id)
 
 
 async def _order_kassa(mod: CashcardModule, kind: str, key: str) -> str | None:
@@ -290,8 +308,8 @@ async def _deposit_card(mod: CashcardModule, sup: int, deposit: int, ev: RawEven
         reason = T.auto_reason("\n".join(r["text"] for r in every), mod.cfg().auto_reasons)
     card_id: int | None = await pool.fetchval(
         "INSERT INTO ck_cards (chat_id, role, src_msg_id, src_account, author, deposit_id, mel_id, tg_id, tg_name, "
-        "deposits_ok, kassa, amount, src_chat, src_msg, reason) VALUES ($1, $13, $2, $3, $3, $4, $5, $6, $7, $8, $9, "
-        "$10, $11, $12, $14) "
+        "deposits_ok, kassa, amount, src_chat, src_msg, reason, buttons) VALUES ($1, $13, $2, $3, $3, $4, $5, $6, $7, "
+        "$8, $9, $10, $11, $12, $14, $15) "
         "ON CONFLICT (chat_id, src_msg_id) DO NOTHING RETURNING id",
         sup, -deposit, ev.account_id, deposit,
         parsed.get("mel_id") or (dep["mel_id"] if dep is not None else None),
@@ -299,7 +317,7 @@ async def _deposit_card(mod: CashcardModule, sup: int, deposit: int, ev: RawEven
         parsed.get("name") or parsed.get("username") or (dep["user_name"] if dep is not None else None),
         T.deposits_ok(text) if text else None, kassa,
         parsed.get("amount") or (dep["amount"] if dep is not None else None), ev.chat_id, ev.msg_id,
-        role, reason)
+        role, reason, role == FAILCHECK and mod.buttons_on())
     return card_id
 
 
@@ -310,7 +328,9 @@ async def _back(mod: CashcardModule, row: Any) -> int | None:
     back: int | None = await mod.svc.db.pool.fetchval(
         "UPDATE ck_cards SET removed_at = NULL, closed_at = NULL, closed_by = NULL, card_task = NULL, "
         "card_msg_id = NULL, card_account = NULL, edit_task = NULL, plain = NULL, posted_at = NULL, "
-        "edits = edits + 1, created_at = now() WHERE id = $1 RETURNING id", row["card_id"])
+        "edits = edits + 1, created_at = now(), fc_state = 'new', fc_kind = NULL, fc_prev = NULL, chosen_at = NULL, "
+        "chosen_by = NULL, final_at = NULL, final_by = NULL, buttons = role = 'failcheck' AND $2 "
+        "WHERE id = $1 RETURNING id", row["card_id"], mod.buttons_on())
     return back
 
 

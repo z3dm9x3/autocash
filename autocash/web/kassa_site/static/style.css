@@ -698,3 +698,100 @@ button.ghost.no:hover:not(:disabled), button.ghost.no:focus-visible { background
 :root[data-theme="black"] { --ground: #0b0b0b; }
 :root[data-theme="pink"] { --ground: #fbe6ee; --good: #14532d; }
 :root[data-theme="purple"] { --ground: #12091f; }
+
+/* Support, Failcheck (D-WEB-16). YT - the look of «Парсер YT» of the tab «Создать тикет» (l0/l0.css); TG - the blue of
+   the night theme of Telegram. */
+:root { --yt-color:#ff7aa8; --yt-glow:#ffd1df; --yt-deep:#f03c7a; }
+:root:is([data-theme="reddy"], [data-theme="pink"], [data-theme="white"], [data-theme="lightgreen"], [data-theme="lightneutral"], [data-theme="lightblue"]) {
+  --yt-color:#b92f66; --yt-glow:#8f1f4d; --yt-deep:#d64f7f; }
+#fc-period, #fc-at { white-space: nowrap; }
+#page-failcheck { min-width: 0; }
+.fc-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 12px 20px; border-bottom: 1px solid var(--line); }
+.fc-filters[hidden] { display: none; }
+.fc-filters .seg button { min-height: 32px; white-space: nowrap; }
+.fc-filters #fc-count { margin-left: auto; font-variant-numeric: tabular-nums; }
+.fc-rows { list-style: none; margin: 0; padding: 12px 20px; display: grid; gap: 6px; }
+.fc-row { display: flex; align-items: center; gap: 12px; padding: 0 10px 0 0; background: var(--card); border: 1px solid var(--line); border-radius: var(--r); }
+.fc-row:hover { border-color: var(--accent); }
+.fc-row.done .fc-open, .fc-row.refused .fc-open { opacity: .65; }
+.fc-open { flex: 1; min-width: 0; display: grid; grid-template-columns: 48px 112px 92px minmax(90px, 150px) 32px minmax(0, 1fr); gap: 12px; align-items: center;
+  min-height: 52px; padding: 0 0 0 14px; border: 0; background: none; color: var(--text); text-align: left; font-variant-numeric: tabular-nums; }
+.fc-open span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fc-day, .fc-n, .fc-why { color: var(--muted); }
+.fc-mel, .fc-sum { font-weight: 600; }
+.fc-sum, .fc-n { text-align: right; }
+.fc-why { font-size: 13px; }
+.fc-why.none { color: var(--bad); }
+.fc-act { flex: none; display: flex; align-items: center; gap: 8px; }
+.fc-kind { width: 136px; height: 36px; padding: 0 8px; border: 1px solid var(--field); border-radius: var(--r); background: var(--panel); color: var(--text); font-size: 14px; }
+.fc-kind:disabled { opacity: .6; }
+.fc-link { display: grid; place-items: center; width: 44px; height: 36px; border: 1px solid var(--line); border-radius: var(--r); font-size: 13px; font-weight: 700; text-decoration: none; }
+.fc-link.tg { background: #2b5278; border-color: #5288c1; color: #fff; }
+.fc-link.tg:hover { background: #356391; }
+.fc-link.yt { background: var(--panel); border-color: var(--yt-color); color: var(--yt-color); }
+.fc-link.yt:hover span { color: transparent; background: linear-gradient(90deg, var(--yt-color) 0%, var(--yt-glow) 22%, var(--yt-deep) 44%, var(--yt-glow) 66%, var(--yt-color) 88%);
+  background-size: 230% 100%; -webkit-background-clip: text; background-clip: text; animation: fc-yt 5.4s linear infinite; }
+@keyframes fc-yt { 0% { background-position: 120% 0; } 100% { background-position: -120% 0; } }
+.fc-link.none { background: none; border-color: var(--line); color: var(--dim); opacity: .55; cursor: not-allowed; }
+.fc-state { width: 44px; height: 36px; padding: 0; border: 1px solid var(--field); border-radius: var(--r); background: var(--panel); color: var(--text); font-size: 18px; line-height: 1; }
+.fc-state:hover:not(:disabled) { border-color: var(--accent); }
+.fc-state.chosen { border-color: var(--good); }
+.fc-state:disabled { cursor: not-allowed; }
+.fc-menu { position: fixed; z-index: 70; display: grid; gap: 2px; min-width: 190px; padding: 6px; background: var(--card); border: 1px solid var(--line);
+  border-radius: var(--r); box-shadow: 0 12px 32px rgba(0, 0, 0, .5); }
+.fc-menu button { min-height: 38px; padding: 0 12px; border: 0; border-radius: var(--r); background: none; color: var(--text); text-align: left; }
+.fc-menu button:hover:not(:disabled), .fc-menu button:focus-visible { background: var(--hover); }
+.fc-menu button:disabled { color: var(--dim); cursor: default; }
+.fc-menu button.on { font-weight: 600; color: var(--text); background: var(--soft); }
+.dialog.fc-card { width: min(720px, 94vw); max-height: 90vh; grid-template-rows: minmax(0, 1fr) auto; }
+.fc-card-body { min-height: 0; overflow-y: auto; }
+.fc-card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.fc-card h3 { margin: 0; font-size: 18px; font-variant-numeric: tabular-nums; }
+.fc-card h4 { margin: 18px 0 8px; font-size: 14px; }
+.fc-facts { display: grid; grid-template-columns: 170px minmax(0, 1fr); gap: 6px 14px; margin: 16px 0 0; font-size: 14px; }
+.fc-facts dt { color: var(--muted); }
+.fc-facts dd { margin: 0; overflow-wrap: anywhere; }
+.fc-facts a { color: var(--text); }
+.fc-steps, .fc-others { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; font-size: 14px; }
+.fc-steps li { display: grid; grid-template-columns: 130px minmax(0, 1fr) auto; gap: 12px; }
+.fc-others button, .fc-go { padding: 4px 0; border: 0; background: none; color: var(--text); text-align: left; text-decoration: underline; text-underline-offset: 3px; }
+#fc-stats { padding: 16px 20px; }
+.fc-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
+.fc-tile, .fc-block { background: var(--card); border: 1px solid var(--line); border-radius: var(--r); padding: 14px 16px; }
+.fc-tile { display: grid; gap: 2px; align-content: start; }
+.fc-tile b { font-size: 30px; line-height: 1.15; }
+.fc-tile small { color: var(--muted); }
+.fc-tile small.up { color: var(--good); } .fc-tile small.down { color: var(--bad); }
+.fc-blocks { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(380px, 100%), 1fr)); gap: 12px; margin-top: 12px; }
+.fc-block { min-width: 0; }
+.fc-block.wide { grid-column: 1 / -1; }
+.fc-block h3 { margin: 0 0 10px; font-size: 15px; }
+.fc-block table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.fc-block th { padding: 4px 8px 8px 0; color: var(--dim); font-size: 12px; font-weight: 400; text-align: left; white-space: nowrap; }
+.fc-block td { padding: 7px 8px 7px 0; border-top: 1px solid var(--line); }
+.fc-block .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.fc-scroll { overflow-x: auto; }
+.fc-block svg { display: block; }
+.fc-block svg text { fill: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.fc-axis { stroke: color-mix(in srgb, var(--muted) 50%, transparent); }
+.fc-bar path { fill: var(--accent); }
+.fc-hit { fill: transparent; }
+.fc-bar:hover .fc-hit { fill: color-mix(in srgb, var(--muted) 14%, transparent); }
+.fc-tip { margin: 8px 0 0; min-height: 20px; }
+@media (max-width: 1250px) {
+  .fc-row { flex-wrap: wrap; padding: 0 10px 10px; gap: 0; }
+  .fc-open { flex-basis: 100%; padding-left: 4px; }
+  .fc-act { margin-left: auto; }
+}
+@media (max-width: 1000px) {
+  #page-failcheck .localbar, #page-failcheck .localbar .left, #page-failcheck .localbar .right { flex-wrap: wrap; }
+  .fc-open { grid-template-columns: max-content minmax(0, 1fr) auto; padding: 8px 4px; row-gap: 4px; }
+  .fc-kassa { grid-column: 2; } .fc-why { grid-column: 1 / -1; }
+}
+@media (max-width: 760px) {
+  .dialog.fc-card { min-width: 0; padding: 16px; }
+  .fc-card .fc-act { margin-left: 0; } .fc-card .fc-kind { width: 112px; }
+  .fc-facts, .fc-steps li { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .fc-facts dd { margin-bottom: 8px; }
+}
+@media (prefers-reduced-motion: reduce) { .fc-link.yt:hover span { animation: none; } }

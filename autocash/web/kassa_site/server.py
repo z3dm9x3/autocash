@@ -9,10 +9,11 @@
     (`rac.request`, taken by the module web_site like /rac, D-WEB-3);
   * the button of the settings that restarts the site itself: admin and dev only (D-WEB-15);
   * the tab Support (support.py): the numbers of /endwork for a period, the card and the charts (D-WEB-13);
+  * Support -> Failcheck (failcheck.py): the failchecks of Cashcard, changed by its contract (D-WEB-16);
   * the tab «Переключатели»: the switches of the registry of the core (D-WEB-4, D-CORE-1);
   * the tabs of Dmitry (l0.py, D-WEB-5): his program in a frame, its data in a file of the data folder;
-  * the tab Content (content.py, D-WEB-6): a mailing made by the contract of CBC. The switches and the mailings are
-    the only things the site writes to the database.
+  * the tab Content (content.py, D-WEB-6): a mailing made by the contract of CBC. The switches, the mailings and
+    the outcome of a failcheck are the only things the site writes to the database.
 
 Run: the command /web on of Autocash (module web_site); by hand, from the project root:
     python -m autocash.web.kassa_site.server [port]      (default 8080)
@@ -28,7 +29,7 @@ import os
 import re
 import secrets
 import sys
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +44,7 @@ from autocash.web.kassa_site.auth import ROOT, SESSION_SECONDS, SESSIONS_FILE, G
 from autocash.web.kassa_site.commands import CommandData, CommandError
 from autocash.web.kassa_site.content import MAX_UPLOAD, WHO, ContentData, ContentError
 from autocash.web.kassa_site.data import MSK, BoardData
+from autocash.web.kassa_site.failcheck import FailcheckData, FailcheckError
 from autocash.web.kassa_site.l0 import MAX_SAVE, L0Data, SaveError
 from autocash.web.kassa_site.logins import LoginData, LoginError
 from autocash.web.kassa_site.support import SupportData
@@ -60,6 +62,7 @@ ACCOUNTS: web.AppKey[Any] = web.AppKey("accounts", object)
 COMMANDS: web.AppKey[Any] = web.AppKey("commands", object)
 LOGINS: web.AppKey[Any] = web.AppKey("logins", object)
 SUPPORT: web.AppKey[Any] = web.AppKey("support", object)
+FAILCHECK: web.AppKey[Any] = web.AppKey("failcheck", object)
 L0: web.AppKey[Any] = web.AppKey("l0", object)
 CONTENT: web.AppKey[Any] = web.AppKey("content", object)
 AGAIN: web.AppKey[Any] = web.AppKey("again", object)  # asyncio.Event: the site ends, web_site starts it again
@@ -119,6 +122,7 @@ NEEDS: tuple[tuple[str, tuple[str, ...] | None], ...] = (
     ("/editor.js", ("content",)), ("/l0/", L0_SECTIONS), ("/api/l0", L0_SECTIONS),
     ("/api/accounts", ("accounts",)), ("/api/account", ("accounts",)), ("/accounts.js", ("accounts",)),
     ("/api/support", ("support",)), ("/support.js", ("support",)),
+    ("/api/failcheck", ("support",)), ("/failcheck.js", ("support",)),
     ("/api/switches", ("switches",)), ("/api/switch", ("switches",)),
     ("/api/changelog", ("changelog",)), ("/changelog.js", ("changelog",)),
     ("/api/command", ("commands",)), ("/command.js", ("commands",)),
@@ -716,6 +720,70 @@ async def support(request: web.Request) -> web.Response:
         return web.json_response({"error": "База недоступна, повторю позже"}, status=503)
 
 
+def failcheck_call(work: Any) -> Any:
+    """A request of Support -> Failcheck: JSON only for a change, the errors as text (D-WEB-16)."""
+    async def handler(request: web.Request) -> web.StreamResponse:
+        body: Any = None
+        if request.method == "POST":
+            if request.content_type != "application/json":
+                return web.json_response({"error": "JSON"}, status=415)
+            try:
+                body = await request.json()
+            except ValueError:
+                body = None
+            if not isinstance(body, dict):
+                return web.json_response({"error": "JSON"}, status=400)
+        try:
+            answer = await work(request, request.app[FAILCHECK], body)
+        except FailcheckError as exc:
+            return web.json_response({"error": str(exc)}, status=exc.status)
+        except (asyncpg.UndefinedColumnError, asyncpg.UndefinedTableError):  # the migration of Cashcard is not there
+            return web.json_response({"error": "Заработает после перезапуска Autocash"}, status=503)
+        except (asyncpg.PostgresError, OSError) as exc:
+            log.warning("failcheck: %s", type(exc).__name__)
+            return web.json_response({"error": "База недоступна, повторите позже"}, status=503)
+        return web.Response(text=answer) if isinstance(answer, str) else web.json_response(answer)
+
+    return handler
+
+
+async def _failcheck_period(request: web.Request, data: Any) -> tuple[date, date, dict[str, Any]]:
+    today = data.today_date()
+    first = max(await data.first_day(), today - timedelta(days=MAX_DAYS))
+    try:
+        start, end = period_of(request, today) if "from" in request.query else (first, today)
+        if end > today:
+            raise ValueError("Дата позже сегодняшней")
+        if start.year < 2000:
+            raise ValueError("Слишком давняя дата")
+    except ValueError as exc:
+        raise FailcheckError(str(exc)) from exc
+    return start, end, {"from": start.isoformat(), "to": end.isoformat(), "today": today.isoformat(),
+                        "first": first.isoformat(), "at": datetime.now(MSK).strftime("%H:%M")}
+
+
+async def failcheck_list(request: web.Request, data: Any, body: Any) -> Any:
+    start, end, head = await _failcheck_period(request, data)
+    return {**head, "can": person(request).role in data.roles, **await data.view(start, end)}
+
+
+async def failcheck_stats(request: web.Request, data: Any, body: Any) -> Any:
+    start, end, head = await _failcheck_period(request, data)
+    return {**head, **await data.stats(start, end)}
+
+
+async def failcheck_card(request: web.Request, data: Any, body: Any) -> Any:
+    return {"can": person(request).role in data.roles, **await data.card(int(request.match_info["id"]))}
+
+
+async def failcheck_act(request: web.Request, data: Any, body: Any) -> Any:
+    return await data.act(int(request.match_info["id"]), body, person(request))
+
+
+async def failcheck_stub(request: web.Request, data: Any, body: Any) -> Any:
+    return await data.stub(int(request.match_info["id"]))
+
+
 async def switches(request: web.Request) -> web.Response:
     """The tab «Переключатели»: every switch of the registry (D-WEB-4)."""
     if not signed_in(request):
@@ -800,12 +868,13 @@ async def command_state(request: web.Request) -> web.Response:
 
 def make_app(guard: Guard, data: Any, accounts_data: Any = None, support_data: Any = None,
              l0_data: Any = None, content_data: Any = None, command_data: Any = None,
-             login_data: Any = None, again: asyncio.Event | None = None) -> web.Application:
+             login_data: Any = None, again: asyncio.Event | None = None, failcheck_data: Any = None) -> web.Application:
     app = web.Application(middlewares=[headers, door], client_max_size=MAX_BODY)
     app[GUARD] = guard
     app[DATA] = data
     app[ACCOUNTS] = accounts_data
     app[SUPPORT] = support_data
+    app[FAILCHECK] = failcheck_data
     app[L0] = l0_data
     app[CONTENT] = content_data
     app[COMMANDS] = command_data
@@ -826,6 +895,12 @@ def make_app(guard: Guard, data: Any, accounts_data: Any = None, support_data: A
     app.router.add_get(r"/api/command/{token:[\w-]{8,64}}", command_state)
     app.router.add_get("/changelog.js", script_of("changelog.js"))
     app.router.add_get("/support.js", script_of("support.js"))
+    app.router.add_get("/failcheck.js", script_of("failcheck.js"))
+    app.router.add_get("/api/failcheck", failcheck_call(failcheck_list))
+    app.router.add_get("/api/failcheck/stats", failcheck_call(failcheck_stats))
+    app.router.add_get(r"/api/failcheck/{id:\d{1,12}}", failcheck_call(failcheck_card))
+    app.router.add_post(r"/api/failcheck/{id:\d{1,12}}", failcheck_call(failcheck_act))
+    app.router.add_get(r"/api/failcheck/{id:\d{1,12}}/stub", failcheck_call(failcheck_stub))
     app.router.add_get("/api/changelog", changelog)
     app.router.add_get("/fonts/{name}", montserrat)
     app.router.add_get("/night.webp", night)
@@ -911,7 +986,7 @@ async def main(port: int, flag: Path | None = None) -> None:
     again = asyncio.Event() if flag is not None else None
     runner = web.AppRunner(make_app(guard, BoardData(pool), accounts_data, SupportData(pool, accounts_data),
                                     L0Data(data_dir), ContentData(pool, data_dir), CommandData(pool),
-                                    LoginData(pool, data_dir), again), access_log=log)
+                                    LoginData(pool, data_dir), again, FailcheckData(pool)), access_log=log)
     await runner.setup()
     await web.TCPSite(runner, "127.0.0.1", port).start()
     print(f"kassa_site: http://127.0.0.1:{port}  (Ctrl+C - stop)", flush=True)

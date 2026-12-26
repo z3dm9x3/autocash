@@ -37,7 +37,8 @@
     </div>
     <div class="nav2-group" id="acc-list" hidden></div>
     <div class="nav2-group" id="nav2-support" hidden>
-      <button type="button" class="nav2-item active"><span class="nav2-title">Итоги дня</span><span class="nav2-sub">/endwork</span></button>
+      <button type="button" class="nav2-item active" data-sub=""><span class="nav2-title">Итоги дня</span><span class="nav2-sub">/endwork</span></button>
+      <button type="button" class="nav2-item" data-sub="failcheck"><span class="nav2-title">Failcheck</span><span class="nav2-sub">Сбойчеки</span></button>
     </div>
     <div class="nav2-group" id="nav2-switches" hidden>
       <button type="button" class="nav2-item active"><span class="nav2-title">Переключатели</span><span class="nav2-sub">/имя on|off</span></button>
@@ -108,6 +109,28 @@
     </section>
   </div>
  </div>
+</div>
+<div class="page" id="page-failcheck" hidden>
+  <header class="topbar localbar">
+    <div class="left"><h2 class="local-title">Failcheck</h2><div class="seg" id="fc-view" role="group" aria-label="Вид"></div><span class="muted" id="fc-at"></span></div>
+    <div class="right">
+      <div class="seg" id="fc-span" role="group" aria-label="Быстрый выбор периода"></div>
+      <div class="period">
+        <button type="button" id="fc-period" class="period-btn" aria-label="Период">…</button>
+        <div id="fc-calendar" class="calendar" hidden></div>
+      </div>
+      <button type="button" class="gbtn" id="fc-refresh">Обновить</button>
+    </div>
+  </header>
+  <p id="fc-error" class="error banner" role="alert" hidden></p>
+  <p id="fc-note" class="muted banner" role="status" hidden></p>
+  <div class="fc-filters" id="fc-filters">
+    <div class="seg" id="fc-states" role="group" aria-label="Статус"></div>
+    <div class="seg" id="fc-size" role="group" aria-label="Сумма"></div>
+    <span class="muted" id="fc-count"></span>
+  </div>
+  <main id="fc-list"></main>
+  <main id="fc-stats" hidden></main>
 </div>
 <div class="page" id="page-switches" hidden>
   <header class="topbar localbar">
@@ -222,6 +245,12 @@
     </div>
   </div>
 </div>
+<div class="dialog-back" id="fc-card" hidden>
+  <div class="dialog fc-card" role="dialog" aria-modal="true" aria-label="Сбойчек">
+    <div class="fc-card-body" id="fc-card-body"></div>
+    <div class="dialog-actions"><button type="button" class="ghost" id="fc-card-close">Закрыть</button></div>
+  </div>
+</div>
 <div class="dialog-back" id="settings-box" hidden>
   <div class="dialog settings" role="dialog" aria-modal="true" aria-labelledby="settings-title">
     <p id="settings-title">Настройки</p>
@@ -253,6 +282,7 @@
 <script src="/editor.js"></script>
 <script src="/content.js"></script>
 <script src="/support.js"></script>
+<script src="/failcheck.js"></script>
 <script src="/changelog.js"></script>
 <script src="/command.js"></script>
 </body></html>

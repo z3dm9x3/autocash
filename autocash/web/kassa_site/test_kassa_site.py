@@ -101,8 +101,8 @@ async def test_the_counter_of_the_day_and_the_switches(client: Any) -> None:
     assert 'data-page="switches"' in page and 'id="page-switches"' in page and 'id="switches-rows"' in page
     assert page.index('id="balance-num"') < page.index('id="counter"') < page.index('id="on-title"')  # under the number
     assert 'id="crumbs"' in await (await client.get("/autocash/web/switches")).text()  # a page address of its own
-    assert page_nesting(page) == {"page-rucash": 0, "page-accounts": 0, "page-support": 0, "page-switches": 0,
-                                  "page-content": 0, "page-changelog": 0}
+    assert page_nesting(page) == {"page-rucash": 0, "page-accounts": 0, "page-support": 0, "page-failcheck": 0,
+                                  "page-switches": 0, "page-content": 0, "page-changelog": 0}
     body = await (await client.get("/api/board")).json()
     assert body["counter"] == {"deposits": 5, "success": 1, "rejected": 2, "in_work": 2, "withdrawals": 3}
     rows = (await (await client.get("/api/switches")).json())["rows"]
@@ -417,6 +417,7 @@ async def test_the_tab_support(acc_client: Any) -> None:
 def test_support_is_closed_without_its_section() -> None:
     other = access.Person(1, "x", "manager", frozenset({"rucash"}))
     assert not server.may(other, "/api/support") and not server.may(other, "/support.js")
+    assert not server.may(other, "/api/failcheck") and not server.may(other, "/failcheck.js")
     page = server.board_page(other)
     assert "/support.js" not in page and "/app.js" in page  # and app.js does not need it
     one = access.Person(1, "x", "manager", frozenset({"support"}))

@@ -57,6 +57,7 @@ class Card:
     kind: str = "deposit"  # deposit / withdrawal
     code: str | None = None  # a withdrawal: «Код»
     link: str | None = None  # the request card in the kassa
+    status: str | None = None  # a failcheck with buttons: its last line (D-CK-24)
 
 
 KIND_WORD = {"deposit": "Депозит", "withdrawal": "Вывод"}
@@ -83,6 +84,8 @@ def card(c: Card, placeholder: str = "Укажите причину") -> tuple[s
     lines += [f"Заявка: {order}", f"Сумма: {money(c.amount)}"]
     if c.role == "failcheck":
         lines.append(f"Причина: {c.reason or placeholder}")
+        if c.status:
+            lines.append(c.status)
     return NL.join(lines), entities
 
 
@@ -264,6 +267,7 @@ class FLine:
     deposits_ok: int | None
     struck: bool  # 🕊
     link: str | None  # the card
+    mark: str | None = None  # 🕐 / 🕊: its state, while the buttons are on (D-CK-24)
 
 
 STRIKE = "MessageEntityStrike"
@@ -279,7 +283,7 @@ def _group(title: str, lines: list[FLine], offset: int) -> tuple[list[str], Enti
         at += units("нет") + 1
     for ln in lines:
         text = (f"{ln.day} {ln.mel_id or '—'} {money(ln.amount)} {ln.kassa or '—'} "
-                f"{ln.deposits_ok if ln.deposits_ok is not None else '—'}")
+                f"{ln.deposits_ok if ln.deposits_ok is not None else '—'}") + (f" {ln.mark}" if ln.mark else "")
         if ln.link:
             entities.append({"_": TEXT_URL, "offset": at, "length": units(text), "url": ln.link})
         if ln.struck:
