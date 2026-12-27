@@ -65,9 +65,11 @@ def test_the_buttons_of_a_state() -> None:
     assert B.parse("fc:done:7") == ("done", 7) and B.parse("fc:x:7") is None and B.parse("t:done:7") is None
 
 
-async def fail_app(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any], on: bool = True) -> App:
+async def fail_app(app_factory: AppFactory, fake: FakeTelegram, config: dict[str, Any], on: bool = True,
+                   bot_in: bool = True) -> App:
     for chat, title in ((SUP, "Sup"), (FAILCHECK, "Monitor Failcheck"), (TS, "Tickets")):
-        fake.add_chat(chat, "supergroup", title, members=(ACCOUNT, BOT)).admins.update({ACCOUNT, BOT})
+        who = (ACCOUNT, BOT) if bot_in or chat != FAILCHECK else (ACCOUNT,)
+        fake.add_chat(chat, "supergroup", title, members=who).admins.update(who)
     fake.client(BOT, "bot")
     modules = [RoleManagerModule({DEV: "dev", MANAGER: "manager", SUPPORT: "support", ACCOUNT: "admin"}),
                PlayersModule(), OrdersModule(), CashcardModule()]
@@ -216,3 +218,28 @@ async def test_the_test_card(app_factory: AppFactory, fake: FakeTelegram, config
     assert "Тестовая касса" not in shown(fake, board)
     assert (await drive("remove", card))["error"] is None
     await wait_for(lambda: deleted(fake, FAILCHECK, msg), timeout=30, what="the test card deleted")
+
+
+async def test_no_bot_in_the_chat_the_card_goes_as_before(app_factory: AppFactory, fake: FakeTelegram,
+                                                          config: dict[str, Any]) -> None:
+    """The buttons are on, but the bot may not write to failcheck (D-CK-25): the card comes from an account of the
+    pool without buttons, and 🕊 and «+» work for it as before the buttons."""
+    app = await fail_app(app_factory, fake, config, bot_in=False)
+    pool = app.db.pool
+    fake.post(FAILCHECK, SUPPORT, request(74), forwarded=True)
+    await wait_for(lambda: bot_card(fake, 74) is not None, timeout=30, what="the card")
+    sender, msg = bot_card(fake, 74) or (0, 0)
+    assert sender == ACCOUNT and not names(fake, msg)
+    text = next(m for m in fake.chats[FAILCHECK].messages if "Заявка: 74" in m.text and m.id_for(ACCOUNT) == msg)
+    assert "Статус" not in text.text
+    row = await row_when(pool, "SELECT id, buttons FROM ck_cards WHERE deposit_id = 74 AND card_msg_id IS NOT NULL")
+    assert row["buttons"] is False
+    assert await pool.fetchval("SELECT count(*) FROM ck_journal WHERE card_id = $1 AND event = 'no_buttons'",
+                               row["id"]) == 1
+    fake.set_reactions(text, 1, {ACCOUNT: ()}, emoji={"🕊": 1})
+    await row_when(pool, "SELECT 1 FROM ck_cards WHERE deposit_id = 74 AND fc_state = 'done' AND dove_at IS NOT NULL")
+    fake.set_reactions(text, 0, {ACCOUNT: ()}, emoji={})
+    await row_when(pool, "SELECT 1 FROM ck_cards WHERE deposit_id = 74 AND closed_at IS NULL AND fc_state = 'new'")
+    fake.post(FAILCHECK, MANAGER, "+", reply_to=msg)
+    await row_when(pool, "SELECT 1 FROM ck_cards WHERE deposit_id = 74 AND closed_at IS NOT NULL AND closed_by = $1",
+                   MANAGER)

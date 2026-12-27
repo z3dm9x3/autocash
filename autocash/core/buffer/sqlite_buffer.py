@@ -362,10 +362,14 @@ class SqliteBuffer:
             )
             return cur.rowcount
         if op.kind == "stats":
-            pending, total, oldest = conn.execute(
-                "SELECT count(*) FILTER (WHERE uploaded_at IS NULL), count(*), "
-                "min(buffered_at) FILTER (WHERE uploaded_at IS NULL) FROM events"
+            # Through the two partial indexes only: a scan of the table reads every payload (uploaded_at is stored
+            # after it), 1.3 s on 400k rows, and the stats are asked every second - the ping waited behind them and
+            # the buffer was taken for hung (11 restarts on 2026-12-27).
+            pending, oldest = conn.execute(
+                "SELECT count(*), min(buffered_at) FROM events WHERE uploaded_at IS NULL"
             ).fetchone()
+            uploaded = int(conn.execute("SELECT count(*) FROM events WHERE uploaded_at IS NOT NULL").fetchone()[0])
+            total = int(pending) + uploaded
             self.last_pending = int(pending)  # the last known backlog: the alarm of a dead thread shows it (TZ-07)
             waiting = conn.execute(
                 "SELECT wait_reason, count(*) FROM events WHERE uploaded_at IS NULL AND wait_reason IS NOT NULL "

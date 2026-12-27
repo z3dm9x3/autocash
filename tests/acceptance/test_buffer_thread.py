@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -75,3 +76,26 @@ async def test_a_dead_thread_raises_the_alarm_and_ends_the_process(
     assert len(alarms) == 1 and "поток жив: нет" in alarms[0]
     pending = (await asyncio.to_thread(app.errors.pending_path.read_text, encoding="utf-8")).splitlines()
     assert [json.loads(line)["kind"] for line in pending] == ["buffer_restart"]
+
+
+async def test_the_stats_read_the_indexes_only(tmp_path: Path) -> None:
+    """The stats are asked every second: they must not scan the table, whose rows carry the payloads (2026-12-27: a
+    scan of 400k rows took 1.3 s and the ping waited behind it). The numbers stay the same."""
+    buf = SqliteBuffer(tmp_path / "b.sqlite")
+    await buf.start()
+    try:
+        for n in range(1, 6):
+            assert await buf.append(_record(n)) == 1
+        rows = await buf.fetch_pending(10)
+        await buf.mark_uploaded([r.seq for r in rows[:3]])
+        stats = await buf.stats()
+        assert (stats["pending"], stats["total"]) == (2, 5) and stats["oldest_age"] >= 0
+        plans: list[str] = []
+        conn = sqlite3.connect(tmp_path / "b.sqlite")
+        for query in ("SELECT count(*), min(buffered_at) FROM events WHERE uploaded_at IS NULL",
+                      "SELECT count(*) FROM events WHERE uploaded_at IS NOT NULL"):
+            plans += [str(r[3]) for r in conn.execute("EXPLAIN QUERY PLAN " + query)]
+        conn.close()
+        assert all("INDEX" in p for p in plans), plans
+    finally:
+        await buf.stop()

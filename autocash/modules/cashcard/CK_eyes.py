@@ -162,7 +162,7 @@ async def _heart(mod: CashcardModule, ev: RawEvent, key: str) -> None:
             await pool.execute("UPDATE ck_eyes SET removed_at = now() WHERE order_key = $1", key)
             if row["card_id"] is not None:  # one with a choice or an outcome stays (D-CK-24)
                 await pool.execute("UPDATE ck_cards SET removed_at = now(), closed_at = coalesce(closed_at, now()) "
-                                   "WHERE id = $1 AND NOT ($2 AND fc_state <> 'new')", row["card_id"], mod.buttons_on())
+                                   "WHERE id = $1 AND NOT (buttons AND fc_state <> 'new')", row["card_id"])
             await mod._journal(row["card_id"], None, "heart_off", f"{key} by {ev.account_id}")
         else:
             return
@@ -174,11 +174,12 @@ async def _dove(mod: CashcardModule, ev: RawEvent) -> bool:
     True - the message is a failcheck card."""
     assert ev.emoji is not None and ev.chat_id is not None
     pool = mod.svc.db.pool
-    card = await pool.fetchrow("SELECT id, dove_at, closed_by FROM ck_cards WHERE chat_id = $1 AND card_msg_id = $2 "
+    card = await pool.fetchrow("SELECT id, dove_at, closed_by, buttons FROM ck_cards "
+                               "WHERE chat_id = $1 AND card_msg_id = $2 "
                                "AND role = 'failcheck'", ev.chat_id, ev.msg_id)
     if card is None:
         return False
-    if mod.buttons_on():
+    if card["buttons"]:
         return True  # the outcome is set by the buttons and on the site: 🕊 means nothing (D-CK-24)
     dove = any(T.is_dove(e) and n > 0 for e, n in ev.emoji)
     async with mod._lock:

@@ -123,6 +123,22 @@ class CashcardModule(Module):
     def buttons_on(self) -> bool:
         return self.svc.switches.is_on(CK_fail.SWITCH)
 
+    def _bot_writes(self, chat_id: int) -> bool:
+        """A bot of the pool may write to the chat now or soon, as the Outbox knows it (no request to Telegram)."""
+        return any(kind == "bot" and self.svc.write_wait(account, chat_id) is not None
+                   for account, kind in self.svc.accounts().items())
+
+    async def _plain(self, card_id: int, why: str) -> Any:
+        """The bot can not post the card with buttons (no right, not in the chat, refused): the card goes as before
+        the buttons, from an account of the pool - «+» and 🕊 work for it (D-CK-25). Returns the row anew."""
+        pool = self.svc.db.pool
+        row = await pool.fetchrow("UPDATE ck_cards SET buttons = false, plain = NULL WHERE id = $1 AND buttons "
+                                  "RETURNING *", card_id)
+        if row is not None:
+            log.warning("CK: card %s goes without buttons: %s", card_id, why)
+            await self._journal(card_id, None, "no_buttons", why)
+        return row
+
     def callback(self, event: RawEvent, received: float) -> None:
         if event.chat_id is None or event.chat_id >= 0 or not (event.text or "").startswith(CK_buttons.PRESS):
             return
@@ -206,6 +222,8 @@ class CashcardModule(Module):
             if tries >= REISSUE_MAX:
                 return
             if card["card_task"] == subject and card["card_msg_id"] is None:
+                if card["buttons"]:
+                    await self._plain(int(card["id"]), note)
                 await pool.execute("UPDATE ck_cards SET card_task = NULL, plain = NULL, edits = edits + 1 "
                                    "WHERE id = $1 AND card_task = $2", card["id"], subject)
             elif card["buttons"]:
@@ -321,7 +339,7 @@ class CashcardModule(Module):
         if not text:
             return True  # a picture without a caption: not a reason
         rt = self.svc.runtime()
-        if text == T.PLUS and card["role"] == "failcheck" and self.buttons_on():
+        if text == T.PLUS and card["role"] == "failcheck" and card["buttons"]:
             return True  # the outcome is set by the buttons and on the site only (D-CK-24)
         if text == T.PLUS:
             if rt.directory.user_role(rec.sender_id) not in MANAGERS:
@@ -445,6 +463,8 @@ class CashcardModule(Module):
                                    row["id"], row["delivered_msg_id"], row["account_id"])
             elif row["card_msg_id"] is None:
                 # The card never came: it is sent again with a new key; an edit that failed is retried by text.
+                if row["buttons"] and row["edit_task"] is None:
+                    await self._plain(int(row["id"]), f"task {row['card_task']}: {row['status']}")
                 await pool.execute("UPDATE ck_cards SET card_task = NULL, edit_task = NULL, plain = NULL, "
                                    "edits = edits + 1 WHERE id = $1", row["id"])
             elif row["buttons"] and row["edit_task"] is not None:
@@ -459,6 +479,10 @@ class CashcardModule(Module):
         # The cards that may still change: open ones and those of the last month (a late reason).
         for row in await pool.fetch("SELECT * FROM ck_cards WHERE removed_at IS NULL AND (closed_at IS NULL OR "
                                     "created_at > now() - interval '30 days') ORDER BY id"):
+            if row["buttons"] and row["card_task"] is None and not self._bot_writes(int(row["chat_id"])):
+                row = await self._plain(int(row["id"]), "the bot may not write to the chat")
+                if row is None:
+                    continue
             src = (row["src_chat"], row["src_msg"])
             if src[0] is None and row["deposit_id"] is not None:
                 found = await pool.fetchrow(
